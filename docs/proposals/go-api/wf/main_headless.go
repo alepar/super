@@ -45,7 +45,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		if !ok || hl == nil || !filepath.IsAbs(dir) {
 			return fmt.Errorf("want harness=absolute-dir for a harness with a headless launch, got %q", v)
 		}
-		if hl.EnvSpec().LoginHomeVar == "" {
+		if hl.Spec().Env.LoginHomeVar == "" {
 			return errors.New(noLoginHomeMessage(h))
 		}
 		if f.headless.Homes == nil {
@@ -89,26 +89,34 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		return nil
 	})
 	fs.BoolVar(&f.headless.SubscriptionOnly, "subscription-only", false, "keep headless children on their harness's subscription login: scrub the API-key and provider variables that switch a CLI to metered billing, and refuse every child harness whose own login check does not prove a subscription login (any --headless-cmd launch among them)")
-	fs.BoolVar(&f.headless.NoMCP, "headless-no-mcp", false, "disable login-home MCP servers on headless children where the harness supports it")
-	fs.Func("headless-mcp-config", "file: absolute path to an MCP configuration file passed to headless children where the harness supports it", func(v string) error {
-		if why := validateMCPConfigPath(v, false); why != "" {
-			return errors.New(why)
+	fs.Func("headless-mcp", "policy: MCP server policy for headless children (default, none, only:/abs/path, add:/abs/path)", func(v string) error {
+		mp, err := parseMCPPolicyFlagValue(v)
+		if err != nil {
+			return err
 		}
-		f.headless.MCPConfig = v
+		f.headless.Tools.MCP = mp
+		return nil
+	})
+	fs.Func("headless-skills", "policy: skill/slash-command policy for headless children (default, none, disable:/abs/path); repeatable for disable:", func(v string) error {
+		next, err := applySkillsFlagValue(f.headless.Tools.Skills, v)
+		if err != nil {
+			return err
+		}
+		f.headless.Tools.Skills = next
 		return nil
 	})
 	fs.Func("headless-allow-tool", "rule: additional tool permission rule appended to a headless child's built-in allow list; repeatable", func(v string) error {
-		if why := validateToolRule(v); why != "" {
+		if why := harness.ValidateToolRule(v); why != "" {
 			return errors.New(why)
 		}
-		f.headless.ExtraAllowedTools = append(f.headless.ExtraAllowedTools, v)
+		f.headless.Tools.AllowedTools = append(f.headless.Tools.AllowedTools, v)
 		return nil
 	})
 	fs.Func("headless-disallow-tool", "rule: tool permission rule explicitly denied on a headless child's built-in launch; repeatable", func(v string) error {
-		if why := validateToolRule(v); why != "" {
+		if why := harness.ValidateToolRule(v); why != "" {
 			return errors.New(why)
 		}
-		f.headless.DisallowedTools = append(f.headless.DisallowedTools, v)
+		f.headless.Tools.DisallowedTools = append(f.headless.Tools.DisallowedTools, v)
 		return nil
 	})
 	fs.Func("headless-min-mcp-tools", "server=N: require MCP server to connect and expose at least N tools on headless children where supported; repeatable", func(v string) error {
@@ -116,10 +124,10 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		if err != nil {
 			return err
 		}
-		if f.headless.MinMCPTools == nil {
-			f.headless.MinMCPTools = map[string]int{}
+		if f.headless.Tools.MinMCPTools == nil {
+			f.headless.Tools.MinMCPTools = map[string]int{}
 		}
-		f.headless.MinMCPTools[srv] = n
+		f.headless.Tools.MinMCPTools[srv] = n
 		return nil
 	})
 	fs.Func("headless-builtin-tools", "tools: comma-separated built-in tool names (or \"default\" or \"none\") for headless children where supported; repeatable", func(v string) error {
@@ -127,19 +135,11 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		if err != nil {
 			return err
 		}
-		next := append(slices.Clone(f.headless.BuiltinTools), names...)
+		next := append(slices.Clone(f.headless.Tools.BuiltinTools), names...)
 		if err := form.CheckBuiltinTools(next); err != nil {
 			return err
 		}
-		f.headless.BuiltinTools = next
-		return nil
-	})
-	fs.BoolVar(&f.headless.NoSkills, "headless-no-skills", false, "disable slash commands and skills on headless children where supported")
-	fs.Func("headless-disable-skill", "file: absolute SKILL.md path to disable on headless children where supported; repeatable", func(v string) error {
-		if why := validateSkillPath(v, false); why != "" {
-			return errors.New(why)
-		}
-		f.headless.DisabledSkillPaths = appendUniqueTools(f.headless.DisabledSkillPaths, []string{v})
+		f.headless.Tools.BuiltinTools = next
 		return nil
 	})
 	ensureRole := func(role string) (ToolPolicy, error) {
@@ -151,28 +151,37 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		}
 		return f.headless.RoleTools[role], nil
 	}
-	fs.Func("headless-role-no-mcp", "role: disable login-home MCP servers (and any inherited run-wide MCP config) for states matching label or qualified state name role; repeatable", func(v string) error {
-		tp, err := ensureRole(v)
+	fs.Func("headless-role-mcp", "role=policy: MCP server policy for states matching label or qualified state name role (default, none, only:/abs/path, add:/abs/path); repeatable", func(v string) error {
+		role, mode, path, err := form.ParseRoleMCPPolicyFlag(v)
 		if err != nil {
 			return err
-		}
-		tp.NoMCP = true
-		f.headless.RoleTools[v] = tp
-		return nil
-	})
-	fs.Func("headless-role-mcp-config", "role=file: absolute path to an MCP configuration file for states matching label or qualified state name role; repeatable", func(v string) error {
-		role, file, ok := cutKV(v)
-		if !ok {
-			return fmt.Errorf("want role=absolute-path, got %q", v)
 		}
 		tp, err := ensureRole(role)
 		if err != nil {
 			return err
 		}
-		if why := validateMCPConfigPath(file, false); why != "" {
-			return errors.New(why)
+		mp, err := buildMCPPolicy(mode, path)
+		if err != nil {
+			return err
 		}
-		tp.MCPConfig = file
+		tp.MCP = mp
+		f.headless.RoleTools[role] = tp
+		return nil
+	})
+	fs.Func("headless-role-skills", "role=policy: skill/slash-command policy for states matching label or qualified state name role (default, none, disable:/abs/path); repeatable", func(v string) error {
+		role, mode, path, err := form.ParseRoleSkillsFlag(v)
+		if err != nil {
+			return err
+		}
+		tp, err := ensureRole(role)
+		if err != nil {
+			return err
+		}
+		next, err := applySkillsParsed(tp.Skills, mode, path)
+		if err != nil {
+			return fmt.Errorf("role %q: %w", role, err)
+		}
+		tp.Skills = next
 		f.headless.RoleTools[role] = tp
 		return nil
 	})
@@ -185,7 +194,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		if err != nil {
 			return err
 		}
-		if why := validateToolRule(rule); why != "" {
+		if why := harness.ValidateToolRule(rule); why != "" {
 			return errors.New(why)
 		}
 		for _, existing := range tp.DisallowedTools {
@@ -206,7 +215,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		if err != nil {
 			return err
 		}
-		if why := validateToolRule(rule); why != "" {
+		if why := harness.ValidateToolRule(rule); why != "" {
 			return errors.New(why)
 		}
 		for _, existing := range tp.AllowedTools {
@@ -248,37 +257,6 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 			return err
 		}
 		tp.BuiltinTools = next
-		f.headless.RoleTools[role] = tp
-		return nil
-	})
-	fs.Func("headless-role-no-skills", "role: disable slash commands and skills (and any inherited disabled skill paths) for states matching label or qualified state name role; repeatable", func(v string) error {
-		tp, err := ensureRole(v)
-		if err != nil {
-			return err
-		}
-		if len(tp.DisabledSkillPaths) > 0 {
-			return fmt.Errorf("cannot combine --headless-role-no-skills with --headless-role-disable-skill for role %q", v)
-		}
-		tp.NoSkills = true
-		f.headless.RoleTools[v] = tp
-		return nil
-	})
-	fs.Func("headless-role-disable-skill", "role=file: absolute SKILL.md path to disable for states matching label or qualified state name role; repeatable", func(v string) error {
-		role, sp, err := form.ParseRoleSkillPathFlag(v)
-		if err != nil {
-			return err
-		}
-		tp, err := ensureRole(role)
-		if err != nil {
-			return err
-		}
-		if why := validateSkillPath(sp, false); why != "" {
-			return errors.New(why)
-		}
-		if tp.NoSkills {
-			return fmt.Errorf("cannot combine --headless-role-disable-skill with --headless-role-no-skills for role %q", role)
-		}
-		tp.DisabledSkillPaths = appendUniqueTools(tp.DisabledSkillPaths, []string{sp})
 		f.headless.RoleTools[role] = tp
 		return nil
 	})
@@ -330,13 +308,77 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 	})
 }
 
+func buildMCPPolicy(mode, path string) (MCPPolicy, error) {
+	switch MCPMode(mode) {
+	case MCPModeDefault:
+		return MCPPolicy{Mode: MCPModeDefault}, nil
+	case MCPModeNone:
+		return MCPPolicy{Mode: MCPModeNone}, nil
+	case MCPModeOnly:
+		if why := harness.ValidatePolicyPath("mcp-config", path, false); why != "" {
+			return MCPPolicy{}, errors.New(why)
+		}
+		return MCPPolicy{Mode: MCPModeOnly, Config: path}, nil
+	case MCPModeAdd:
+		if why := harness.ValidatePolicyPath("mcp-config", path, false); why != "" {
+			return MCPPolicy{}, errors.New(why)
+		}
+		return MCPPolicy{Mode: MCPModeAdd, Config: path}, nil
+	default:
+		return MCPPolicy{}, fmt.Errorf("unknown mcp mode %q", mode)
+	}
+}
+
+func parseMCPPolicyFlagValue(v string) (MCPPolicy, error) {
+	mode, path, err := form.ParseMCPPolicyFlag(v)
+	if err != nil {
+		return MCPPolicy{}, err
+	}
+	return buildMCPPolicy(mode, path)
+}
+
+func applySkillsParsed(cur SkillPolicy, mode, path string) (SkillPolicy, error) {
+	switch SkillMode(mode) {
+	case SkillModeDefault:
+		if !cur.IsZero() && cur.Mode != SkillModeDefault {
+			return SkillPolicy{}, fmt.Errorf("cannot combine skills %q with %q", cur.Mode, mode)
+		}
+		return SkillPolicy{Mode: SkillModeDefault}, nil
+	case SkillModeNone:
+		if !cur.IsZero() && cur.Mode != SkillModeNone {
+			return SkillPolicy{}, fmt.Errorf("cannot combine skills %q with %q", cur.Mode, mode)
+		}
+		return SkillPolicy{Mode: SkillModeNone}, nil
+	case SkillModeDisable:
+		if why := harness.ValidatePolicyPath("disable-skill", path, false); why != "" {
+			return SkillPolicy{}, errors.New(why)
+		}
+		if !cur.IsZero() && cur.Mode != SkillModeDisable {
+			return SkillPolicy{}, fmt.Errorf("cannot combine skills %q with %q", cur.Mode, mode)
+		}
+		return SkillPolicy{
+			Mode:         SkillModeDisable,
+			DisablePaths: appendUniqueStrings(slices.Clone(cur.DisablePaths), []string{path}),
+		}, nil
+	default:
+		return SkillPolicy{}, fmt.Errorf("unknown skills mode %q", mode)
+	}
+}
+
+func applySkillsFlagValue(cur SkillPolicy, v string) (SkillPolicy, error) {
+	mode, path, err := form.ParseSkillsFlag(v)
+	if err != nil {
+		return SkillPolicy{}, err
+	}
+	return applySkillsParsed(cur, mode, path)
+}
+
 // orNil is cfg, or nil when it sets nothing.
 func (cfg HeadlessConfig) orNil() *HeadlessConfig {
 	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.Bins) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 &&
 		!cfg.SubscriptionOnly && cfg.All == "" && cfg.HandleEnv == "" &&
-		!cfg.NoMCP && cfg.MCPConfig == "" && len(cfg.ExtraAllowedTools) == 0 && len(cfg.DisallowedTools) == 0 &&
-		len(cfg.MinMCPTools) == 0 && len(cfg.BuiltinTools) == 0 && !cfg.NoSkills && len(cfg.DisabledSkillPaths) == 0 &&
-		len(cfg.RoleTools) == 0 && len(cfg.RoleSandbox) == 0 && !cfg.SkipMCPCheck && !cfg.PersistLeafForks &&
+		cfg.Tools.IsZero() && len(cfg.RoleTools) == 0 && len(cfg.RoleSandbox) == 0 &&
+		!cfg.SkipMCPCheck && !cfg.PersistLeafForks &&
 		cfg.Sandbox == "" && cfg.Profile == "" {
 		return nil
 	}
@@ -400,7 +442,7 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 		d.Why = "it has no headless launch"
 		return d
 	}
-	prog := cmp.Or(cfg.bin(child), hl.EnvSpec().DefaultBin)
+	prog := cmp.Or(cfg.bin(child), hl.Spec().Env.DefaultBin)
 	custom := cfg != nil && len(cfg.Cmd[child]) > 0
 	if custom {
 		prog = cfg.Cmd[child][0]
@@ -447,7 +489,7 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 	out, code := runCheckCombinedIn(loginSpec.Argv, env, "")
 	if loginSpec.LoggedIn == nil || !loginSpec.LoggedIn(out, code) {
 		d.Why = fmt.Sprintf("%s is not logged in (%s exited %d)", child, ran, code)
-		if hl.EnvSpec().LoginHomeVar != "" {
+		if hl.Spec().Env.LoginHomeVar != "" {
 			d.Fix = fmt.Sprintf("log in to %s yourself (its own login command), or pass run --family-home %s=<its login home>", child, child)
 		} else {
 			d.Fix = fmt.Sprintf("log in to %s yourself (its own login command)", child)
@@ -458,13 +500,13 @@ func (c *cli) headlessCheck(child, coord string, cfg *HeadlessConfig, spawn stri
 		// Strict mode fails closed: a login whose kind the CLI's public
 		// check does not prove is refused, never assumed a subscription.
 		switch proves := loginSpec.SubscriptionOK; {
-		case !hl.Capabilities().SubscriptionProof.Supported() || proves == nil:
+		case proves == nil:
 			d.Why = fmt.Sprintf("the run asked for --subscription-only, and %s's login check (%s) does not say which kind of login it found", child, ran)
 			d.Fix = fmt.Sprintf("start the run with --subscription-only=false to run %s children on the login it has", child)
 			return d
 		case !proves(out, code):
 			d.Why = fmt.Sprintf("%s is logged in, but not with a subscription (%s), and the run asked for --subscription-only", child, ran)
-			if hl.EnvSpec().LoginHomeVar != "" {
+			if hl.Spec().Env.LoginHomeVar != "" {
 				d.Fix = fmt.Sprintf("log in to %s with your subscription, pass run --family-home %s=<a login home that is>, or start the run with --subscription-only=false", child, child)
 			} else {
 				d.Fix = fmt.Sprintf("log in to %s with your subscription, or start the run with --subscription-only=false", child)

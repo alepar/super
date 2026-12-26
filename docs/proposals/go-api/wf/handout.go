@@ -969,7 +969,7 @@ func (c *cycle) useFileSubmission(in *instance, u *unit, claim string) bool {
 		return false
 	}
 	hl := harness.HeadlessFor(u.ChildHarness)
-	if hl == nil || !hl.PromptDelivery().NoReadOnlyHeredoc {
+	if hl == nil || !hl.Spec().PromptDelivery.NoReadOnlyHeredoc {
 		return false
 	}
 	return !c.dispatchForOffer(in, u, claim).Writable

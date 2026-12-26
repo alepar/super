@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -39,31 +40,9 @@ type HeadlessConfig struct {
 	// EnvDrop are more environment names (a trailing * matches a prefix)
 	// scrubbed from every child, for tools the engine does not know by name.
 	EnvDrop []string `json:",omitempty"`
-	// NoMCP disables login-home MCP servers on headless children where the
-	// harness supports it.
-	NoMCP bool `json:",omitempty"`
-	// MCPConfig, when set, is an absolute path to an MCP configuration file
-	// passed to headless children where the harness supports it.
-	MCPConfig string `json:",omitempty"`
-	// ExtraAllowedTools are additional tool permission rules appended to
-	// the built-in launch's allow list where the harness supports it.
-	ExtraAllowedTools []string `json:",omitempty"`
-	// DisallowedTools are tool permission rules explicitly denied on the
-	// built-in launch where the harness supports it.
-	DisallowedTools []string `json:",omitempty"`
-	// MinMCPTools maps an MCP server name to the minimum number of tools that
-	// server must expose in the headless child's initialization event.
-	MinMCPTools map[string]int `json:",omitempty"`
-	// BuiltinTools restricts the built-in tool set on headless children where
-	// the harness supports it (e.g. Claude `--tools`). Bare tool names, or
-	// sole "default" / "none".
-	BuiltinTools []string `json:",omitempty"`
-	// NoSkills disables all slash commands / skills on headless children where
-	// the harness supports a blanket disable flag.
-	NoSkills bool `json:",omitempty"`
-	// DisabledSkillPaths are absolute SKILL.md paths to disable on headless
-	// children where the harness supports per-path skill isolation.
-	DisabledSkillPaths []string `json:",omitempty"`
+	// Tools holds the run-wide default MCP, skill, built-in tool, and
+	// tool-permission policy for headless children.
+	Tools ToolPolicy `json:",omitzero"`
 	// Sandbox overrides the headless child's sandbox policy where the
 	// harness supports it (off, read-only, workspace-write,
 	// danger-full-access, inherit; default: off).
@@ -116,6 +95,53 @@ type HeadlessConfig struct {
 	PersistLeafForks bool `json:",omitempty"`
 }
 
+// UnmarshalJSON decodes both the canonical v0.39+ HeadlessConfig JSON (with
+// nested Tools) and pre-v0.39 run_started journals with flat policy fields
+// (NoMCP, MCPConfig, ExtraAllowedTools, DisallowedTools, MinMCPTools,
+// BuiltinTools, NoSkills, DisabledSkillPaths).
+func (cfg *HeadlessConfig) UnmarshalJSON(data []byte) error {
+	type alias HeadlessConfig
+	type wire struct {
+		alias
+		NoMCP              bool           `json:"NoMCP"`
+		MCPConfig          string         `json:"MCPConfig"`
+		ExtraAllowedTools  []string       `json:"ExtraAllowedTools"`
+		DisallowedTools    []string       `json:"DisallowedTools"`
+		MinMCPTools        map[string]int `json:"MinMCPTools"`
+		BuiltinTools       []string       `json:"BuiltinTools"`
+		NoSkills           bool           `json:"NoSkills"`
+		DisabledSkillPaths []string       `json:"DisabledSkillPaths"`
+	}
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	*cfg = HeadlessConfig(w.alias)
+	if cfg.Tools.IsZero() {
+		var tp ToolPolicy
+		switch {
+		case w.NoMCP && w.MCPConfig != "":
+			tp.MCP = MCPPolicy{Mode: MCPModeOnly, Config: w.MCPConfig}
+		case w.NoMCP:
+			tp.MCP = MCPPolicy{Mode: MCPModeNone}
+		case w.MCPConfig != "":
+			tp.MCP = MCPPolicy{Mode: MCPModeAdd, Config: w.MCPConfig}
+		}
+		switch {
+		case w.NoSkills:
+			tp.Skills = SkillPolicy{Mode: SkillModeNone}
+		case len(w.DisabledSkillPaths) > 0:
+			tp.Skills = SkillPolicy{Mode: SkillModeDisable, DisablePaths: w.DisabledSkillPaths}
+		}
+		tp.AllowedTools = w.ExtraAllowedTools
+		tp.DisallowedTools = w.DisallowedTools
+		tp.MinMCPTools = w.MinMCPTools
+		tp.BuiltinTools = w.BuiltinTools
+		cfg.Tools = tp
+	}
+	return nil
+}
+
 // problem is what makes cfg unusable, nil when nothing does. A nil cfg has
 // none. The handle variable must be a variable name that the launch does
 // not own (harness.HeadlessReserved): under one of those the handle would
@@ -133,50 +159,14 @@ func (cfg *HeadlessConfig) problem() error {
 			return fmt.Errorf("%w: %v", ErrRejected, err)
 		}
 	}
-	if cfg.MCPConfig != "" {
-		if why := validateMCPConfigPath(cfg.MCPConfig, false); why != "" {
-			return fmt.Errorf("%w: %s", ErrRejected, why)
-		}
-	}
-	for _, r := range cfg.ExtraAllowedTools {
-		if why := validateToolRule(r); why != "" {
-			return fmt.Errorf("%w: --headless-allow-tool: %s", ErrRejected, why)
-		}
-	}
-	for _, r := range cfg.DisallowedTools {
-		if why := validateToolRule(r); why != "" {
-			return fmt.Errorf("%w: --headless-disallow-tool: %s", ErrRejected, why)
-		}
-	}
-	for _, srv := range slices.Sorted(maps.Keys(cfg.MinMCPTools)) {
-		if err := form.CheckMCPServerName(srv); err != nil {
-			return fmt.Errorf("%w: --headless-min-mcp-tools: %v", ErrRejected, err)
-		}
-		if cfg.MinMCPTools[srv] <= 0 {
-			return fmt.Errorf("%w: --headless-min-mcp-tools: server %q count must be positive (got %d)", ErrRejected, srv, cfg.MinMCPTools[srv])
-		}
-	}
-	if cfg.NoMCP && cfg.MCPConfig == "" && len(cfg.MinMCPTools) > 0 {
-		return fmt.Errorf("%w: --headless-min-mcp-tools cannot be combined with --headless-no-mcp without --headless-mcp-config", ErrRejected)
-	}
-	if len(cfg.BuiltinTools) > 0 {
-		if err := form.CheckBuiltinTools(cfg.BuiltinTools); err != nil {
-			return fmt.Errorf("%w: --headless-builtin-tools: %v", ErrRejected, err)
-		}
-	}
-	for _, sp := range cfg.DisabledSkillPaths {
-		if why := validateSkillPath(sp, false); why != "" {
-			return fmt.Errorf("%w: --headless-disable-skill: %s", ErrRejected, why)
-		}
-	}
-	if cfg.NoSkills && len(cfg.DisabledSkillPaths) > 0 {
-		return fmt.Errorf("%w: --headless-disable-skill cannot be combined with --headless-no-skills", ErrRejected)
+	if why := cfg.Tools.Validate(false); why != "" {
+		return fmt.Errorf("%w: %s", ErrRejected, why)
 	}
 	for _, role := range slices.Sorted(maps.Keys(cfg.RoleTools)) {
 		if !validRoleSelector(role) {
 			return fmt.Errorf("%w: invalid headless role selector %q", ErrRejected, role)
 		}
-		if why := validateToolPolicy(cfg.RoleTools[role], false); why != "" {
+		if why := cfg.RoleTools[role].Validate(false); why != "" {
 			return fmt.Errorf("%w: headless role %q: %s", ErrRejected, role, why)
 		}
 	}
@@ -193,7 +183,7 @@ func (cfg *HeadlessConfig) problem() error {
 			continue
 		}
 		norm := normalizeHarness(h)
-		if hl := harness.HeadlessFor(norm); hl != nil && hl.EnvSpec().LoginHomeVar == "" {
+		if hl := harness.HeadlessFor(norm); hl != nil && hl.Spec().Env.LoginHomeVar == "" {
 			return fmt.Errorf("%w: %s", ErrRejected, noLoginHomeMessage(norm))
 		}
 	}
@@ -260,38 +250,15 @@ func (cfg *HeadlessConfig) baseToolPolicy() ToolPolicy {
 	if cfg == nil {
 		return ToolPolicy{}
 	}
-	return ToolPolicy{
-		NoMCP:              cfg.NoMCP,
-		MCPConfig:          cfg.MCPConfig,
-		AllowedTools:       cfg.ExtraAllowedTools,
-		DisallowedTools:    cfg.DisallowedTools,
-		MinMCPTools:        cfg.MinMCPTools,
-		BuiltinTools:       cfg.BuiltinTools,
-		NoSkills:           cfg.NoSkills,
-		DisabledSkillPaths: cfg.DisabledSkillPaths,
-	}
+	return cfg.Tools.Clone()
 }
 
-// applySpawn fills base with the run's additive launch controls for harness h
-// (binary pin, MCP policy, and extra allowed or disallowed tools).
+// applySpawn fills base with the run's additive launch controls for harness h.
 func (cfg *HeadlessConfig) applySpawn(h string, base harness.HeadlessSpawn) harness.HeadlessSpawn {
 	if cfg == nil {
 		return base
 	}
-	base.Bin = cfg.Bins[h]
-	base.NoMCP = cfg.NoMCP
-	base.MCPConfig = cfg.MCPConfig
-	base.ExtraAllowedTools = cfg.ExtraAllowedTools
-	base.DisallowedTools = cfg.DisallowedTools
-	base.BuiltinTools = cfg.BuiltinTools
-	base.NoSkills = cfg.NoSkills
-	base.DisabledSkillPaths = cfg.DisabledSkillPaths
-	if len(cfg.MinMCPTools) > 0 {
-		base.MinMCPTools = maps.Clone(cfg.MinMCPTools)
-	}
-	base.Sandbox = cfg.Sandbox
-	base.Profile = cfg.Profile
-	return base
+	return cfg.applySpawnWithPolicy(h, cfg.Tools, base)
 }
 
 // applySpawnWithPolicy fills base with the run's launch controls for harness h
@@ -302,16 +269,7 @@ func (cfg *HeadlessConfig) applySpawnWithPolicy(h string, eff ToolPolicy, base h
 		base.Sandbox = cfg.Sandbox
 		base.Profile = cfg.Profile
 	}
-	base.NoMCP = eff.NoMCP
-	base.MCPConfig = eff.MCPConfig
-	base.ExtraAllowedTools = eff.AllowedTools
-	base.DisallowedTools = eff.DisallowedTools
-	base.BuiltinTools = eff.BuiltinTools
-	base.NoSkills = eff.NoSkills
-	base.DisabledSkillPaths = eff.DisabledSkillPaths
-	if len(eff.MinMCPTools) > 0 {
-		base.MinMCPTools = maps.Clone(eff.MinMCPTools)
-	}
+	base.Tools = eff.Clone()
 	return base
 }
 

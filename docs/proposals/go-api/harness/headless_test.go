@@ -379,40 +379,41 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		cl := harness.HeadlessFor("claude")
 		cx := harness.HeadlessFor("codex")
 
-		// Claude: NoMCP alone passes --strict-mcp-config.
-		got := buildArgv(t, cl, harness.HeadlessSpawn{StateDir: "/s", NoMCP: true})
+		// Claude: MCPNone passes --strict-mcp-config.
+		got := buildArgv(t, cl, harness.HeadlessSpawn{StateDir: "/s", Tools: harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPNone}}})
 		if !slices.Contains(got, "--strict-mcp-config") || slices.Contains(got, "--mcp-config") {
-			t.Errorf("claude NoMCP argv = %v", got)
+			t.Errorf("claude MCPNone argv = %v", got)
 		}
-		// Claude: MCPConfig alone passes --mcp-config <file>.
-		got = buildArgv(t, cl, harness.HeadlessSpawn{StateDir: "/s", MCPConfig: "/etc/mcp.json"})
+		// Claude: MCPAdd passes --mcp-config <file>.
+		got = buildArgv(t, cl, harness.HeadlessSpawn{StateDir: "/s", Tools: harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPAdd, Config: "/etc/mcp.json"}}})
 		if slices.Contains(got, "--strict-mcp-config") || !strings.Contains(strings.Join(got, " "), "--mcp-config /etc/mcp.json") {
-			t.Errorf("claude MCPConfig argv = %v", got)
+			t.Errorf("claude MCPAdd argv = %v", got)
 		}
-		// Claude: both NoMCP and MCPConfig pass both flags before --dangerously-skip-permissions.
-		got = buildArgv(t, cl, harness.HeadlessSpawn{StateDir: "/s", NoMCP: true, MCPConfig: "/etc/mcp.json"})
+		// Claude: MCPOnly passes both flags before --dangerously-skip-permissions.
+		got = buildArgv(t, cl, harness.HeadlessSpawn{StateDir: "/s", Tools: harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPOnly, Config: "/etc/mcp.json"}}})
 		joined := strings.Join(got, " ")
 		if !strings.Contains(joined, "--strict-mcp-config --mcp-config /etc/mcp.json --dangerously-skip-permissions") {
-			t.Errorf("claude NoMCP+MCPConfig argv = %s", joined)
+			t.Errorf("claude MCPOnly argv = %s", joined)
 		}
-		// Codex offline fallback (RunCheck == nil): NoMCP passes -c mcp_servers={}.
-		got = buildArgv(t, cx, harness.HeadlessSpawn{StateDir: "/s", NoMCP: true})
+		// Codex offline fallback (RunCheck == nil): MCPNone passes -c mcp_servers={}.
+		got = buildArgv(t, cx, harness.HeadlessSpawn{StateDir: "/s", Tools: harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPNone}}})
 		if !strings.Contains(strings.Join(got, " "), "-c mcp_servers={}") {
-			t.Errorf("codex NoMCP offline fallback argv = %v", got)
+			t.Errorf("codex MCPNone offline fallback argv = %v", got)
 		}
 	})
 
 	t.Run("additive tool options for claude and seed isolation", func(t *testing.T) {
 		cl := harness.HeadlessFor("claude")
 		s := harness.HeadlessSpawn{
-			Bin:               "/opt/bin/claude",
-			StateDir:          "/s",
-			Workspace:         "/w",
-			WF:                "/bin/wf",
-			NoMCP:             true,
-			MCPConfig:         "/etc/mcp.json",
-			ExtraAllowedTools: []string{"Bash(git *)", "WebSearch"},
-			DisallowedTools:   []string{"WebFetch", "NotebookEdit"},
+			Bin:       "/opt/bin/claude",
+			StateDir:  "/s",
+			Workspace: "/w",
+			WF:        "/bin/wf",
+			Tools: harness.ToolPolicy{
+				MCP:             harness.MCPPolicy{Mode: harness.MCPOnly, Config: "/etc/mcp.json"},
+				AllowedTools:    []string{"Bash(git *)", "WebSearch"},
+				DisallowedTools: []string{"WebFetch", "NotebookEdit"},
+			},
 		}
 		got := strings.Join(buildArgv(t, cl, s), " ")
 		for _, want := range []string{
@@ -427,9 +428,9 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			}
 		}
 		// Seed launch keeps Bin, MCP policy, and DisallowedTools for cache prefix
-		// parity, but never grants ExtraAllowedTools or partial-message streaming.
+		// parity, but never grants AllowedTools or partial-message streaming.
 		seed := s
-		seed.Seed = true
+		seed.Mode = harness.LaunchBridgeSeed
 		gotSeed := strings.Join(buildArgv(t, cl, seed), " ")
 		for _, want := range []string{
 			"/opt/bin/claude -p",
@@ -528,12 +529,12 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 	t.Run("claude writable workspace allowlist", func(t *testing.T) {
 		cl := harness.HeadlessFor("claude")
 
-		// Writable with workspace appends Write(//<ws>/**) and Edit(//<ws>/**) before ExtraAllowedTools.
+		// Writable with workspace appends Write(//<ws>/**) and Edit(//<ws>/**) before AllowedTools.
 		w := harness.HeadlessSpawn{
-			StateDir:          "/s",
-			Workspace:         "/w",
-			Writable:          true,
-			ExtraAllowedTools: []string{"Bash(git *)"},
+			StateDir:  "/s",
+			Workspace: "/w",
+			Writable:  true,
+			Tools:     harness.ToolPolicy{AllowedTools: []string{"Bash(git *)"}},
 		}
 		gotW := strings.Join(buildArgv(t, cl, w), " ")
 		wantSub := "Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**) Bash(git *)"
@@ -553,7 +554,7 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 
 		// Seed launch never allows workspace writes or edits even if Writable is set.
 		seed := w
-		seed.Seed = true
+		seed.Mode = harness.LaunchBridgeSeed
 		gotSeed := strings.Join(buildArgv(t, cl, seed), " ")
 		for _, forbid := range []string{"Write(//w/**)", "Edit(//w/**)"} {
 			if strings.Contains(gotSeed, forbid) {
@@ -621,12 +622,12 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			{
 				name: "fresh shared seed forces read-only and never passes ephemeral",
 				in: harness.HeadlessSpawn{
-					Seed:      true,
+					Mode:      harness.LaunchBridgeSeed,
 					Writable:  true,
 					Ephemeral: true,
 					Sandbox:   harness.SandboxDangerFullAccess,
 					Profile:   "review",
-					NoMCP:     true,
+					Tools:     harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPNone}},
 					Workspace: "/w",
 					StateDir:  "/s",
 					Model:     "gpt-6.2-astra",
@@ -637,52 +638,55 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			{
 				name: "bridge fork forces read-only sandbox_mode and omits ephemeral",
 				in: harness.HeadlessSpawn{
-					Seed:      true,
-					ForkOf:    "thread-parent",
-					Writable:  true,
-					Ephemeral: true,
-					Profile:   "review",
-					NoMCP:     true,
-					Workspace: "/w",
-					StateDir:  "/s",
-					Model:     "gpt-6.2-mini",
-					Effort:    "low",
+					Mode:          harness.LaunchBridgeSeed,
+					ParentSession: "thread-parent",
+					Writable:      true,
+					Ephemeral:     true,
+					Profile:       "review",
+					Tools:         harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPNone}},
+					Workspace:     "/w",
+					StateDir:      "/s",
+					Model:         "gpt-6.2-mini",
+					Effort:        "low",
 				},
 				want: `codex exec -p review -C /s fork --skip-git-repo-check -c sandbox_mode="read-only" -c approval_policy="never" -c mcp_servers={} -m gpt-6.2-mini -c model_reasoning_effort=low --json thread-parent -`,
 			},
 			{
 				name: "forked leaf child default sandbox with ephemeral",
 				in: harness.HeadlessSpawn{
-					ForkOf:    "thread-parent",
-					Ephemeral: true,
-					Workspace: "/w",
-					StateDir:  "/s",
-					Model:     "gpt-6.2-astra",
-					Effort:    "high",
+					Mode:          harness.LaunchFork,
+					ParentSession: "thread-parent",
+					Ephemeral:     true,
+					Workspace:     "/w",
+					StateDir:      "/s",
+					Model:         "gpt-6.2-astra",
+					Effort:        "high",
 				},
 				want: `codex exec -C /s fork --skip-git-repo-check -c sandbox_mode="danger-full-access" -c approval_policy="never" -m gpt-6.2-astra -c model_reasoning_effort=high --ephemeral --json thread-parent -`,
 			},
 			{
 				name: "forked non-leaf child omits ephemeral and honors explicit sandbox",
 				in: harness.HeadlessSpawn{
-					ForkOf:    "thread-parent",
-					Ephemeral: false,
-					Sandbox:   harness.SandboxReadOnly,
-					Profile:   "review",
-					NoMCP:     true,
-					StateDir:  "/s",
+					Mode:          harness.LaunchFork,
+					ParentSession: "thread-parent",
+					Ephemeral:     false,
+					Sandbox:       harness.SandboxReadOnly,
+					Profile:       "review",
+					Tools:         harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPNone}},
+					StateDir:      "/s",
 				},
 				want: `codex exec -p review -C /s fork --skip-git-repo-check -c sandbox_mode="read-only" -c approval_policy="never" -c mcp_servers={} --json thread-parent -`,
 			},
 			{
 				name: "forked writable child with inherit sandbox omits sandbox_mode and passes ephemeral",
 				in: harness.HeadlessSpawn{
-					ForkOf:    "thread-parent",
-					Writable:  true,
-					Ephemeral: true,
-					Sandbox:   harness.SandboxInherit,
-					Workspace: "/w",
-					StateDir:  "/s",
+					Mode:          harness.LaunchFork,
+					ParentSession: "thread-parent",
+					Writable:      true,
+					Ephemeral:     true,
+					Sandbox:       harness.SandboxInherit,
+					Workspace:     "/w",
+					StateDir:      "/s",
 				},
 				want: `codex exec -C /w --add-dir /s fork --skip-git-repo-check -c approval_policy="never" --ephemeral --json thread-parent -`,
 			},
@@ -699,14 +703,14 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 		// Claude 1-turn cross-model bridge fork retains --resume, --fork-session,
 		// --exclude-dynamic-system-prompt-sections, --settings guard hook, and dontAsk.
 		bridgeArgv := strings.Join(buildArgv(t, cl, harness.HeadlessSpawn{
-			Seed:      true,
-			ForkOf:    "parent-uuid",
-			Session:   "bridge-uuid",
-			Model:     "claude-haiku-4-5",
-			Effort:    "low",
-			StateDir:  "/s",
-			Workspace: "/w",
-			Writable:  true,
+			Mode:          harness.LaunchBridgeSeed,
+			ParentSession: "parent-uuid",
+			Session:       "bridge-uuid",
+			Model:         "claude-haiku-4-5",
+			Effort:        "low",
+			StateDir:      "/s",
+			Workspace:     "/w",
+			Writable:      true,
 		}), " ")
 		for _, want := range []string{
 			"--model claude-haiku-4-5 --effort low",
@@ -724,11 +728,12 @@ func TestHeadlessAdditiveLaunchControls(t *testing.T) {
 			t.Errorf("claude bridge argv must not pass --append-system-prompt-file:\n%s", bridgeArgv)
 		}
 		claudeLeafArgv := buildArgv(t, cl, harness.HeadlessSpawn{
-			ForkOf:    "parent-uuid",
-			Session:   "child-uuid",
-			Ephemeral: true,
-			StateDir:  "/s",
-			Workspace: "/w",
+			Mode:          harness.LaunchFork,
+			ParentSession: "parent-uuid",
+			Session:       "child-uuid",
+			Ephemeral:     true,
+			StateDir:      "/s",
+			Workspace:     "/w",
 		})
 		if slices.Contains(claudeLeafArgv, "--ephemeral") {
 			t.Errorf("claude forked leaf argv must never emit --ephemeral: %v", claudeLeafArgv)
@@ -799,7 +804,7 @@ func TestHeadlessPromptDeliveryNoReadOnlyHeredoc(t *testing.T) {
 	for _, tc := range cases {
 		var got bool
 		if hl := harness.HeadlessFor(tc.name); hl != nil {
-			got = hl.PromptDelivery().NoReadOnlyHeredoc
+			got = hl.Spec().PromptDelivery.NoReadOnlyHeredoc
 		}
 		if got != tc.want {
 			t.Errorf("HeadlessFor(%q).PromptDelivery().NoReadOnlyHeredoc = %v, want %v", tc.name, got, tc.want)
@@ -909,18 +914,20 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 
 	t.Run("claude resume argv omits fork-session, session-id, and exclude-dynamic-system-prompt-sections", func(t *testing.T) {
 		got := strings.Join(buildArgv(t, cl, harness.HeadlessSpawn{
-			ResumeOf:          "sess-claude-1",
-			Session:           "ignored-session-id",
-			Model:             "claude-opus-4-6",
-			Effort:            "high",
-			Workspace:         "/w",
-			StateDir:          "/s",
-			WF:                "/bin/workflow",
-			Writable:          true,
-			NoMCP:             true,
-			MCPConfig:         "/etc/mcp.json",
-			DisallowedTools:   []string{"WebFetch"},
-			ExtraAllowedTools: []string{"WebSearch"},
+			Mode:          harness.LaunchResume,
+			ParentSession: "sess-claude-1",
+			Session:       "ignored-session-id",
+			Model:         "claude-opus-4-6",
+			Effort:        "high",
+			Workspace:     "/w",
+			StateDir:      "/s",
+			WF:            "/bin/workflow",
+			Writable:      true,
+			Tools: harness.ToolPolicy{
+				MCP:             harness.MCPPolicy{Mode: harness.MCPOnly, Config: "/etc/mcp.json"},
+				DisallowedTools: []string{"WebFetch"},
+				AllowedTools:    []string{"WebSearch"},
+			},
 		}), " ")
 		want := `claude -p --model claude-opus-4-6 --effort high --resume sess-claude-1 --strict-mcp-config --mcp-config /etc/mcp.json --disallowedTools WebFetch --dangerously-skip-permissions --add-dir /s --output-format stream-json --verbose --include-partial-messages --allowedTools Bash(/bin/workflow *) Bash(cd /w *) Read Grep Glob Write(//s/**) Edit(//s/**) Write(//w/**) Edit(//w/**) WebSearch`
 		if got != want {
@@ -933,17 +940,25 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 		}
 	})
 
-	t.Run("codex resume argv uses exec resume and omits --ephemeral", func(t *testing.T) {
+	t.Run("codex resume argv uses exec resume and rejects Ephemeral", func(t *testing.T) {
+		if _, err := cx.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+			Mode:          harness.LaunchResume,
+			ParentSession: "thread-cx-1",
+			Ephemeral:     true,
+			StateDir:      "/s",
+		}); err == nil {
+			t.Fatal("codex resume with Ephemeral=true must fail Validate()")
+		}
 		readOnly := strings.Join(buildArgv(t, cx, harness.HeadlessSpawn{
-			ResumeOf:  "thread-cx-1",
-			Ephemeral: true,
-			Profile:   "dev",
-			NoMCP:     true,
-			Sandbox:   harness.SandboxReadOnly,
-			Model:     "gpt-6.2-astra",
-			Effort:    "xhigh",
-			Workspace: "/w",
-			StateDir:  "/s",
+			Mode:          harness.LaunchResume,
+			ParentSession: "thread-cx-1",
+			Profile:       "dev",
+			Tools:         harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPNone}},
+			Sandbox:       harness.SandboxReadOnly,
+			Model:         "gpt-6.2-astra",
+			Effort:        "xhigh",
+			Workspace:     "/w",
+			StateDir:      "/s",
 		}), " ")
 		wantRO := `codex exec -p dev -C /s resume --skip-git-repo-check -c sandbox_mode="read-only" -c approval_policy="never" -c mcp_servers={} -m gpt-6.2-astra -c model_reasoning_effort=xhigh --json thread-cx-1 -`
 		if readOnly != wantRO {
@@ -954,11 +969,11 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 		}
 
 		writable := strings.Join(buildArgv(t, cx, harness.HeadlessSpawn{
-			ResumeOf:  "thread-cx-2",
-			Writable:  true,
-			Ephemeral: true,
-			Workspace: "/w",
-			StateDir:  "/s",
+			Mode:          harness.LaunchResume,
+			ParentSession: "thread-cx-2",
+			Writable:      true,
+			Workspace:     "/w",
+			StateDir:      "/s",
 		}), " ")
 		wantWR := `codex exec -C /w --add-dir /s resume --skip-git-repo-check -c sandbox_mode="danger-full-access" -c approval_policy="never" --json thread-cx-2 -`
 		if writable != wantWR {
@@ -968,13 +983,14 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 
 	t.Run("agy resume argv omits --new-project and passes --resume", func(t *testing.T) {
 		readOnly := strings.Join(buildArgv(t, ag, harness.HeadlessSpawn{
-			ResumeOf:  "conv-agy-1",
-			Model:     "gemini-4-neon-medium",
-			Effort:    "high",
-			Sandbox:   harness.SandboxReadOnly,
-			Workspace: "/w",
-			StateDir:  "/s",
-			WF:        "/bin/workflow",
+			Mode:          harness.LaunchResume,
+			ParentSession: "conv-agy-1",
+			Model:         "gemini-4-neon-medium",
+			Effort:        "high",
+			Sandbox:       harness.SandboxReadOnly,
+			Workspace:     "/w",
+			StateDir:      "/s",
+			WF:            "/bin/workflow",
 		}), " ")
 		wantRO := `agy --no-server --resume conv-agy-1 --model gemini-4-neon-medium --effort high --sandbox --add-dir /s --settings {"agentMode":"","permissions":{"allow":["command(/bin/workflow)","read_file(/w/**)","read_file(/s/**)","write_file(/s/**)","edit_file(/s/**)"],"deny":["write_file(/w/**)","write_file(/w)","edit_file(/w/**)","edit_file(/w)"]}} --output-format stream-json`
 		if readOnly != wantRO {
@@ -985,12 +1001,13 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 		}
 
 		writable := strings.Join(buildArgv(t, ag, harness.HeadlessSpawn{
-			ResumeOf:  "conv-agy-2",
-			Model:     "gemini-4-neon-medium",
-			Effort:    "medium",
-			Writable:  true,
-			Workspace: "/w",
-			StateDir:  "/s",
+			Mode:          harness.LaunchResume,
+			ParentSession: "conv-agy-2",
+			Model:         "gemini-4-neon-medium",
+			Effort:        "medium",
+			Writable:      true,
+			Workspace:     "/w",
+			StateDir:      "/s",
 		}), " ")
 		wantWR := `agy --no-server --resume conv-agy-2 --model gemini-4-neon-medium --effort medium --mode auto --dangerously-skip-permissions --add-dir /s --output-format stream-json`
 		if writable != wantWR {
@@ -998,20 +1015,23 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 		}
 	})
 
-	t.Run("Resumer metadata", func(t *testing.T) {
+	t.Run("Resumer metadata and StreamAccounting", func(t *testing.T) {
 		clRes := cl.Resume()
-		if clRes == nil || len(clRes.Meta().ProbeArgs) != 0 || clRes.Meta().CumulativeTokens || !clRes.Meta().CumulativeCost || clRes.Meta().EphemeralUnresumable {
-			t.Errorf("claude Resume() = %+v", clRes)
+		clAcc := cl.Spec().Accounting
+		if clRes == nil || len(clRes.Meta().ProbeArgs) != 0 || clAcc.CumulativeTokens || !clAcc.CumulativeCost || clRes.Meta().EphemeralUnresumable {
+			t.Errorf("claude Resume() = %+v, Accounting = %+v", clRes, clAcc)
 		}
 		// EphemeralUnresumable governs both current ephemeral Codex leaf forks and
 		// historical journals whose HeadlessStartedData.Ephemeral is true.
 		cxRes := cx.Resume()
-		if cxRes == nil || !slices.Equal(cxRes.Meta().ProbeArgs, []string{"exec", "resume", "--help"}) || !cxRes.Meta().CumulativeTokens || cxRes.Meta().CumulativeCost || !cxRes.Meta().EphemeralUnresumable {
-			t.Errorf("codex Resume() = %+v", cxRes)
+		cxAcc := cx.Spec().Accounting
+		if cxRes == nil || !slices.Equal(cxRes.Meta().ProbeArgs, []string{"exec", "resume", "--help"}) || !cxAcc.CumulativeTokens || cxAcc.CumulativeCost || !cxRes.Meta().EphemeralUnresumable {
+			t.Errorf("codex Resume() = %+v, Accounting = %+v", cxRes, cxAcc)
 		}
 		agRes := ag.Resume()
-		if agRes == nil || len(agRes.Meta().ProbeArgs) != 0 || agRes.Meta().CumulativeTokens || agRes.Meta().CumulativeCost || agRes.Meta().EphemeralUnresumable {
-			t.Errorf("agy Resume() = %+v", agRes)
+		agAcc := ag.Spec().Accounting
+		if agRes == nil || len(agRes.Meta().ProbeArgs) != 0 || agAcc.CumulativeTokens || agAcc.CumulativeCost || agRes.Meta().EphemeralUnresumable {
+			t.Errorf("agy Resume() = %+v, Accounting = %+v", agRes, agAcc)
 		}
 		for _, h := range []string{"generic", "pi", "opencode", "unknown"} {
 			if got := harness.HeadlessFor(h); got != nil {
@@ -1024,13 +1044,15 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 func TestClaudeBuiltinToolsNoSkillsAndSkillIsolation(t *testing.T) {
 	cl := harness.HeadlessFor("claude")
 
-	t.Run("non-seed passes --tools verbatim without injecting Bash and --disable-slash-commands for NoSkills", func(t *testing.T) {
+	t.Run("non-seed passes --tools verbatim without injecting Bash and --disable-slash-commands for SkillsNone", func(t *testing.T) {
 		plan, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
-			Workspace:    "/w",
-			StateDir:     "/s",
-			WF:           "/bin/wf",
-			BuiltinTools: []string{"Read", "Grep", "Read"},
-			NoSkills:     true,
+			Workspace: "/w",
+			StateDir:  "/s",
+			WF:        "/bin/wf",
+			Tools: harness.ToolPolicy{
+				BuiltinTools: []string{"Read", "Grep", "Read"},
+				Skills:       harness.SkillPolicy{Mode: harness.SkillsNone},
+			},
 		})
 		if err != nil {
 			t.Fatalf("BuildLaunch: %v", err)
@@ -1043,7 +1065,7 @@ func TestClaudeBuiltinToolsNoSkillsAndSkillIsolation(t *testing.T) {
 			t.Fatalf("expected --tools Grep,Read verbatim (no Bash), got %v", plan.Argv)
 		}
 		if !slices.Contains(plan.Argv, "--disable-slash-commands") {
-			t.Fatalf("expected --disable-slash-commands on NoSkills, got %v", plan.Argv)
+			t.Fatalf("expected --disable-slash-commands on SkillsNone, got %v", plan.Argv)
 		}
 		if permIdx := slices.Index(plan.Argv, "--dangerously-skip-permissions"); idx >= permIdx {
 			t.Errorf("--tools (idx %d) should precede permission flags (idx %d): %v", idx, permIdx, plan.Argv)
@@ -1052,12 +1074,20 @@ func TestClaudeBuiltinToolsNoSkillsAndSkillIsolation(t *testing.T) {
 
 	t.Run("none emits empty --tools arg and default emits default on both normal and seed", func(t *testing.T) {
 		for _, seed := range []bool{false, true} {
+			mode := harness.LaunchFresh
+			parent := ""
+			if seed {
+				mode = harness.LaunchBridgeSeed
+				parent = "parent-1"
+			}
 			nonePlan, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
-				StateDir:     "/s",
-				Seed:         seed,
-				ForkOf:       "parent-1",
-				BuiltinTools: []string{"none"},
-				NoSkills:     true,
+				StateDir:      "/s",
+				Mode:          mode,
+				ParentSession: parent,
+				Tools: harness.ToolPolicy{
+					BuiltinTools: []string{"none"},
+					Skills:       harness.SkillPolicy{Mode: harness.SkillsNone},
+				},
 			})
 			if err != nil {
 				t.Fatalf("BuildLaunch(seed=%v, none): %v", seed, err)
@@ -1076,9 +1106,9 @@ func TestClaudeBuiltinToolsNoSkillsAndSkillIsolation(t *testing.T) {
 			}
 
 			defPlan, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
-				StateDir:     "/s",
-				Seed:         seed,
-				BuiltinTools: []string{"default"},
+				StateDir: "/s",
+				Mode:     mode,
+				Tools:    harness.ToolPolicy{BuiltinTools: []string{"default"}},
 			})
 			if err != nil {
 				t.Fatalf("BuildLaunch(seed=%v, default): %v", seed, err)
@@ -1090,35 +1120,35 @@ func TestClaudeBuiltinToolsNoSkillsAndSkillIsolation(t *testing.T) {
 		}
 	})
 
-	t.Run("DisabledSkillPaths reports skill-isolation unsupported without passing --disable-slash-commands", func(t *testing.T) {
+	t.Run("SkillsDisable reports skill-isolation unsupported without passing --disable-slash-commands", func(t *testing.T) {
 		plan, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
-			StateDir:           "/s",
-			DisabledSkillPaths: []string{"/skills/foo/SKILL.md"},
+			StateDir: "/s",
+			Tools:    harness.ToolPolicy{Skills: harness.SkillPolicy{Mode: harness.SkillsDisable, DisablePaths: []string{"/skills/foo/SKILL.md"}}},
 		})
 		if err != nil {
 			t.Fatalf("BuildLaunch: %v", err)
 		}
 		if slices.Contains(plan.Argv, "--disable-slash-commands") {
-			t.Fatalf("Claude must not silently map DisabledSkillPaths to --disable-slash-commands: %v", plan.Argv)
+			t.Fatalf("Claude must not silently map SkillsDisable to --disable-slash-commands: %v", plan.Argv)
 		}
 		if len(plan.Unsupported) != 1 || plan.Unsupported[0].Feature != "skill-isolation" {
 			t.Fatalf("expected skill-isolation UnsupportedOption, got %+v", plan.Unsupported)
 		}
 	})
 
-	t.Run("ToolPrefixKey includes BuiltinTools and NoSkills and ignores default and DisabledSkillPaths", func(t *testing.T) {
-		if got := cl.ToolPrefixKey(harness.HeadlessToolPolicy{BuiltinTools: []string{"default"}}); got != "" {
+	t.Run("ToolPrefixKey includes BuiltinTools and SkillsNone and ignores default and SkillsDisable", func(t *testing.T) {
+		if got := cl.ToolPrefixKey(harness.ToolPolicy{BuiltinTools: []string{"default"}}); got != "" {
 			t.Errorf("ToolPrefixKey(default) = %q, want empty", got)
 		}
-		if got := cl.ToolPrefixKey(harness.HeadlessToolPolicy{DisabledSkillPaths: []string{"/a/SKILL.md"}}); got != "" {
-			t.Errorf("ToolPrefixKey(DisabledSkillPaths) = %q, want empty", got)
+		if got := cl.ToolPrefixKey(harness.ToolPolicy{Skills: harness.SkillPolicy{Mode: harness.SkillsDisable, DisablePaths: []string{"/a/SKILL.md"}}}); got != "" {
+			t.Errorf("ToolPrefixKey(SkillsDisable) = %q, want empty", got)
 		}
-		k1 := cl.ToolPrefixKey(harness.HeadlessToolPolicy{BuiltinTools: []string{"Read", "Grep"}, NoSkills: true})
-		k2 := cl.ToolPrefixKey(harness.HeadlessToolPolicy{BuiltinTools: []string{"Grep", "Read"}, NoSkills: true})
+		k1 := cl.ToolPrefixKey(harness.ToolPolicy{BuiltinTools: []string{"Read", "Grep"}, Skills: harness.SkillPolicy{Mode: harness.SkillsNone}})
+		k2 := cl.ToolPrefixKey(harness.ToolPolicy{BuiltinTools: []string{"Grep", "Read"}, Skills: harness.SkillPolicy{Mode: harness.SkillsNone}})
 		if k1 == "" || k1 != k2 || !strings.Contains(k1, `builtin-tools=["Grep","Read"]`) || !strings.Contains(k1, "no-skills") {
 			t.Errorf("unexpected Claude ToolPrefixKey: k1=%q k2=%q", k1, k2)
 		}
-		kNone := cl.ToolPrefixKey(harness.HeadlessToolPolicy{BuiltinTools: []string{"none"}})
+		kNone := cl.ToolPrefixKey(harness.ToolPolicy{BuiltinTools: []string{"none"}})
 		if kNone == "" || kNone == k1 {
 			t.Errorf("none ToolPrefixKey = %q, want distinct non-empty", kNone)
 		}
@@ -1130,20 +1160,20 @@ func TestCodexSeedSandboxInherit(t *testing.T) {
 
 	t.Run("exec fork seed omits sandbox_mode on SandboxInherit and retains read-only otherwise", func(t *testing.T) {
 		inheritArgv := strings.Join(buildArgv(t, cx, harness.HeadlessSpawn{
-			Seed:     true,
-			ForkOf:   "thread-1",
-			StateDir: "/s",
-			Sandbox:  harness.SandboxInherit,
+			Mode:          harness.LaunchBridgeSeed,
+			ParentSession: "thread-1",
+			StateDir:      "/s",
+			Sandbox:       harness.SandboxInherit,
 		}), " ")
 		if strings.Contains(inheritArgv, "sandbox_mode") || strings.Contains(inheritArgv, "read-only") {
 			t.Fatalf("fork seed with SandboxInherit must omit sandbox_mode=read-only:\n%s", inheritArgv)
 		}
 		for _, sb := range []harness.HeadlessSandbox{harness.SandboxDefault, harness.SandboxOff, harness.SandboxReadOnly, harness.SandboxWorkspaceWrite, harness.SandboxDangerFullAccess} {
 			argv := strings.Join(buildArgv(t, cx, harness.HeadlessSpawn{
-				Seed:     true,
-				ForkOf:   "thread-1",
-				StateDir: "/s",
-				Sandbox:  sb,
+				Mode:          harness.LaunchBridgeSeed,
+				ParentSession: "thread-1",
+				StateDir:      "/s",
+				Sandbox:       sb,
 			}), " ")
 			if !strings.Contains(argv, `sandbox_mode="read-only"`) {
 				t.Errorf("fork seed with Sandbox=%q must retain sandbox_mode=\"read-only\":\n%s", sb, argv)
@@ -1153,7 +1183,7 @@ func TestCodexSeedSandboxInherit(t *testing.T) {
 
 	t.Run("exec fresh seed omits -s read-only on SandboxInherit and retains read-only otherwise", func(t *testing.T) {
 		inheritArgv := buildArgv(t, cx, harness.HeadlessSpawn{
-			Seed:     true,
+			Mode:     harness.LaunchBridgeSeed,
 			StateDir: "/s",
 			Sandbox:  harness.SandboxInherit,
 		})
@@ -1161,7 +1191,7 @@ func TestCodexSeedSandboxInherit(t *testing.T) {
 			t.Fatalf("fresh seed with SandboxInherit must omit -s read-only: %v", inheritArgv)
 		}
 		defArgv := strings.Join(buildArgv(t, cx, harness.HeadlessSpawn{
-			Seed:     true,
+			Mode:     harness.LaunchBridgeSeed,
 			StateDir: "/s",
 			Sandbox:  harness.SandboxDefault,
 		}), " ")
@@ -1176,11 +1206,11 @@ func TestCodexSeedSandboxInherit(t *testing.T) {
 			Env: []string{harness.CodexTransportVar + "=app-server", "CODEX_HOME=" + t.TempDir()},
 		}
 		inheritPlan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
-			Seed:      true,
-			ForkOf:    "thread-1",
-			Workspace: "/w",
-			StateDir:  "/s",
-			Sandbox:   harness.SandboxInherit,
+			Mode:          harness.LaunchBridgeSeed,
+			ParentSession: "thread-1",
+			Workspace:     "/w",
+			StateDir:      "/s",
+			Sandbox:       harness.SandboxInherit,
 		})
 		if err != nil || inheritPlan.Driver == nil {
 			t.Fatalf("app-server inherit seed BuildLaunch: %+v, %v", inheritPlan, err)
@@ -1194,11 +1224,11 @@ func TestCodexSeedSandboxInherit(t *testing.T) {
 		}
 
 		roPlan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
-			Seed:      true,
-			ForkOf:    "thread-1",
-			Workspace: "/w",
-			StateDir:  "/s",
-			Sandbox:   harness.SandboxWorkspaceWrite,
+			Mode:          harness.LaunchBridgeSeed,
+			ParentSession: "thread-1",
+			Workspace:     "/w",
+			StateDir:      "/s",
+			Sandbox:       harness.SandboxWorkspaceWrite,
 		})
 		if err != nil || roPlan.Driver == nil {
 			t.Fatalf("app-server non-inherit seed BuildLaunch: %+v, %v", roPlan, err)

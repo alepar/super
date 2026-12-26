@@ -567,7 +567,7 @@ func TestHeadlessSupervisorDrivenCodexAppServerLifecycle(t *testing.T) {
 		if !st.Exited || !st.Quiet || st.Code != 0 || len(st.MCPFailed) != 0 || len(st.MCPToolViolations) != 0 {
 			t.Fatalf("status = %+v, want Exited=true Quiet=true Code=0", st)
 		}
-		reading := cx.ReadStream(h.Out)
+		reading := cx.ReadStream(harness.StreamReadContext{}, h.Out)
 		if reading.End != harness.HeadlessEndTurn || reading.LastMessage != "ALL_GREEN" || !reading.PerCallTurnUsage ||
 			reading.Usage.InputTokens != 1000 || reading.Usage.CacheReadTokens != 5000 || reading.Usage.OutputTokens != 45 {
 			t.Fatalf("ReadStream = %+v", reading)
@@ -587,7 +587,7 @@ func TestHeadlessSupervisorDrivenCodexAppServerLifecycle(t *testing.T) {
 		// Wait until Call 1 token_usage is flushed to .stdout while child is still running.
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			if cx.ReadStream(h.Out).Usage.TotalTokens > 0 {
+			if cx.ReadStream(harness.StreamReadContext{}, h.Out).Usage.TotalTokens > 0 {
 				break
 			}
 			time.Sleep(25 * time.Millisecond)
@@ -596,7 +596,7 @@ func TestHeadlessSupervisorDrivenCodexAppServerLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitState(t, h, HeadlessExited)
-		reading := cx.ReadStream(h.Out)
+		reading := cx.ReadStream(harness.StreamReadContext{}, h.Out)
 		if !reading.PerCallTurnUsage || reading.Usage.InputTokens != 1000 || reading.Usage.CacheReadTokens != 5000 || reading.Usage.OutputTokens != 45 {
 			t.Fatalf("partial usage lost on mid-turn stop: %+v", reading)
 		}

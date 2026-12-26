@@ -15,29 +15,30 @@ import (
 )
 
 func TestBuiltinToolsAndSkillsDispatchLintHashAndMerge(t *testing.T) {
-	// 1. Existing definition without BuiltinTools / NoSkills / DisableSkills keeps identical Dispatch & Hash.
-	legacy := buildToolPolicyDef(Model("sonnet"), NoMCP(), AllowedTools("WebSearch"))
-	if got, want := Inspect(legacy).States[0].Dispatch, `model=sonnet no-mcp allowed-tools=["WebSearch"]`; got != want {
+	// 1. Existing definition without BuiltinTools / Skills keeps identical Dispatch & Hash.
+	legacy := buildToolPolicyDef(Model("sonnet"), MCPNone(), AllowedTools("WebSearch"))
+	if got, want := Inspect(legacy).States[0].Dispatch, `model=sonnet mcp=none allowed-tools=["WebSearch"]`; got != want {
 		t.Fatalf("legacy Inspect Dispatch = %q, want %q", got, want)
 	}
-	if strings.Contains(ToolPolicy{NoMCP: true}.String(), "builtin-tools") ||
-		strings.Contains(ToolPolicy{NoMCP: true}.String(), "no-skills") ||
-		strings.Contains(ToolPolicy{NoMCP: true}.String(), "disable-skills") {
-		t.Fatalf("empty new fields leaked into ToolPolicy.String(): %q", ToolPolicy{NoMCP: true}.String())
+	mcpNonePol := ToolPolicy{MCP: MCPPolicy{Mode: MCPModeNone}}
+	if strings.Contains(mcpNonePol.String(), "builtin-tools") ||
+		strings.Contains(mcpNonePol.String(), "skills=") ||
+		strings.Contains(mcpNonePol.String(), "disable-skills") {
+		t.Fatalf("empty new fields leaked into ToolPolicy.String(): %q", mcpNonePol.String())
 	}
 
-	// 2. Canonicalization, Inspect, Render, Def.Hash() stability for BuiltinTools + NoSkills / DisableSkills.
+	// 2. Canonicalization, Inspect, Render, Def.Hash() stability for BuiltinTools + SkillsNone / DisableSkills.
 	d1 := buildToolPolicyDef(
 		Model("sonnet"),
 		BuiltinTools("Read", "Grep", "Read"),
-		NoSkills(),
+		SkillsNone(),
 	)
 	d2 := buildToolPolicyDef(
-		NoSkills(),
+		SkillsNone(),
 		BuiltinTools("Grep", "Read"),
 		Model("sonnet"),
 	)
-	const wantLine = `model=sonnet builtin-tools=["Grep","Read"] no-skills`
+	const wantLine = `model=sonnet builtin-tools=["Grep","Read"] skills=none`
 	if got := Inspect(d1).States[0].Dispatch; got != wantLine {
 		t.Fatalf("Inspect Dispatch =\n  %s\nwant\n  %s", got, wantLine)
 	}
@@ -78,25 +79,26 @@ func TestBuiltinToolsAndSkillsDispatchLintHashAndMerge(t *testing.T) {
 
 	// 3. Lint failures under RuleDispatchHint.
 	bad := map[string][]DispatchOption{
-		"empty BuiltinTools":             {BuiltinTools()},
-		"blank BuiltinTools name":        {BuiltinTools("")},
-		"leading dash BuiltinTools":      {BuiltinTools("-tools")},
-		"parens BuiltinTools":            {BuiltinTools("Bash(git *)")},
-		"comma BuiltinTools":             {BuiltinTools("Read,Grep")},
-		"space BuiltinTools":             {BuiltinTools("Read Grep")},
-		"control BuiltinTools":           {BuiltinTools("Read\x00")},
-		"default combined with tool":     {BuiltinTools("default", "Read")},
-		"none combined with tool":        {BuiltinTools("none", "Bash")},
-		"default combined with none":     {BuiltinTools("default", "none")},
-		"repeated BuiltinTools":          {BuiltinTools("Read"), BuiltinTools("Grep")},
-		"repeated NoSkills":              {NoSkills(), NoSkills()},
-		"empty DisableSkills":            {DisableSkills()},
-		"blank DisableSkills":            {DisableSkills("")},
-		"dotdot DisableSkills":           {DisableSkills("../escape/SKILL.md")},
-		"backslash DisableSkills":        {DisableSkills(`a\b/SKILL.md`)},
-		"leading dash DisableSkills":     {DisableSkills("-x/SKILL.md")},
-		"repeated DisableSkills":         {DisableSkills("a/SKILL.md"), DisableSkills("b/SKILL.md")},
-		"contradictory NoSkills+Disable": {NoSkills(), DisableSkills(".skills/a/SKILL.md")},
+		"empty BuiltinTools":                {BuiltinTools()},
+		"blank BuiltinTools name":           {BuiltinTools("")},
+		"leading dash BuiltinTools":         {BuiltinTools("-tools")},
+		"parens BuiltinTools":               {BuiltinTools("Bash(git *)")},
+		"comma BuiltinTools":                {BuiltinTools("Read,Grep")},
+		"space BuiltinTools":                {BuiltinTools("Read Grep")},
+		"control BuiltinTools":              {BuiltinTools("Read\x00")},
+		"default combined with tool":        {BuiltinTools("default", "Read")},
+		"none combined with tool":           {BuiltinTools("none", "Bash")},
+		"default combined with none":        {BuiltinTools("default", "none")},
+		"repeated BuiltinTools":             {BuiltinTools("Read"), BuiltinTools("Grep")},
+		"repeated SkillsNone":               {SkillsNone(), SkillsNone()},
+		"repeated SkillsDefault+SkillsNone": {SkillsDefault(), SkillsNone()},
+		"empty DisableSkills":               {DisableSkills()},
+		"blank DisableSkills":               {DisableSkills("")},
+		"dotdot DisableSkills":              {DisableSkills("../escape/SKILL.md")},
+		"backslash DisableSkills":           {DisableSkills(`a\b/SKILL.md`)},
+		"leading dash DisableSkills":        {DisableSkills("-x/SKILL.md")},
+		"repeated DisableSkills":            {DisableSkills("a/SKILL.md"), DisableSkills("b/SKILL.md")},
+		"contradictory SkillsNone+Disable":  {SkillsNone(), DisableSkills(".skills/a/SKILL.md")},
 	}
 	for name, opts := range bad {
 		t.Run("lint/"+name, func(t *testing.T) {
@@ -125,7 +127,8 @@ func TestBuiltinToolsAndSkillsDispatchLintHashAndMerge(t *testing.T) {
 
 	for name, opt := range map[string]DispatchOption{
 		"BuiltinTools":  BuiltinTools("Read"),
-		"NoSkills":      NoSkills(),
+		"SkillsDefault": SkillsDefault(),
+		"SkillsNone":    SkillsNone(),
 		"DisableSkills": DisableSkills("a/SKILL.md"),
 	} {
 		t.Run("composite/"+name, func(t *testing.T) {
@@ -162,35 +165,40 @@ func TestBuiltinToolsAndSkillsDispatchLintHashAndMerge(t *testing.T) {
 		})
 	}
 
-	// 5. mergeToolPolicy semantics.
+	// 5. ToolPolicy.Merge semantics.
 	base := ToolPolicy{
-		BuiltinTools:       []string{"Read", "Grep"},
-		DisabledSkillPaths: []string{"/skills/a/SKILL.md"},
+		BuiltinTools: []string{"Read", "Grep"},
+		Skills:       SkillPolicy{Mode: SkillModeDisable, DisablePaths: []string{"/skills/a/SKILL.md"}},
 	}
 	// Overlay replaces BuiltinTools.
-	replaced := mergeToolPolicy(base, ToolPolicy{BuiltinTools: []string{"Bash"}})
+	replaced := base.Merge(ToolPolicy{BuiltinTools: []string{"Bash"}})
 	if !slices.Equal(replaced.BuiltinTools, []string{"Bash"}) {
 		t.Fatalf("BuiltinTools replace = %v, want [Bash]", replaced.BuiltinTools)
 	}
 	// Overlay ["default"] restores harness default (nil).
-	reset := mergeToolPolicy(base, ToolPolicy{BuiltinTools: []string{"default"}})
+	reset := base.Merge(ToolPolicy{BuiltinTools: []string{"default"}})
 	if len(reset.BuiltinTools) != 0 {
 		t.Fatalf("BuiltinTools default reset = %v, want nil", reset.BuiltinTools)
 	}
 	// Overlay ["none"] replaces inherited BuiltinTools.
-	nonePol := mergeToolPolicy(base, ToolPolicy{BuiltinTools: []string{"none"}})
+	nonePol := base.Merge(ToolPolicy{BuiltinTools: []string{"none"}})
 	if !slices.Equal(nonePol.BuiltinTools, []string{"none"}) {
 		t.Fatalf("BuiltinTools none = %v, want [none]", nonePol.BuiltinTools)
 	}
-	// Overlay DisabledSkillPaths appends uniquely.
-	appended := mergeToolPolicy(base, ToolPolicy{DisabledSkillPaths: []string{"/skills/a/SKILL.md", "/skills/b/SKILL.md"}})
-	if !slices.Equal(appended.DisabledSkillPaths, []string{"/skills/a/SKILL.md", "/skills/b/SKILL.md"}) {
-		t.Fatalf("DisabledSkillPaths append = %v", appended.DisabledSkillPaths)
+	// Overlay SkillsDisable appends uniquely.
+	appended := base.Merge(ToolPolicy{Skills: SkillPolicy{Mode: SkillModeDisable, DisablePaths: []string{"/skills/a/SKILL.md", "/skills/b/SKILL.md"}}})
+	if appended.Skills.Mode != SkillModeDisable || !slices.Equal(appended.Skills.DisablePaths, []string{"/skills/a/SKILL.md", "/skills/b/SKILL.md"}) {
+		t.Fatalf("SkillsDisable append = %+v", appended.Skills)
 	}
-	// Overlay NoSkills with empty DisabledSkillPaths sets NoSkills and clears inherited DisabledSkillPaths.
-	cleared := mergeToolPolicy(base, ToolPolicy{NoSkills: true})
-	if !cleared.NoSkills || len(cleared.DisabledSkillPaths) != 0 {
-		t.Fatalf("NoSkills clear = %+v, want NoSkills=true and empty DisabledSkillPaths", cleared)
+	// Overlay SkillsNone clears inherited DisablePaths.
+	cleared := base.Merge(ToolPolicy{Skills: SkillPolicy{Mode: SkillModeNone}})
+	if cleared.Skills.Mode != SkillModeNone || len(cleared.Skills.DisablePaths) != 0 {
+		t.Fatalf("SkillsNone clear = %+v, want SkillsNone and empty DisablePaths", cleared.Skills)
+	}
+	// Overlay SkillsDefault resets SkillsNone back to default!
+	restored := cleared.Merge(ToolPolicy{Skills: SkillPolicy{Mode: SkillModeDefault}})
+	if restored.Skills.Mode != SkillModeDefault || len(restored.Skills.DisablePaths) != 0 {
+		t.Fatalf("SkillsDefault reset = %+v, want SkillsDefault", restored.Skills)
 	}
 
 	// 6. effectiveToolPolicy resolves relative DisabledSkillPaths against workspace and rejects without workspace.
@@ -216,8 +224,8 @@ func TestBuiltinToolsAndSkillsDispatchLintHashAndMerge(t *testing.T) {
 		t.Fatalf("HandOutAs with workspace: err=%v ins=%+v", err, insWS)
 	}
 	wantAbsSkill := filepath.Join(ws, ".skills", "heavy", "SKILL.md")
-	if !slices.Equal(insWS[0].Tools.DisabledSkillPaths, []string{wantAbsSkill}) {
-		t.Fatalf("resolved DisabledSkillPaths = %v, want [%s]", insWS[0].Tools.DisabledSkillPaths, wantAbsSkill)
+	if !slices.Equal(insWS[0].Tools.Skills.DisabledPaths(), []string{wantAbsSkill}) {
+		t.Fatalf("resolved Skills.DisabledPaths = %v, want [%s]", insWS[0].Tools.Skills.DisabledPaths(), wantAbsSkill)
 	}
 
 	eNoWS := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
@@ -243,23 +251,23 @@ func TestBuiltinToolsAndSkillsDispatchLintHashAndMerge(t *testing.T) {
 
 func TestBuiltinToolsAndSkillsCLIAndProfiles(t *testing.T) {
 	// 1. HeadlessConfig.orNil() and problem().
-	if (HeadlessConfig{BuiltinTools: []string{"Read"}}).orNil() == nil {
+	if (HeadlessConfig{Tools: ToolPolicy{BuiltinTools: []string{"Read"}}}).orNil() == nil {
 		t.Error("HeadlessConfig{BuiltinTools}.orNil() = nil")
 	}
-	if (HeadlessConfig{NoSkills: true}).orNil() == nil {
-		t.Error("HeadlessConfig{NoSkills}.orNil() = nil")
+	if (HeadlessConfig{Tools: ToolPolicy{Skills: SkillPolicy{Mode: SkillModeNone}}}).orNil() == nil {
+		t.Error("HeadlessConfig{SkillsNone}.orNil() = nil")
 	}
-	if (HeadlessConfig{DisabledSkillPaths: []string{"/skills/a/SKILL.md"}}).orNil() == nil {
-		t.Error("HeadlessConfig{DisabledSkillPaths}.orNil() = nil")
+	if (HeadlessConfig{Tools: ToolPolicy{Skills: SkillPolicy{Mode: SkillModeDisable, DisablePaths: []string{"/skills/a/SKILL.md"}}}}).orNil() == nil {
+		t.Error("HeadlessConfig{SkillsDisable}.orNil() = nil")
 	}
 	for name, badCfg := range map[string]*HeadlessConfig{
-		"builtin sentinel combined":   {BuiltinTools: []string{"default", "Read"}},
-		"builtin parens":              {BuiltinTools: []string{"Bash(git *)"}},
-		"relative disable-skill":      {DisabledSkillPaths: []string{"skills/a/SKILL.md"}},
-		"no-skills + disable-skill":   {NoSkills: true, DisabledSkillPaths: []string{"/skills/a/SKILL.md"}},
-		"role no-skills + disable":    {RoleTools: map[string]ToolPolicy{"scout": {NoSkills: true, DisabledSkillPaths: []string{"/skills/a/SKILL.md"}}}},
+		"builtin sentinel combined":   {Tools: ToolPolicy{BuiltinTools: []string{"default", "Read"}}},
+		"builtin parens":              {Tools: ToolPolicy{BuiltinTools: []string{"Bash(git *)"}}},
+		"relative disable-skill":      {Tools: ToolPolicy{Skills: SkillPolicy{Mode: SkillModeDisable, DisablePaths: []string{"skills/a/SKILL.md"}}}},
+		"skills none + disable":       {Tools: ToolPolicy{Skills: SkillPolicy{Mode: SkillModeNone, DisablePaths: []string{"/skills/a/SKILL.md"}}}},
+		"role skills none + disable":  {RoleTools: map[string]ToolPolicy{"scout": {Skills: SkillPolicy{Mode: SkillModeNone, DisablePaths: []string{"/skills/a/SKILL.md"}}}}},
 		"role builtin sentinel mix":   {RoleTools: map[string]ToolPolicy{"scout": {BuiltinTools: []string{"none", "Read"}}}},
-		"role relative disable-skill": {RoleTools: map[string]ToolPolicy{"scout": {DisabledSkillPaths: []string{"rel/SKILL.md"}}}},
+		"role relative disable-skill": {RoleTools: map[string]ToolPolicy{"scout": {Skills: SkillPolicy{Mode: SkillModeDisable, DisablePaths: []string{"rel/SKILL.md"}}}}},
 	} {
 		if err := badCfg.problem(); !errors.Is(err, ErrRejected) {
 			t.Errorf("HeadlessConfig(%s).problem() = %v, want ErrRejected", name, err)
@@ -272,12 +280,14 @@ func TestBuiltinToolsAndSkillsCLIAndProfiles(t *testing.T) {
 		{"run", "x", "--headless-builtin-tools", "default,Read"},
 		{"run", "x", "--headless-builtin-tools", "none", "--headless-builtin-tools", "Read"},
 		{"run", "x", "--headless-builtin-tools", "Bash(git *)"},
-		{"run", "x", "--headless-disable-skill", "relative/SKILL.md"},
+		{"run", "x", "--headless-skills", "disable:relative/SKILL.md"},
+		{"run", "x", "--headless-skills", "bogus"},
+		{"run", "x", "--headless-skills", "none", "--headless-skills", "disable:/abs/SKILL.md"},
 		{"run", "x", "--headless-role-builtin-tools", "scout"},
 		{"run", "x", "--headless-role-builtin-tools", "scout=none,Read"},
-		{"run", "x", "--headless-role-disable-skill", "scout=relative/SKILL.md"},
-		{"run", "x", "--headless-role-no-skills", "scout", "--headless-role-disable-skill", "scout=/abs/SKILL.md"},
-		{"run", "x", "--headless-role-disable-skill", "scout=/abs/SKILL.md", "--headless-role-no-skills", "scout"},
+		{"run", "x", "--headless-role-skills", "scout=disable:relative/SKILL.md"},
+		{"run", "x", "--headless-role-skills", "scout=none", "--headless-role-skills", "scout=disable:/abs/SKILL.md"},
+		{"run", "x", "--headless-role-skills", "scout=disable:/abs/SKILL.md", "--headless-role-skills", "scout=none"},
 	} {
 		var out, errOut bytes.Buffer
 		if code := CLI(MainConfig{}, badArgs, &out, &errOut); code == 0 {
@@ -291,16 +301,28 @@ func TestBuiltinToolsAndSkillsCLIAndProfiles(t *testing.T) {
 	tomlText := `
 [profiles.p1.headless]
 builtin_tools = ["Read", "Grep"]
-disable_skills = ["/skills/base/SKILL.md"]
-role_builtin_tools = { scout = ["Read"], writer = ["Bash", "Edit"] }
-role_no_skills = ["judge"]
-role_disable_skills = { scout = ["/skills/scout/SKILL.md"] }
+skills = "disable:/skills/base/SKILL.md"
+
+[profiles.p1.headless.roles.scout]
+builtin_tools = ["Read"]
+skills = ["disable:/skills/scout/SKILL.md"]
+
+[profiles.p1.headless.roles.writer]
+builtin_tools = ["Bash", "Edit"]
+
+[profiles.p1.headless.roles.judge]
+skills = "none"
 
 [profiles.p1.workflows.demo.headless]
 builtin_tools = ["default"]
-no_skills = true
-role_builtin_tools = { scout = ["default"], writer = ["none"] }
-role_no_skills = ["scout"]
+skills = "none"
+
+[profiles.p1.workflows.demo.headless.roles.scout]
+builtin_tools = ["default"]
+skills = "none"
+
+[profiles.p1.workflows.demo.headless.roles.writer]
+builtin_tools = ["none"]
 `
 	if err := os.WriteFile(profPath, []byte(tomlText), 0o600); err != nil {
 		t.Fatal(err)
@@ -311,59 +333,87 @@ role_no_skills = ["scout"]
 	if err != nil {
 		t.Fatalf("ResolveProfile(base): %v", err)
 	}
-	if rpBase.Headless == nil || !slices.Equal(rpBase.Headless.BuiltinTools, []string{"Read", "Grep"}) ||
-		rpBase.Headless.NoSkills || !slices.Equal(rpBase.Headless.DisabledSkillPaths, []string{"/skills/base/SKILL.md"}) {
+	if rpBase.Headless == nil || !slices.Equal(rpBase.Headless.Tools.BuiltinTools, []string{"Read", "Grep"}) ||
+		rpBase.Headless.Tools.Skills.Mode != SkillModeDisable || !slices.Equal(rpBase.Headless.Tools.Skills.DisablePaths, []string{"/skills/base/SKILL.md"}) {
 		t.Fatalf("base Headless = %+v", rpBase.Headless)
 	}
 	if !slices.Equal(rpBase.Headless.RoleTools["scout"].BuiltinTools, []string{"Read"}) ||
-		!slices.Equal(rpBase.Headless.RoleTools["scout"].DisabledSkillPaths, []string{"/skills/scout/SKILL.md"}) ||
-		!rpBase.Headless.RoleTools["judge"].NoSkills {
+		!slices.Equal(rpBase.Headless.RoleTools["scout"].Skills.DisabledPaths(), []string{"/skills/scout/SKILL.md"}) ||
+		rpBase.Headless.RoleTools["judge"].Skills.Mode != SkillModeNone {
 		t.Fatalf("base RoleTools = %+v", rpBase.Headless.RoleTools)
 	}
 
-	// Workflow override clears builtin_tools via ["default"], enables no_skills (clearing base disable_skills),
-	// clears scout builtin_tools via ["default"] and sets scout no_skills (clearing scout disable_skills).
+	// Workflow override clears builtin_tools via ["default"], sets skills = "none" (clearing base disable_skills),
+	// clears scout builtin_tools via ["default"] and sets scout skills = "none" (clearing scout disable_skills).
 	rpWF, err := ResolveProfile("p1", "demo", ProfileLookupOptions{ProfileFile: profPath})
 	if err != nil {
 		t.Fatalf("ResolveProfile(demo): %v", err)
 	}
-	if len(rpWF.Headless.BuiltinTools) != 0 || !rpWF.Headless.NoSkills || len(rpWF.Headless.DisabledSkillPaths) != 0 {
+	if len(rpWF.Headless.Tools.BuiltinTools) != 0 || rpWF.Headless.Tools.Skills.Mode != SkillModeNone || len(rpWF.Headless.Tools.Skills.DisablePaths) != 0 {
 		t.Fatalf("workflow override Headless = %+v", rpWF.Headless)
 	}
-	if len(rpWF.Headless.RoleTools["scout"].BuiltinTools) != 0 || !rpWF.Headless.RoleTools["scout"].NoSkills ||
-		len(rpWF.Headless.RoleTools["scout"].DisabledSkillPaths) != 0 ||
+	if len(rpWF.Headless.RoleTools["scout"].BuiltinTools) != 0 || rpWF.Headless.RoleTools["scout"].Skills.Mode != SkillModeNone ||
+		len(rpWF.Headless.RoleTools["scout"].Skills.DisablePaths) != 0 ||
 		!slices.Equal(rpWF.Headless.RoleTools["writer"].BuiltinTools, []string{"none"}) {
 		t.Fatalf("workflow override RoleTools = %+v", rpWF.Headless.RoleTools)
 	}
 
 	// CLI overlay onto base profile: --headless-builtin-tools default clears profile builtin_tools,
-	// --headless-no-skills clears profile disable_skills; --headless-no-skills=false --headless-disable-skill switches back.
+	// --headless-skills none clears profile disable_skills; --headless-skills disable:/skills/cli/SKILL.md switches back.
 	over1, err := overlayCLIHeadless(rpBase.Headless, HeadlessConfig{
-		BuiltinTools: []string{"default"},
-		NoSkills:     true,
+		Tools: ToolPolicy{
+			BuiltinTools: []string{"default"},
+			Skills:       SkillPolicy{Mode: SkillModeNone},
+		},
 	}, map[string]bool{
 		"headless-builtin-tools": true,
-		"headless-no-skills":     true,
+		"headless-skills":        true,
 	})
 	if err != nil {
 		t.Fatalf("overlayCLIHeadless 1: %v", err)
 	}
-	if len(over1.BuiltinTools) != 0 || !over1.NoSkills || len(over1.DisabledSkillPaths) != 0 {
+	if len(over1.Tools.BuiltinTools) != 0 || over1.Tools.Skills.Mode != SkillModeNone || len(over1.Tools.Skills.DisablePaths) != 0 {
 		t.Fatalf("overlay 1 = %+v", over1)
 	}
 
 	over2, err := overlayCLIHeadless(rpWF.Headless, HeadlessConfig{
-		NoSkills:           false,
-		DisabledSkillPaths: []string{"/skills/cli/SKILL.md"},
+		Tools: ToolPolicy{
+			Skills: SkillPolicy{Mode: SkillModeDisable, DisablePaths: []string{"/skills/cli/SKILL.md"}},
+		},
 	}, map[string]bool{
-		"headless-no-skills":     true,
-		"headless-disable-skill": true,
+		"headless-skills": true,
 	})
 	if err != nil {
 		t.Fatalf("overlayCLIHeadless 2: %v", err)
 	}
-	if over2.NoSkills || !slices.Equal(over2.DisabledSkillPaths, []string{"/skills/cli/SKILL.md"}) {
+	if over2.Tools.Skills.Mode != SkillModeDisable || !slices.Equal(over2.Tools.Skills.DisablePaths, []string{"/skills/cli/SKILL.md"}) {
 		t.Fatalf("overlay 2 = %+v", over2)
+	}
+
+	// CLI overlay with --headless-skills default resets SkillsNone back to SkillsDefault.
+	over3, err := overlayCLIHeadless(rpWF.Headless, HeadlessConfig{
+		Tools: ToolPolicy{Skills: SkillPolicy{Mode: SkillModeDefault}},
+	}, map[string]bool{"headless-skills": true})
+	if err != nil {
+		t.Fatalf("overlayCLIHeadless 3: %v", err)
+	}
+	if over3.Tools.Skills.Mode != SkillModeDefault {
+		t.Fatalf("overlay 3 = %+v, want SkillsDefault", over3.Tools.Skills)
+	}
+
+	// 4. Legacy pre-v0.39 HeadlessConfig JSON unmarshals losslessly into HeadlessConfig.Tools.
+	legacyJSON := `{"All":"claude","NoMCP":true,"MCPConfig":"/etc/old.json","ExtraAllowedTools":["WebSearch"],"DisallowedTools":["WebFetch"],"MinMCPTools":{"gh":2},"BuiltinTools":["Read","Grep"],"NoSkills":true}`
+	var decoded HeadlessConfig
+	if err := json.Unmarshal([]byte(legacyJSON), &decoded); err != nil {
+		t.Fatalf("unmarshal legacy HeadlessConfig: %v", err)
+	}
+	if decoded.All != "claude" || decoded.Tools.MCP.Mode != MCPModeOnly || decoded.Tools.MCP.Config != "/etc/old.json" ||
+		!slices.Equal(decoded.Tools.AllowedTools, []string{"WebSearch"}) ||
+		!slices.Equal(decoded.Tools.DisallowedTools, []string{"WebFetch"}) ||
+		decoded.Tools.MinMCPTools["gh"] != 2 ||
+		!slices.Equal(decoded.Tools.BuiltinTools, []string{"Read", "Grep"}) ||
+		decoded.Tools.Skills.Mode != SkillModeNone {
+		t.Fatalf("legacy HeadlessConfig decoded = %+v", decoded)
 	}
 }
 
@@ -386,25 +436,23 @@ func TestBridgeSeedToolSigParityAndLegacyCompat(t *testing.T) {
 		Model:     "sonnet",
 		Workspace: "/w",
 		Program:   "/bin/claude",
-		ToolSig: ToolPolicy{
-			NoMCP:           true,
-			MCPConfig:       "/etc/mcp.json",
+		ToolSig: toolPolicyPrefixKey(ToolPolicy{
+			MCP:             MCPPolicy{Mode: MCPModeOnly, Config: "/etc/mcp.json"},
 			DisallowedTools: []string{"WebFetch"},
-		}.prefixKeyFor(harness.HeadlessFor("claude")),
+		}, harness.HeadlessFor("claude")),
 	}
 	if !legacySeed.sameLaunch(newWant) {
 		t.Fatalf("legacy seed %q did not match new want %q", legacySeed.effectiveToolSig(), newWant.effectiveToolSig())
 	}
 
-	// Distinct BuiltinTools or NoSkills on Claude have distinct ToolSig and must NOT match.
+	// Distinct BuiltinTools or SkillsNone on Claude have distinct ToolSig and must NOT match.
 	withTools := newWant
-	withTools.ToolSig = ToolPolicy{
-		NoMCP:           true,
-		MCPConfig:       "/etc/mcp.json",
+	withTools.ToolSig = toolPolicyPrefixKey(ToolPolicy{
+		MCP:             MCPPolicy{Mode: MCPModeOnly, Config: "/etc/mcp.json"},
 		DisallowedTools: []string{"WebFetch"},
 		BuiltinTools:    []string{"Read"},
-		NoSkills:        true,
-	}.prefixKeyFor(harness.HeadlessFor("claude"))
+		Skills:          SkillPolicy{Mode: SkillModeNone},
+	}, harness.HeadlessFor("claude"))
 	if legacySeed.sameLaunch(withTools) {
 		t.Fatalf("seed without BuiltinTools/NoSkills unexpectedly matched %q", withTools.ToolSig)
 	}
@@ -429,7 +477,7 @@ func TestBridgeSeedToolSigParityAndLegacyCompat(t *testing.T) {
 	tmplA.OnFailure(Unavailable, teA)
 	tdA := ta.To(teA, "ok")
 	ta.Spec(PromptText("Task A"), Retry[ssAsk](Const(1), tdA))
-	ta.Dispatch(OnFamily(FamilyNamed("claude")), Model("sonnet"), BuiltinTools("Read", "Grep"), NoSkills())
+	ta.Dispatch(OnFamily(FamilyNamed("claude")), Model("sonnet"), BuiltinTools("Read", "Grep"), SkillsNone())
 	ta.Route(func(ssAnswer, Ctx) Edge[ssAsk] { return tdA }, tdA)
 
 	tmplB := New("cl-tools-b")
@@ -440,7 +488,7 @@ func TestBridgeSeedToolSigParityAndLegacyCompat(t *testing.T) {
 	tmplB.OnFailure(Unavailable, teB)
 	tdB := tb.To(teB, "ok")
 	tb.Spec(PromptText("Task B"), Retry[ssAsk](Const(1), tdB))
-	tb.Dispatch(OnFamily(FamilyNamed("claude")), Model("sonnet"), BuiltinTools("none"), NoSkills())
+	tb.Dispatch(OnFamily(FamilyNamed("claude")), Model("sonnet"), BuiltinTools("none"), SkillsNone())
 	tb.Route(func(ssAnswer, Ctx) Edge[ssAsk] { return tdB }, tdB)
 
 	type scoutStep struct{}

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -89,7 +90,11 @@ func (c Capability) Supported() bool {
 	return c.Level == SupportNative || c.Level == SupportPartial
 }
 
-// HeadlessCapabilities is the explicit, exhaustive support matrix for a headless CLI.
+// HeadlessCapabilities is the explicit, exhaustive support matrix for
+// non-derivable launch and observation capabilities of a headless CLI.
+// Mechanical capabilities (login-home env, subscription proof, session fork,
+// cross-model fork, ephemeral leaf forks, session resume) are derived directly
+// from HeadlessSpec.Env, LoginCheck, Fork(), and Resume().
 // Every field MUST be non-zero (SupportUndeclared fails Register and completeness tests).
 type HeadlessCapabilities struct {
 	// MCP & tool/skill policy enforcement
@@ -111,14 +116,48 @@ type HeadlessCapabilities struct {
 	InitMCPStatus Capability
 	InitToolList  Capability
 
-	// Session lifecycle & auth
-	SessionFork        Capability
-	CrossModelFork     Capability
-	EphemeralLeafForks Capability
-	SessionResume      Capability
-	EarlySettle        Capability
-	LoginHomeEnv       Capability
-	SubscriptionProof  Capability
+	// Lifecycle
+	EarlySettle Capability
+}
+
+// StreamAccounting describes whether a harness's forked/resumed event stream
+// reports cumulative lineage counters or cumulative cost across parent sessions.
+type StreamAccounting struct {
+	CumulativeTokens bool
+	CumulativeCost   bool
+}
+
+// HeadlessSpec groups a headless CLI's static metadata and capabilities.
+type HeadlessSpec struct {
+	Env            HeadlessEnvSpec
+	Capabilities   HeadlessCapabilities
+	Accounting     StreamAccounting
+	EffortLadder   []string
+	PromptDelivery PromptDeliverySpec
+}
+
+// LaunchMode selects the session lifecycle mode of one headless child launch.
+type LaunchMode string
+
+const (
+	// LaunchFresh starts a brand-new headless session.
+	LaunchFresh LaunchMode = ""
+	// LaunchFork forks ParentSession into a new child session.
+	LaunchFork LaunchMode = "fork"
+	// LaunchBridgeSeed runs a 1-turn restricted bridge seed (forking
+	// ParentSession when non-empty).
+	LaunchBridgeSeed LaunchMode = "bridge"
+	// LaunchResume resumes ParentSession in place.
+	LaunchResume LaunchMode = "resume"
+)
+
+// StreamReadContext controls how Headless.ReadStream reads and optionally
+// enriches usage telemetry from a headless child's output stream.
+type StreamReadContext struct {
+	Env             Env
+	SessionID       string
+	Ephemeral       bool
+	AllowDiskEnrich bool
 }
 
 // HeadlessEnvSpec describes a headless CLI's default binary and environment ownership.
@@ -223,44 +262,117 @@ func ParseHeadlessSandbox(s string) (HeadlessSandbox, error) {
 
 // HeadlessSpawn is what a headless launch needs beyond the brief on stdin.
 type HeadlessSpawn struct {
-	Bin                string
-	Model              string
-	Effort             string
-	Session            string
-	Workspace          string
-	StateDir           string
-	WF                 string
-	Writable           bool
-	Network            bool
-	Shell              bool
-	Browser            bool
-	Seed               bool
-	ForkOf             string
-	ResumeOf           string
-	Ephemeral          bool
-	NoMCP              bool
-	MCPConfig          string
-	ExtraAllowedTools  []string
-	DisallowedTools    []string
-	BuiltinTools       []string
-	MinMCPTools        map[string]int
-	NoSkills           bool
-	DisabledSkillPaths []string
-	Sandbox            HeadlessSandbox
-	Profile            string
-	SettledPath        string
+	Bin           string
+	Model         string
+	Effort        string
+	Session       string
+	Workspace     string
+	StateDir      string
+	WF            string
+	Writable      bool
+	Network       bool
+	Shell         bool
+	Browser       bool
+	Mode          LaunchMode
+	ParentSession string
+	Ephemeral     bool
+	Tools         ToolPolicy
+	Sandbox       HeadlessSandbox
+	Profile       string
+	SettledPath   string
 }
 
-// HeadlessToolPolicy is the subset of wf.ToolPolicy passed into Headless.ToolPrefixKey
-// so each harness hashes only the knobs that alter its prompt tool-definition prefix.
-type HeadlessToolPolicy struct {
-	NoMCP              bool
-	MCPConfig          string
-	AllowedTools       []string
-	DisallowedTools    []string
-	BuiltinTools       []string
-	NoSkills           bool
-	DisabledSkillPaths []string
+// Validate checks LaunchMode invariants on req.
+func (req HeadlessSpawn) Validate() error {
+	switch req.Mode {
+	case LaunchFresh:
+		if req.ParentSession != "" {
+			return fmt.Errorf("fresh launch must not set ParentSession %q", req.ParentSession)
+		}
+	case LaunchFork:
+		if req.ParentSession == "" {
+			return errors.New("fork launch requires ParentSession")
+		}
+	case LaunchBridgeSeed:
+		if req.SettledPath != "" {
+			return errors.New("bridge seed launch must not set SettledPath")
+		}
+	case LaunchResume:
+		if req.ParentSession == "" {
+			return errors.New("resume launch requires ParentSession")
+		}
+		if req.Ephemeral {
+			return errors.New("resume launch must not set Ephemeral")
+		}
+	default:
+		return fmt.Errorf("unknown LaunchMode %q", req.Mode)
+	}
+	return nil
+}
+
+// UnsupportedFor returns UnsupportedOption diagnostics for every non-zero
+// option requested on req whose capability on hl is SupportUnsupported.
+// Adapters call this once at the top of BuildLaunch and append only
+// partial-support diagnostics.
+func UnsupportedFor(hl Headless, req HeadlessSpawn) []UnsupportedOption {
+	caps := hl.Spec().Capabilities
+	var unsup []UnsupportedOption
+	if req.Tools.MCP.DisablesLoginHome() && !caps.NoMCP.Supported() {
+		unsup = append(unsup, UnsupportedOption{Feature: "no-mcp", Reason: caps.NoMCP.Reason})
+	}
+	if req.Tools.MCP.ConfigPath() != "" && !caps.MCPConfig.Supported() {
+		unsup = append(unsup, UnsupportedOption{Feature: "mcp-config", Reason: caps.MCPConfig.Reason})
+	}
+	if len(req.Tools.AllowedTools) > 0 && !caps.AllowedTools.Supported() {
+		unsup = append(unsup, UnsupportedOption{Feature: "allowed-tools", Reason: caps.AllowedTools.Reason})
+	}
+	if len(req.Tools.DisallowedTools) > 0 && !caps.DisallowedTools.Supported() {
+		unsup = append(unsup, UnsupportedOption{Feature: "disallowed-tools", Reason: caps.DisallowedTools.Reason})
+	}
+	if len(req.Tools.MinMCPTools) > 0 && !caps.RequiredMCP.Supported() && !caps.InitToolList.Supported() {
+		var reqServers []string
+		for srv, n := range req.Tools.MinMCPTools {
+			if n > 0 {
+				reqServers = append(reqServers, srv)
+			}
+		}
+		slices.Sort(reqServers)
+		for _, srv := range reqServers {
+			unsup = append(unsup, UnsupportedOption{
+				Feature: "min-mcp-tools",
+				Reason:  fmt.Sprintf("%s (server %q requires >= %d tools)", caps.RequiredMCP.Reason, srv, req.Tools.MinMCPTools[srv]),
+			})
+		}
+	}
+	if builtin := canonicalSortedNonEmpty(req.Tools.BuiltinTools); len(builtin) > 0 && !(len(builtin) == 1 && builtin[0] == form.BuiltinToolsDefault) && !caps.BuiltinTools.Supported() {
+		unsup = append(unsup, UnsupportedOption{Feature: "builtin-tools", Reason: caps.BuiltinTools.Reason})
+	}
+	if req.Tools.Skills.Mode == SkillsNone && !caps.NoSkills.Supported() {
+		unsup = append(unsup, UnsupportedOption{Feature: "no-skills", Reason: caps.NoSkills.Reason})
+	}
+	if len(req.Tools.Skills.DisabledPaths()) > 0 && !caps.SkillIsolation.Supported() {
+		unsup = append(unsup, UnsupportedOption{Feature: "skill-isolation", Reason: caps.SkillIsolation.Reason})
+	}
+	if req.Sandbox != SandboxDefault && !caps.Sandbox.Supported() {
+		unsup = append(unsup, UnsupportedOption{Feature: "sandbox", Reason: caps.Sandbox.Reason})
+	}
+	if req.Profile != "" && !caps.Profile.Supported() {
+		unsup = append(unsup, UnsupportedOption{Feature: "profile", Reason: caps.Profile.Reason})
+	}
+	if (req.Network || req.Shell || req.Browser) && !caps.CapabilityHints.Supported() {
+		unsup = append(unsup, UnsupportedOption{Feature: "capability-hints", Reason: caps.CapabilityHints.Reason})
+	}
+	if req.Ephemeral {
+		fk := hl.Fork()
+		if fk == nil || !fk.Meta().EphemeralLeafForks {
+			reason := "harness does not support ephemeral leaf forks"
+			if fk != nil {
+				reason = "harness forks preserve prompt cache without an ephemeral mode flag"
+			}
+			unsup = append(unsup, UnsupportedOption{Feature: "ephemeral", Reason: reason})
+		}
+	}
+	return unsup
 }
 
 // ForkMeta describes static properties of a headless CLI's session fork capability.
@@ -269,8 +381,6 @@ type ForkMeta struct {
 	CrossModel         bool
 	WritableFork       bool
 	EphemeralLeafForks bool
-	CumulativeTokens   bool
-	CumulativeCost     bool
 }
 
 // Forker implements headless session forking and optional cross-model bridge driving.
@@ -289,8 +399,6 @@ type BridgeDriver interface {
 // ResumeMeta describes static properties of a headless CLI's in-place session resume.
 type ResumeMeta struct {
 	ProbeArgs            []string
-	CumulativeTokens     bool
-	CumulativeCost       bool
 	EphemeralUnresumable bool
 }
 
@@ -302,27 +410,23 @@ type Resumer interface {
 // Headless is the complete, unified contract for an adapter whose CLI can run a
 // workflow unit as a supervised headless child process.
 type Headless interface {
-	EnvSpec() HeadlessEnvSpec
-	Capabilities() HeadlessCapabilities
+	Spec() HeadlessSpec
 	CheckVersion(out []byte, exit int) error
 	LoginCheck(bin string) HeadlessLoginSpec
 	ValidateModel(model string) error
 	ValidateToolRule(rule string) error
-	EffortLadder() []string
-	PromptDelivery() PromptDeliverySpec
 
 	SessionID(claim string) string
-	ToolPrefixKey(p HeadlessToolPolicy) string
+	ToolPrefixKey(p ToolPolicy) string
 	BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (LaunchPlan, error)
 	DriveLaunch(ctx context.Context, io HeadlessDriveIO) error
 
-	ReadStream(stdout string) HeadlessReading
+	ReadStream(ctx StreamReadContext, stdout string) HeadlessReading
 	ReadTail(stdout string) HeadlessReading
 	ReadInit(stdout string) HeadlessInit
-	EnrichUsage(env Env, sessionID string, r *HeadlessReading)
 
-	Fork() Forker    // nil iff Capabilities().SessionFork is Unsupported
-	Resume() Resumer // nil iff Capabilities().SessionResume is Unsupported
+	Fork() Forker    // nil when session forking is unsupported
+	Resume() Resumer // nil when in-place session resume is unsupported
 }
 
 func validateCapability(harnessName, field string, c Capability) error {
@@ -342,11 +446,11 @@ func validateCapability(harnessName, field string, c Capability) error {
 }
 
 func validateHeadless(name string, hl Headless) error {
-	envSpec := hl.EnvSpec()
-	if strings.TrimSpace(envSpec.DefaultBin) == "" {
-		return fmt.Errorf("harness %q Headless.EnvSpec().DefaultBin is empty", name)
+	spec := hl.Spec()
+	if strings.TrimSpace(spec.Env.DefaultBin) == "" {
+		return fmt.Errorf("harness %q Headless.Spec().Env.DefaultBin is empty", name)
 	}
-	caps := hl.Capabilities()
+	caps := spec.Capabilities
 	checks := []struct {
 		field string
 		cap   Capability
@@ -364,13 +468,7 @@ func validateHeadless(name string, hl Headless) error {
 		{"CapabilityHints", caps.CapabilityHints},
 		{"InitMCPStatus", caps.InitMCPStatus},
 		{"InitToolList", caps.InitToolList},
-		{"SessionFork", caps.SessionFork},
-		{"CrossModelFork", caps.CrossModelFork},
-		{"EphemeralLeafForks", caps.EphemeralLeafForks},
-		{"SessionResume", caps.SessionResume},
 		{"EarlySettle", caps.EarlySettle},
-		{"LoginHomeEnv", caps.LoginHomeEnv},
-		{"SubscriptionProof", caps.SubscriptionProof},
 	}
 	for _, chk := range checks {
 		if err := validateCapability(name, chk.field, chk.cap); err != nil {
@@ -380,42 +478,15 @@ func validateHeadless(name string, hl Headless) error {
 	if caps.InitToolList.Supported() && !caps.InitMCPStatus.Supported() {
 		return fmt.Errorf("harness %q declares InitToolList supported without InitMCPStatus", name)
 	}
-	if (envSpec.LoginHomeVar != "") != caps.LoginHomeEnv.Supported() {
-		return fmt.Errorf("harness %q LoginHomeVar (%q) contradicts Capabilities().LoginHomeEnv (%v)", name, envSpec.LoginHomeVar, caps.LoginHomeEnv.Supported())
-	}
 	login := hl.LoginCheck("")
 	if len(login.Argv) == 0 || login.LoggedIn == nil {
 		return fmt.Errorf("harness %q LoginCheck must return non-empty Argv and non-nil LoggedIn", name)
 	}
-	if (login.SubscriptionOK != nil) != caps.SubscriptionProof.Supported() {
-		return fmt.Errorf("harness %q LoginCheck.SubscriptionOK (%v) contradicts Capabilities().SubscriptionProof (%v)", name, login.SubscriptionOK != nil, caps.SubscriptionProof.Supported())
-	}
-	fk := hl.Fork()
-	if (fk != nil) != caps.SessionFork.Supported() {
-		return fmt.Errorf("harness %q Fork() (%v) contradicts Capabilities().SessionFork (%v)", name, fk != nil, caps.SessionFork.Supported())
-	}
-	if fk == nil {
-		if caps.CrossModelFork.Supported() {
-			return fmt.Errorf("harness %q declares CrossModelFork supported with nil Fork()", name)
-		}
-		if caps.EphemeralLeafForks.Supported() {
-			return fmt.Errorf("harness %q declares EphemeralLeafForks supported with nil Fork()", name)
-		}
-	} else {
+	if fk := hl.Fork(); fk != nil {
 		fm := fk.Meta()
-		if fm.CrossModel != caps.CrossModelFork.Supported() {
-			return fmt.Errorf("harness %q Fork().Meta().CrossModel (%v) contradicts Capabilities().CrossModelFork (%v)", name, fm.CrossModel, caps.CrossModelFork.Supported())
-		}
 		if (fk.Bridge() != nil) != fm.CrossModel {
 			return fmt.Errorf("harness %q Fork().Bridge() (%v) contradicts Fork().Meta().CrossModel (%v)", name, fk.Bridge() != nil, fm.CrossModel)
 		}
-		if fm.EphemeralLeafForks != caps.EphemeralLeafForks.Supported() {
-			return fmt.Errorf("harness %q Fork().Meta().EphemeralLeafForks (%v) contradicts Capabilities().EphemeralLeafForks (%v)", name, fm.EphemeralLeafForks, caps.EphemeralLeafForks.Supported())
-		}
-	}
-	res := hl.Resume()
-	if (res != nil) != caps.SessionResume.Supported() {
-		return fmt.Errorf("harness %q Resume() (%v) contradicts Capabilities().SessionResume (%v)", name, res != nil, caps.SessionResume.Supported())
 	}
 	return nil
 }
@@ -448,7 +519,7 @@ func EffortLadder(name string, headless bool) []string {
 	canon := Canonical(name)
 	if headless {
 		if hl := HeadlessFor(canon); hl != nil {
-			if ladder := hl.EffortLadder(); ladder != nil {
+			if ladder := hl.Spec().EffortLadder; ladder != nil {
 				if len(ladder) == 0 {
 					return nil
 				}
@@ -489,7 +560,7 @@ func HeadlessScrub() []string {
 	out := append(MarkerNames(), ParentVar, ClaimVar, SettleFileVar)
 	for _, a := range registry {
 		if hl := a.Headless(); hl != nil {
-			out = append(out, hl.EnvSpec().IdentityVars...)
+			out = append(out, hl.Spec().Env.IdentityVars...)
 		}
 	}
 	return out
@@ -501,7 +572,7 @@ func HeadlessBilling() []string {
 	var out []string
 	for _, a := range registry {
 		if hl := a.Headless(); hl != nil {
-			out = append(out, hl.EnvSpec().BillingVars...)
+			out = append(out, hl.Spec().Env.BillingVars...)
 		}
 	}
 	return out
@@ -513,7 +584,7 @@ func HeadlessReserved() []string {
 	out := append(HeadlessScrub(), HeadlessBilling()...)
 	for _, a := range registry {
 		if hl := a.Headless(); hl != nil {
-			if homeVar := hl.EnvSpec().LoginHomeVar; homeVar != "" {
+			if homeVar := hl.Spec().Env.LoginHomeVar; homeVar != "" {
 				out = append(out, homeVar)
 			}
 		}
@@ -586,8 +657,6 @@ func (codexForker) Meta() ForkMeta {
 		CrossModel:         true,
 		WritableFork:       true,
 		EphemeralLeafForks: true,
-		CumulativeTokens:   true,
-		CumulativeCost:     false,
 	}
 }
 
@@ -600,43 +669,38 @@ func (codexForker) Bridge() BridgeDriver { return codexBridge{} }
 func (codexResumer) Meta() ResumeMeta {
 	return ResumeMeta{
 		ProbeArgs:            []string{"exec", "resume", "--help"},
-		CumulativeTokens:     true,
-		CumulativeCost:       false,
 		EphemeralUnresumable: true,
 	}
 }
 
-func (codexHeadless) EnvSpec() HeadlessEnvSpec {
-	return HeadlessEnvSpec{
-		DefaultBin:   "codex",
-		IdentityVars: []string{"CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID", "CODEX_CI", "CODEX_SANDBOX*"},
-		BillingVars:  []string{"CODEX_API_KEY", "OPENAI_API_KEY"},
-		LoginHomeVar: "CODEX_HOME",
-	}
-}
-
-func (codexHeadless) Capabilities() HeadlessCapabilities {
-	return HeadlessCapabilities{
-		NoMCP:              Native("disables each configured server from codex mcp list --json via -c mcp_servers.<name>.enabled=false"),
-		MCPConfig:          Partial("translates stdio and streamable-HTTP servers from MCP JSON into -c mcp_servers.<name>={...} TOML overrides"),
-		AllowedTools:       Partial("supports MCP rules (mcp__<server>__<tool>) via -c mcp_servers.<server>.enabled_tools; built-in tool rules are unsupported"),
-		DisallowedTools:    Partial("supports MCP rules (mcp__<server>__<tool> / mcp__<server>__*) via -c mcp_servers.<server>.disabled_tools/enabled=false; built-in tool rules are unsupported"),
-		BuiltinTools:       Unsupported("codex CLI has no built-in tool allowlist flag"),
-		RequiredMCP:        Native("passes -c mcp_servers.<name>.required=true and verifies per-server tool counts via app-server byte-0 init (codex exec fallback enforces startup only)"),
-		NoSkills:           Unsupported("codex CLI has no stable blanket skill-disable flag; use DisableSkills for per-path skills.config"),
-		SkillIsolation:     Native("disables named SKILL.md paths via -c skills.config=[{path=...,enabled=false}]"),
-		Sandbox:            Native("passes -s or -c sandbox_mode=... (and SandboxPolicy on app-server); defaults to danger-full-access"),
-		Profile:            Native("passes -p <profile> via codex exec --json fallback (codex app-server rejects --profile)"),
-		CapabilityHints:    Unsupported("codex headless does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
-		InitMCPStatus:      Native("codex app-server --stdio emits normalized byte-0 init from mcpServerStatus/list (older binaries or --headless-profile fall back to codex exec --json without init visibility)"),
-		InitToolList:       Native("codex app-server --stdio emits observed MCP tools and per-server tool counts from mcpServerStatus/list (codex exec fallback omits tool inventory)"),
-		SessionFork:        Native("passes codex exec fork <id>"),
-		CrossModelFork:     Native("supports cross-model and cross-effort forks with 1-turn bridge"),
-		EphemeralLeafForks: Native("passes --ephemeral on leaf forks to preserve parent prompt_cache_key"),
-		SessionResume:      Native("passes codex exec resume <id>"),
-		EarlySettle:        Native("app-server driver interrupts the turn cleanly when the settled marker is present; codex exec falls back to natural turn end"),
-		LoginHomeEnv:       Native("isolated via CODEX_HOME"),
-		SubscriptionProof:  Native("verifies ChatGPT subscription login via codex login status"),
+func (codexHeadless) Spec() HeadlessSpec {
+	return HeadlessSpec{
+		Env: HeadlessEnvSpec{
+			DefaultBin:   "codex",
+			IdentityVars: []string{"CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID", "CODEX_CI", "CODEX_SANDBOX*"},
+			BillingVars:  []string{"CODEX_API_KEY", "OPENAI_API_KEY"},
+			LoginHomeVar: "CODEX_HOME",
+		},
+		Capabilities: HeadlessCapabilities{
+			NoMCP:           Native("disables each configured server from codex mcp list --json via -c mcp_servers.<name>.enabled=false"),
+			MCPConfig:       Partial("translates stdio and streamable-HTTP servers from MCP JSON into -c mcp_servers.<name>={...} TOML overrides"),
+			AllowedTools:    Partial("supports MCP rules (mcp__<server>__<tool>) via -c mcp_servers.<server>.enabled_tools; built-in tool rules are unsupported"),
+			DisallowedTools: Partial("supports MCP rules (mcp__<server>__<tool> / mcp__<server>__*) via -c mcp_servers.<server>.disabled_tools/enabled=false; built-in tool rules are unsupported"),
+			BuiltinTools:    Unsupported("codex CLI has no built-in tool allowlist flag"),
+			RequiredMCP:     Native("passes -c mcp_servers.<name>.required=true and verifies per-server tool counts via app-server byte-0 init (codex exec fallback enforces startup only)"),
+			NoSkills:        Unsupported("codex CLI has no stable blanket skill-disable flag; use DisableSkills for per-path skills.config"),
+			SkillIsolation:  Native("disables named SKILL.md paths via -c skills.config=[{path=...,enabled=false}]"),
+			Sandbox:         Native("passes -s or -c sandbox_mode=... (and SandboxPolicy on app-server); defaults to danger-full-access"),
+			Profile:         Native("passes -p <profile> via codex exec --json fallback (codex app-server rejects --profile)"),
+			CapabilityHints: Unsupported("codex headless does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
+			InitMCPStatus:   Native("codex app-server --stdio emits normalized byte-0 init from mcpServerStatus/list (older binaries or --headless-profile fall back to codex exec --json without init visibility)"),
+			InitToolList:    Native("codex app-server --stdio emits observed MCP tools and per-server tool counts from mcpServerStatus/list (codex exec fallback omits tool inventory)"),
+			EarlySettle:     Native("app-server driver interrupts the turn cleanly when the settled marker is present; codex exec falls back to natural turn end"),
+		},
+		Accounting: StreamAccounting{
+			CumulativeTokens: true,
+			CumulativeCost:   false,
+		},
 	}
 }
 
@@ -668,29 +732,29 @@ func (codexHeadless) LoginCheck(bin string) HeadlessLoginSpec {
 
 func (codexHeadless) ValidateModel(model string) error   { return validateBasicHeadlessModel(model) }
 func (codexHeadless) ValidateToolRule(rule string) error { return validateBasicToolRule(rule) }
-func (codexHeadless) EffortLadder() []string             { return nil }
-func (codexHeadless) PromptDelivery() PromptDeliverySpec { return PromptDeliverySpec{} }
 func (codexHeadless) SessionID(string) string            { return "" }
-func (codexHeadless) ToolPrefixKey(p HeadlessToolPolicy) string {
+func (codexHeadless) ToolPrefixKey(p ToolPolicy) string {
 	return codexToolPrefixKey(p)
 }
 
 func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (LaunchPlan, error) {
+	if err := req.Validate(); err != nil {
+		return LaunchPlan{}, err
+	}
 	bin := cmp.Or(req.Bin, "codex")
 	useAppServer, err := selectCodexTransport(ctx, req, bin)
 	if err != nil {
 		return LaunchPlan{}, err
 	}
-	mcpArgs, mcpEnv, unsup := buildCodexMCPAndSkillArgs(ctx, req, bin, useAppServer)
-	caps := h.Capabilities()
-	if req.Network || req.Shell || req.Browser {
-		unsup = append(unsup, UnsupportedOption{Feature: "capability-hints", Reason: caps.CapabilityHints.Reason})
-	}
+	unsup := UnsupportedFor(h, req)
+	mcpArgs, mcpEnv, mcpUnsup := buildCodexMCPAndSkillArgs(ctx, req, bin, useAppServer)
+	unsup = append(unsup, mcpUnsup...)
 	if useAppServer {
 		return buildCodexAppServerLaunchPlan(bin, req, mcpArgs, mcpEnv, unsup)
 	}
 
-	if req.ResumeOf != "" {
+	switch req.Mode {
+	case LaunchResume:
 		argv := []string{bin, "exec"}
 		if req.Profile != "" {
 			argv = append(argv, "-p", req.Profile)
@@ -716,31 +780,25 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		if req.Effort != "" {
 			argv = append(argv, "-c", "model_reasoning_effort="+req.Effort)
 		}
-		return LaunchPlan{Argv: append(argv, "--json", req.ResumeOf, "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
-	}
-	if req.ForkOf != "" {
+		return LaunchPlan{Argv: append(argv, "--json", req.ParentSession, "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
+
+	case LaunchFork:
 		argv := []string{bin, "exec"}
 		if req.Profile != "" {
 			argv = append(argv, "-p", req.Profile)
 		}
-		if !req.Seed && req.Writable && req.Workspace != "" {
+		if req.Writable && req.Workspace != "" {
 			argv = append(argv, "-C", req.Workspace, "--add-dir", req.StateDir)
 		} else {
 			argv = append(argv, "-C", req.StateDir)
 		}
 		argv = append(argv, "fork", "--skip-git-repo-check")
-		if req.Seed {
-			if req.Sandbox != SandboxInherit {
-				argv = append(argv, "-c", `sandbox_mode="read-only"`)
-			}
-		} else {
-			switch req.Sandbox {
-			case SandboxInherit:
-			case SandboxReadOnly, SandboxWorkspaceWrite:
-				argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(req.Sandbox)))
-			default:
-				argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(SandboxDangerFullAccess)))
-			}
+		switch req.Sandbox {
+		case SandboxInherit:
+		case SandboxReadOnly, SandboxWorkspaceWrite:
+			argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(req.Sandbox)))
+		default:
+			argv = append(argv, "-c", fmt.Sprintf("sandbox_mode=%q", string(SandboxDangerFullAccess)))
 		}
 		argv = append(argv, "-c", `approval_policy="never"`)
 		argv = append(argv, mcpArgs...)
@@ -750,12 +808,31 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		if req.Effort != "" {
 			argv = append(argv, "-c", "model_reasoning_effort="+req.Effort)
 		}
-		if !req.Seed && req.Ephemeral {
+		if req.Ephemeral {
 			argv = append(argv, "--ephemeral")
 		}
-		return LaunchPlan{Argv: append(argv, "--json", req.ForkOf, "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
-	}
-	if req.Seed {
+		return LaunchPlan{Argv: append(argv, "--json", req.ParentSession, "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
+
+	case LaunchBridgeSeed:
+		if req.ParentSession != "" {
+			argv := []string{bin, "exec"}
+			if req.Profile != "" {
+				argv = append(argv, "-p", req.Profile)
+			}
+			argv = append(argv, "-C", req.StateDir, "fork", "--skip-git-repo-check")
+			if req.Sandbox != SandboxInherit {
+				argv = append(argv, "-c", `sandbox_mode="read-only"`)
+			}
+			argv = append(argv, "-c", `approval_policy="never"`)
+			argv = append(argv, mcpArgs...)
+			if req.Model != "" {
+				argv = append(argv, "-m", req.Model)
+			}
+			if req.Effort != "" {
+				argv = append(argv, "-c", "model_reasoning_effort="+req.Effort)
+			}
+			return LaunchPlan{Argv: append(argv, "--json", req.ParentSession, "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
+		}
 		argv := []string{bin, "exec", "--skip-git-repo-check"}
 		if req.Sandbox != SandboxInherit {
 			argv = append(argv, "-s", string(SandboxReadOnly))
@@ -773,49 +850,53 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 			argv = append(argv, "-c", "model_reasoning_effort="+req.Effort)
 		}
 		return LaunchPlan{Argv: append(argv, "--json", "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
-	}
-	argv := []string{bin, "exec", "--skip-git-repo-check"}
-	switch req.Sandbox {
-	case SandboxInherit:
-	case SandboxReadOnly, SandboxWorkspaceWrite:
-		argv = append(argv, "-s", string(req.Sandbox))
+
 	default:
-		argv = append(argv, "-s", string(SandboxDangerFullAccess))
+		argv := []string{bin, "exec", "--skip-git-repo-check"}
+		switch req.Sandbox {
+		case SandboxInherit:
+		case SandboxReadOnly, SandboxWorkspaceWrite:
+			argv = append(argv, "-s", string(req.Sandbox))
+		default:
+			argv = append(argv, "-s", string(SandboxDangerFullAccess))
+		}
+		if req.Profile != "" {
+			argv = append(argv, "-p", req.Profile)
+		}
+		argv = append(argv, "-c", `approval_policy="never"`)
+		argv = append(argv, mcpArgs...)
+		if req.Writable && req.Workspace != "" {
+			argv = append(argv, "-C", req.Workspace, "--add-dir", req.StateDir)
+		} else {
+			argv = append(argv, "-C", req.StateDir)
+		}
+		if req.Model != "" {
+			argv = append(argv, "-m", req.Model)
+		}
+		if req.Effort != "" {
+			argv = append(argv, "-c", "model_reasoning_effort="+req.Effort)
+		}
+		return LaunchPlan{Argv: append(argv, "--json", "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
 	}
-	if req.Profile != "" {
-		argv = append(argv, "-p", req.Profile)
-	}
-	argv = append(argv, "-c", `approval_policy="never"`)
-	argv = append(argv, mcpArgs...)
-	if req.Writable && req.Workspace != "" {
-		argv = append(argv, "-C", req.Workspace, "--add-dir", req.StateDir)
-	} else {
-		argv = append(argv, "-C", req.StateDir)
-	}
-	if req.Model != "" {
-		argv = append(argv, "-m", req.Model)
-	}
-	if req.Effort != "" {
-		argv = append(argv, "-c", "model_reasoning_effort="+req.Effort)
-	}
-	return LaunchPlan{Argv: append(argv, "--json", "-"), Env: mcpEnv, NoInitEvent: true, Unsupported: unsup}, nil
 }
 
 func (codexHeadless) DriveLaunch(ctx context.Context, dio HeadlessDriveIO) error {
 	return driveCodexLaunch(ctx, dio)
 }
 
-func (codexHeadless) ReadStream(stdout string) HeadlessReading { return codexHeadlessRead(stdout) }
-func (codexHeadless) ReadTail(stdout string) HeadlessReading   { return codexHeadlessReadTail(stdout) }
-func (codexHeadless) ReadInit(stdout string) HeadlessInit      { return codexHeadlessReadInit(stdout) }
-func (codexHeadless) EnrichUsage(env Env, sessionID string, r *HeadlessReading) {
-	if r == nil || sessionID == "" {
-		return
+func (codexHeadless) ReadStream(ctx StreamReadContext, stdout string) HeadlessReading {
+	r := codexHeadlessRead(stdout)
+	if ctx.AllowDiskEnrich && !ctx.Ephemeral {
+		if sid := cmp.Or(ctx.SessionID, r.Session); sid != "" {
+			codexEnrichUsage(ctx.Env, sid, &r)
+		}
 	}
-	codexEnrichUsage(env, sessionID, r)
+	return r
 }
-func (codexHeadless) Fork() Forker    { return codexForker{} }
-func (codexHeadless) Resume() Resumer { return codexResumer{} }
+func (codexHeadless) ReadTail(stdout string) HeadlessReading { return codexHeadlessReadTail(stdout) }
+func (codexHeadless) ReadInit(stdout string) HeadlessInit    { return codexHeadlessReadInit(stdout) }
+func (codexHeadless) Fork() Forker                           { return codexForker{} }
+func (codexHeadless) Resume() Resumer                        { return codexResumer{} }
 
 // --- Claude Headless implementation ---
 
@@ -835,8 +916,6 @@ func (claudeForker) Meta() ForkMeta {
 		CrossModel:         true,
 		WritableFork:       true,
 		EphemeralLeafForks: false,
-		CumulativeTokens:   false,
-		CumulativeCost:     true,
 	}
 }
 
@@ -848,47 +927,43 @@ func (claudeForker) Bridge() BridgeDriver { return claudeBridge{} }
 
 func (claudeResumer) Meta() ResumeMeta {
 	return ResumeMeta{
-		CumulativeTokens:     false,
-		CumulativeCost:       true,
 		EphemeralUnresumable: false,
 	}
 }
 
-func (claudeHeadless) EnvSpec() HeadlessEnvSpec {
-	return HeadlessEnvSpec{
-		DefaultBin: "claude",
-		IdentityVars: []string{
-			"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_*",
-			"CLAUDE_CODE_MESSAGING_*", "CLAUDE_CODE_CHILD_*",
-			"CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_PID", "CLAUDE_EFFORT",
+func (claudeHeadless) Spec() HeadlessSpec {
+	return HeadlessSpec{
+		Env: HeadlessEnvSpec{
+			DefaultBin: "claude",
+			IdentityVars: []string{
+				"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_*",
+				"CLAUDE_CODE_MESSAGING_*", "CLAUDE_CODE_CHILD_*",
+				"CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_PID", "CLAUDE_EFFORT",
+			},
+			BillingVars:  []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"},
+			LoginHomeVar: "CLAUDE_CONFIG_DIR",
 		},
-		BillingVars:  []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"},
-		LoginHomeVar: "CLAUDE_CONFIG_DIR",
-	}
-}
-
-func (claudeHeadless) Capabilities() HeadlessCapabilities {
-	return HeadlessCapabilities{
-		NoMCP:              Native("passes --strict-mcp-config"),
-		MCPConfig:          Native("passes --mcp-config <file>"),
-		AllowedTools:       Native("appends rules to --allowedTools"),
-		DisallowedTools:    Native("passes --disallowedTools"),
-		BuiltinTools:       Native(`passes --tools <csv> (or --tools "" for none)`),
-		RequiredMCP:        Native("verifies connected MCP servers and per-server minimum tool counts from system/init"),
-		NoSkills:           Native("passes --disable-slash-commands"),
-		SkillIsolation:     Unsupported("claude -p has no per-path skill disable flag; use NoSkills for --disable-slash-commands"),
-		Sandbox:            Partial("maps off/danger-full-access (default) to --dangerously-skip-permissions, workspace-write to --permission-mode auto/dontAsk with scoped --allowedTools, and read-only to --permission-mode dontAsk without workspace writes; claude -p has no OS sandbox flag"),
-		Profile:            Unsupported("claude -p has no configuration profile flag"),
-		CapabilityHints:    Unsupported("claude -p does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
-		InitMCPStatus:      Native("byte-0 system/init reports per-server mcp_servers connection status"),
-		InitToolList:       Native("byte-0 system/init reports full observed tools array and per-server tool counts"),
-		SessionFork:        Native("passes --resume <id> --fork-session"),
-		CrossModelFork:     Native("supports cross-model and cross-effort forks with 1-turn guarded bridge"),
-		EphemeralLeafForks: Unsupported("claude -p forks preserve prompt cache without an ephemeral mode flag"),
-		SessionResume:      Native("passes --resume <id>"),
-		EarlySettle:        Native("PostToolUse Bash hook stops before the next model turn when the settled marker is present"),
-		LoginHomeEnv:       Native("isolated via CLAUDE_CONFIG_DIR"),
-		SubscriptionProof:  Native("verifies claude.ai subscription login via claude auth status"),
+		Capabilities: HeadlessCapabilities{
+			NoMCP:           Native("passes --strict-mcp-config"),
+			MCPConfig:       Native("passes --mcp-config <file>"),
+			AllowedTools:    Native("appends rules to --allowedTools"),
+			DisallowedTools: Native("passes --disallowedTools"),
+			BuiltinTools:    Native(`passes --tools <csv> (or --tools "" for none)`),
+			RequiredMCP:     Native("verifies connected MCP servers and per-server minimum tool counts from system/init"),
+			NoSkills:        Native("passes --disable-slash-commands"),
+			SkillIsolation:  Unsupported("claude -p has no per-path skill disable flag; use NoSkills for --disable-slash-commands"),
+			Sandbox:         Partial("maps off/danger-full-access (default) to --dangerously-skip-permissions, workspace-write to --permission-mode auto/dontAsk with scoped --allowedTools, and read-only to --permission-mode dontAsk without workspace writes; claude -p has no OS sandbox flag"),
+			Profile:         Unsupported("claude -p has no configuration profile flag"),
+			CapabilityHints: Unsupported("claude -p does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
+			InitMCPStatus:   Native("byte-0 system/init reports per-server mcp_servers connection status"),
+			InitToolList:    Native("byte-0 system/init reports full observed tools array and per-server tool counts"),
+			EarlySettle:     Native("PostToolUse Bash hook stops before the next model turn when the settled marker is present"),
+		},
+		Accounting: StreamAccounting{
+			CumulativeTokens: false,
+			CumulativeCost:   true,
+		},
+		PromptDelivery: PromptDeliverySpec{NoReadOnlyHeredoc: true},
 	}
 }
 
@@ -947,31 +1022,30 @@ func (claudeHeadless) LoginCheck(bin string) HeadlessLoginSpec {
 
 func (claudeHeadless) ValidateModel(model string) error   { return validateBasicHeadlessModel(model) }
 func (claudeHeadless) ValidateToolRule(rule string) error { return validateBasicToolRule(rule) }
-func (claudeHeadless) EffortLadder() []string             { return nil }
-func (claudeHeadless) PromptDelivery() PromptDeliverySpec {
-	return PromptDeliverySpec{NoReadOnlyHeredoc: true}
-}
-func (claudeHeadless) SessionID(string) string { return newUUID() }
+func (claudeHeadless) SessionID(string) string            { return newUUID() }
 
-func claudeToolPrefixKey(p HeadlessToolPolicy) string {
+func claudeToolPrefixKey(p ToolPolicy) string {
 	disallowed := canonicalSortedNonEmpty(p.DisallowedTools)
 	builtin := canonicalSortedNonEmpty(p.BuiltinTools)
 	if len(builtin) == 1 && builtin[0] == form.BuiltinToolsDefault {
 		builtin = nil
 	}
-	if !p.NoMCP && p.MCPConfig == "" && len(disallowed) == 0 && len(builtin) == 0 && !p.NoSkills {
+	noMCP := p.MCP.DisablesLoginHome()
+	mcpCfg := p.MCP.ConfigPath()
+	noSkills := p.Skills.Mode == SkillsNone
+	if !noMCP && mcpCfg == "" && len(disallowed) == 0 && len(builtin) == 0 && !noSkills {
 		return ""
 	}
 	var b strings.Builder
-	if p.NoMCP {
+	if noMCP {
 		b.WriteString("no-mcp")
 	}
-	if p.MCPConfig != "" {
+	if mcpCfg != "" {
 		if b.Len() > 0 {
 			b.WriteByte(' ')
 		}
 		b.WriteString("mcp-config=")
-		b.WriteString(strconv.Quote(p.MCPConfig))
+		b.WriteString(strconv.Quote(mcpCfg))
 	}
 	writeList := func(label string, items []string) {
 		if len(items) == 0 {
@@ -992,7 +1066,7 @@ func claudeToolPrefixKey(p HeadlessToolPolicy) string {
 	}
 	writeList("disallowed-tools", disallowed)
 	writeList("builtin-tools", builtin)
-	if p.NoSkills {
+	if noSkills {
 		if b.Len() > 0 {
 			b.WriteByte(' ')
 		}
@@ -1001,24 +1075,14 @@ func claudeToolPrefixKey(p HeadlessToolPolicy) string {
 	return b.String()
 }
 
-func (claudeHeadless) ToolPrefixKey(p HeadlessToolPolicy) string { return claudeToolPrefixKey(p) }
+func (claudeHeadless) ToolPrefixKey(p ToolPolicy) string { return claudeToolPrefixKey(p) }
 
 func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchPlan, error) {
+	if err := req.Validate(); err != nil {
+		return LaunchPlan{}, err
+	}
 	bin := cmp.Or(req.Bin, "claude")
-	caps := h.Capabilities()
-	var unsup []UnsupportedOption
-	if req.Profile != "" {
-		unsup = append(unsup, UnsupportedOption{Feature: "profile", Reason: caps.Profile.Reason})
-	}
-	if req.Network || req.Shell || req.Browser {
-		unsup = append(unsup, UnsupportedOption{Feature: "capability-hints", Reason: caps.CapabilityHints.Reason})
-	}
-	if req.Ephemeral {
-		unsup = append(unsup, UnsupportedOption{Feature: "ephemeral", Reason: caps.EphemeralLeafForks.Reason})
-	}
-	if len(req.DisabledSkillPaths) > 0 {
-		unsup = append(unsup, UnsupportedOption{Feature: "skill-isolation", Reason: caps.SkillIsolation.Reason})
-	}
+	unsup := UnsupportedFor(h, req)
 
 	argv := []string{bin, "-p"}
 	if req.Model != "" {
@@ -1027,11 +1091,18 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	if req.Effort != "" {
 		argv = append(argv, "--effort", req.Effort)
 	}
-	switch {
-	case req.ResumeOf != "":
-		argv = append(argv, "--resume", req.ResumeOf)
-	case req.ForkOf != "":
-		argv = append(argv, "--resume", req.ForkOf, "--fork-session")
+	switch req.Mode {
+	case LaunchResume:
+		argv = append(argv, "--resume", req.ParentSession)
+	case LaunchFork:
+		argv = append(argv, "--resume", req.ParentSession, "--fork-session")
+		if req.Session != "" {
+			argv = append(argv, "--session-id", req.Session)
+		}
+	case LaunchBridgeSeed:
+		if req.ParentSession != "" {
+			argv = append(argv, "--resume", req.ParentSession, "--fork-session")
+		}
 		if req.Session != "" {
 			argv = append(argv, "--session-id", req.Session)
 		}
@@ -1040,16 +1111,16 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 			argv = append(argv, "--session-id", req.Session)
 		}
 	}
-	if req.Seed || req.ForkOf != "" {
+	if req.Mode == LaunchBridgeSeed || req.Mode == LaunchFork {
 		argv = append(argv, "--exclude-dynamic-system-prompt-sections")
 	}
-	if req.NoMCP {
+	if req.Tools.MCP.DisablesLoginHome() {
 		argv = append(argv, "--strict-mcp-config")
 	}
-	if req.MCPConfig != "" {
-		argv = append(argv, "--mcp-config", req.MCPConfig)
+	if mcpCfg := req.Tools.MCP.ConfigPath(); mcpCfg != "" {
+		argv = append(argv, "--mcp-config", mcpCfg)
 	}
-	if builtin := canonicalSortedNonEmpty(req.BuiltinTools); len(builtin) > 0 {
+	if builtin := canonicalSortedNonEmpty(req.Tools.BuiltinTools); len(builtin) > 0 {
 		var arg string
 		switch {
 		case len(builtin) == 1 && builtin[0] == form.BuiltinToolsNone:
@@ -1061,14 +1132,14 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 		}
 		argv = append(argv, "--tools", arg)
 	}
-	if req.NoSkills {
+	if req.Tools.Skills.Mode == SkillsNone {
 		argv = append(argv, "--disable-slash-commands")
 	}
-	if len(req.DisallowedTools) > 0 {
+	if len(req.Tools.DisallowedTools) > 0 {
 		argv = append(argv, "--disallowedTools")
-		argv = append(argv, req.DisallowedTools...)
+		argv = append(argv, req.Tools.DisallowedTools...)
 	}
-	if req.Seed {
+	if req.Mode == LaunchBridgeSeed {
 		return LaunchPlan{
 			Argv: append(argv, "--settings", claudeSeedSettings, "--include-hook-events", "--input-format", "stream-json",
 				"--permission-mode", "dontAsk", "--add-dir", req.StateDir, "--output-format", "stream-json", "--verbose",
@@ -1108,7 +1179,7 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 		argv = append(argv, "Write("+wsAbs+"/**)", "Edit("+wsAbs+"/**)")
 	}
 	return LaunchPlan{
-		Argv:        append(argv, req.ExtraAllowedTools...),
+		Argv:        append(argv, req.Tools.AllowedTools...),
 		Env:         launchEnv,
 		Unsupported: unsup,
 	}, nil
@@ -1117,13 +1188,13 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 func (claudeHeadless) DriveLaunch(context.Context, HeadlessDriveIO) error {
 	return errors.New("claude headless does not use a supervisor protocol driver")
 }
-func (claudeHeadless) ReadStream(stdout string) HeadlessReading { return claudeHeadlessRead(stdout) }
-func (claudeHeadless) ReadTail(stdout string) HeadlessReading   { return claudeHeadlessReadTail(stdout) }
-func (claudeHeadless) ReadInit(stdout string) HeadlessInit      { return claudeHeadlessReadInit(stdout) }
-func (claudeHeadless) EnrichUsage(Env, string, *HeadlessReading) {
+func (claudeHeadless) ReadStream(_ StreamReadContext, stdout string) HeadlessReading {
+	return claudeHeadlessRead(stdout)
 }
-func (claudeHeadless) Fork() Forker    { return claudeForker{} }
-func (claudeHeadless) Resume() Resumer { return claudeResumer{} }
+func (claudeHeadless) ReadTail(stdout string) HeadlessReading { return claudeHeadlessReadTail(stdout) }
+func (claudeHeadless) ReadInit(stdout string) HeadlessInit    { return claudeHeadlessReadInit(stdout) }
+func (claudeHeadless) Fork() Forker                           { return claudeForker{} }
+func (claudeHeadless) Resume() Resumer                        { return claudeResumer{} }
 
 var _ = []Headless{claudeHeadless{}, codexHeadless{}, agyHeadless{}}
 

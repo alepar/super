@@ -216,7 +216,7 @@ func liveHarnessLoggedIn(name string, env []string) (bool, string) {
 	if hl == nil {
 		return false, "no headless adapter"
 	}
-	defaultBin := hl.EnvSpec().DefaultBin
+	defaultBin := hl.Spec().Env.DefaultBin
 	if defaultBin == "" {
 		return false, "no default executable"
 	}
@@ -356,7 +356,7 @@ func TestLiveForkCacheFanout(t *testing.T) {
 
 			hlCfg := &wf.HeadlessConfig{
 				All:          harnessName,
-				NoMCP:        true,
+				Tools:        wf.ToolPolicy{MCP: wf.MCPPolicy{Mode: wf.MCPModeNone}},
 				SkipMCPCheck: true,
 			}
 			e := wf.NewEngine(wf.FileJournal(stateDir), wf.NewAdapters(), wf.EngineOptions{

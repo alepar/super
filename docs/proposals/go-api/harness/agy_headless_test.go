@@ -49,8 +49,8 @@ func TestAgyHeadlessArgv(t *testing.T) {
 	if ag == nil {
 		t.Fatal("agy has no Headless implementation")
 	}
-	if got := ag.EnvSpec().LoginHomeVar; got != "" {
-		t.Errorf("agy.EnvSpec().LoginHomeVar = %q, want empty", got)
+	if got := ag.Spec().Env.LoginHomeVar; got != "" {
+		t.Errorf("agy.Spec().Env.LoginHomeVar = %q, want empty", got)
 	}
 
 	t.Run("empty HeadlessSpawn defaults to unsandboxed auto mode and emits no malformed rules or -p", func(t *testing.T) {
@@ -65,19 +65,18 @@ func TestAgyHeadlessArgv(t *testing.T) {
 	})
 
 	t.Run("model inherit omitted, canonical and effort emitted, unsupported flags reported and fork refused", func(t *testing.T) {
-		if _, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{ForkOf: "parent-id"}); err == nil {
-			t.Fatal("BuildLaunch with ForkOf must fail on agy")
+		if _, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{Mode: harness.LaunchFork, ParentSession: "parent-id"}); err == nil {
+			t.Fatal("BuildLaunch with LaunchFork must fail on agy")
 		}
-		if _, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{Seed: true}); err == nil {
-			t.Fatal("BuildLaunch with Seed must fail on agy")
+		if _, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{Mode: harness.LaunchBridgeSeed}); err == nil {
+			t.Fatal("BuildLaunch with LaunchBridgeSeed must fail on agy")
 		}
 		plan, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
-			Model:     "inherit",
-			Effort:    "high",
-			Session:   "ignored-session",
-			NoMCP:     true,
-			MCPConfig: "/etc/mcp.json",
-			Profile:   "ignored-profile",
+			Model:   "inherit",
+			Effort:  "high",
+			Session: "ignored-session",
+			Tools:   harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPOnly, Config: "/etc/mcp.json"}},
+			Profile: "ignored-profile",
 		})
 		if err != nil {
 			t.Fatalf("BuildLaunch: %v", err)
@@ -107,12 +106,14 @@ func TestAgyHeadlessArgv(t *testing.T) {
 	t.Run("read-mostly disjoint vs nested StateDir permissions and explicit agentMode under confined sandbox", func(t *testing.T) {
 		// Disjoint Workspace and StateDir under SandboxWorkspaceWrite: sets "agentMode":"" and denies workspace write_file/edit_file explicitly.
 		disjoint := agyBuildArgv(t, ag, harness.HeadlessSpawn{
-			Workspace:         "/repo",
-			StateDir:          "/state",
-			WF:                "/bin/wf",
-			Sandbox:           harness.SandboxWorkspaceWrite,
-			ExtraAllowedTools: []string{"command(git status)"},
-			DisallowedTools:   []string{"mcp(ext/*)"},
+			Workspace: "/repo",
+			StateDir:  "/state",
+			WF:        "/bin/wf",
+			Sandbox:   harness.SandboxWorkspaceWrite,
+			Tools: harness.ToolPolicy{
+				AllowedTools:    []string{"command(git status)"},
+				DisallowedTools: []string{"mcp(ext/*)"},
+			},
 		})
 		if slices.Contains(disjoint, "--mode") || slices.Contains(disjoint, "-p") {
 			t.Fatalf("read-mostly argv must omit --mode and -p: %v", disjoint)
@@ -152,11 +153,11 @@ func TestAgyHeadlessArgv(t *testing.T) {
 		// runs in Default (request-review) mode rather than Auto.
 		for _, nestedState := range []string{"/repo/.wf", "/repo"} {
 			nested := agyBuildArgv(t, ag, harness.HeadlessSpawn{
-				Workspace:       "/repo",
-				StateDir:        nestedState,
-				WF:              "/bin/wf",
-				Sandbox:         harness.SandboxWorkspaceWrite,
-				DisallowedTools: []string{"mcp(ext/*)"},
+				Workspace: "/repo",
+				StateDir:  nestedState,
+				WF:        "/bin/wf",
+				Sandbox:   harness.SandboxWorkspaceWrite,
+				Tools:     harness.ToolPolicy{DisallowedTools: []string{"mcp(ext/*)"}},
 			})
 			ns, ok := decodeSettingsArg(t, nested)
 			if !ok || ns.Permissions == nil {
@@ -199,10 +200,12 @@ func TestAgyHeadlessArgv(t *testing.T) {
 
 		// Non-writable default (unsandboxed) also runs with --mode auto --dangerously-skip-permissions and preserves ExtraAllowedTools/DisallowedTools.
 		roDefault := agyBuildArgv(t, ag, harness.HeadlessSpawn{
-			Workspace:         "/w",
-			StateDir:          "/s",
-			ExtraAllowedTools: []string{"command(make)"},
-			DisallowedTools:   []string{"command(rm)"},
+			Workspace: "/w",
+			StateDir:  "/s",
+			Tools: harness.ToolPolicy{
+				AllowedTools:    []string{"command(make)"},
+				DisallowedTools: []string{"command(rm)"},
+			},
 		})
 		if !strings.Contains(strings.Join(roDefault, " "), "--mode auto --dangerously-skip-permissions --add-dir /s") || slices.Contains(roDefault, "--sandbox") {
 			t.Errorf("non-writable default argv = %v", roDefault)
@@ -214,11 +217,13 @@ func TestAgyHeadlessArgv(t *testing.T) {
 
 		// Writable with ExtraAllowedTools and DisallowedTools passes both in --settings with nil AgentMode.
 		wTools := agyBuildArgv(t, ag, harness.HeadlessSpawn{
-			Workspace:         "/w",
-			StateDir:          "/s",
-			Writable:          true,
-			ExtraAllowedTools: []string{"command(make)"},
-			DisallowedTools:   []string{"command(rm)"},
+			Workspace: "/w",
+			StateDir:  "/s",
+			Writable:  true,
+			Tools: harness.ToolPolicy{
+				AllowedTools:    []string{"command(make)"},
+				DisallowedTools: []string{"command(rm)"},
+			},
 		})
 		ws, ok := decodeSettingsArg(t, wTools)
 		if !ok || ws.AgentMode != nil || ws.Permissions == nil || !slices.Equal(ws.Permissions.Allow, []string{"command(make)"}) || !slices.Equal(ws.Permissions.Deny, []string{"command(rm)"}) {
@@ -381,7 +386,7 @@ func TestAgyHeadlessCheckModel(t *testing.T) {
 
 func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 	hl := harness.HeadlessFor("agy")
-	read := hl.ReadStream
+	read := func(p string) harness.HeadlessReading { return hl.ReadStream(harness.StreamReadContext{}, p) }
 	readTail := hl.ReadTail
 
 	const (
@@ -689,25 +694,29 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 func TestAgyNoSkillsBuiltinToolsAndSkillIsolation(t *testing.T) {
 	ag := harness.HeadlessFor("agy")
 
-	// NoSkills emits --disable-slash-commands cleanly.
-	plan, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{NoSkills: true})
-	if err != nil {
-		t.Fatalf("BuildLaunch(NoSkills): %v", err)
-	}
-	if !slices.Contains(plan.Argv, "--disable-slash-commands") || len(plan.Unsupported) != 0 {
-		t.Fatalf("NoSkills launch = %+v", plan)
-	}
-
-	// DisabledSkillPaths and BuiltinTools emit UnsupportedOption and do NOT emit --disable-slash-commands.
-	plan2, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
-		BuiltinTools:       []string{"Read"},
-		DisabledSkillPaths: []string{"/skills/a/SKILL.md"},
+	// SkillsNone emits --disable-slash-commands cleanly.
+	plan, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+		Tools: harness.ToolPolicy{Skills: harness.SkillPolicy{Mode: harness.SkillsNone}},
 	})
 	if err != nil {
-		t.Fatalf("BuildLaunch(BuiltinTools+DisabledSkillPaths): %v", err)
+		t.Fatalf("BuildLaunch(SkillsNone): %v", err)
+	}
+	if !slices.Contains(plan.Argv, "--disable-slash-commands") || len(plan.Unsupported) != 0 {
+		t.Fatalf("SkillsNone launch = %+v", plan)
+	}
+
+	// SkillsDisable and BuiltinTools emit UnsupportedOption and do NOT emit --disable-slash-commands.
+	plan2, err := ag.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+		Tools: harness.ToolPolicy{
+			BuiltinTools: []string{"Read"},
+			Skills:       harness.SkillPolicy{Mode: harness.SkillsDisable, DisablePaths: []string{"/skills/a/SKILL.md"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildLaunch(BuiltinTools+SkillsDisable): %v", err)
 	}
 	if slices.Contains(plan2.Argv, "--disable-slash-commands") {
-		t.Fatalf("DisabledSkillPaths must not pass --disable-slash-commands on agy: %v", plan2.Argv)
+		t.Fatalf("SkillsDisable must not pass --disable-slash-commands on agy: %v", plan2.Argv)
 	}
 	feats := map[string]bool{}
 	for _, u := range plan2.Unsupported {
@@ -717,11 +726,14 @@ func TestAgyNoSkillsBuiltinToolsAndSkillIsolation(t *testing.T) {
 		t.Fatalf("expected builtin-tools and skill-isolation UnsupportedOption, got %+v", plan2.Unsupported)
 	}
 
-	// agyToolPrefixKey includes NoSkills and ignores BuiltinTools / DisabledSkillPaths.
-	if got := ag.ToolPrefixKey(harness.HeadlessToolPolicy{BuiltinTools: []string{"Read"}, DisabledSkillPaths: []string{"/a/SKILL.md"}}); got != "" {
-		t.Errorf("agy ToolPrefixKey(BuiltinTools+DisabledSkillPaths) = %q, want empty", got)
+	// agyToolPrefixKey includes SkillsNone and ignores BuiltinTools / SkillsDisable.
+	if got := ag.ToolPrefixKey(harness.ToolPolicy{
+		BuiltinTools: []string{"Read"},
+		Skills:       harness.SkillPolicy{Mode: harness.SkillsDisable, DisablePaths: []string{"/a/SKILL.md"}},
+	}); got != "" {
+		t.Errorf("agy ToolPrefixKey(BuiltinTools+SkillsDisable) = %q, want empty", got)
 	}
-	if got := ag.ToolPrefixKey(harness.HeadlessToolPolicy{NoSkills: true}); got != "no-skills" {
-		t.Errorf("agy ToolPrefixKey(NoSkills) = %q, want %q", got, "no-skills")
+	if got := ag.ToolPrefixKey(harness.ToolPolicy{Skills: harness.SkillPolicy{Mode: harness.SkillsNone}}); got != "no-skills" {
+		t.Errorf("agy ToolPrefixKey(SkillsNone) = %q, want %q", got, "no-skills")
 	}
 }

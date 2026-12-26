@@ -943,11 +943,11 @@ func (o spawnGraphOps[S]) validateBatch(
 		}
 		var nodeTools *ToolPolicy
 		if ns.Tools != nil {
-			if why := validateToolPolicy(*ns.Tools, true); why != "" {
+			if why := ns.Tools.Validate(true); why != "" {
 				return nil, fmt.Errorf("spawn graph node %q tools: %s", ns.ID, why)
 			}
 			if !ns.Tools.IsZero() {
-				tp := ns.Tools.clone()
+				tp := ns.Tools.Clone()
 				nodeTools = &tp
 			}
 		}

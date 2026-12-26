@@ -1864,9 +1864,9 @@ func TestHeadlessResumeSQLiteCacheAndReplay(t *testing.T) {
 		db.Close()
 		t.Fatal(err)
 	}
-	if gotCacheVer != 13 {
+	if gotCacheVer != 14 {
 		db.Close()
-		t.Fatalf("cache_schema_version = %d, want 13", gotCacheVer)
+		t.Fatalf("cache_schema_version = %d, want 14", gotCacheVer)
 	}
 	if _, err := db.Exec(`UPDATE store_meta SET cache_schema_version = 7 WHERE id = 1; PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
 		db.Close()
@@ -1924,7 +1924,7 @@ func TestHeadlessResumeTTLAndArgvIntegration(t *testing.T) {
 				Input:    nodeIn{K: "1"},
 				Model:    "claude-sonnet-4-6",
 				Effort:   "high",
-				Tools:    &wf.ToolPolicy{NoMCP: true, DisallowedTools: []string{"WebFetch"}},
+				Tools:    &wf.ToolPolicy{MCP: wf.MCPPolicy{Mode: wf.MCPModeNone}, DisallowedTools: []string{"WebFetch"}},
 			}},
 		}, nil
 	}).Template("w", tmpl).Bounds(wf.GraphBounds{MaxNodes: 4, MaxDepth: 2})
@@ -1974,7 +1974,7 @@ func TestHeadlessResumeTTLAndArgvIntegration(t *testing.T) {
 	if err != nil || len(ins1) != 1 {
 		t.Fatalf("HandOutAs 1 = %+v, %v", ins1, err)
 	}
-	if ins1[0].Dispatch.Model != "claude-sonnet-4-6" || ins1[0].Dispatch.Effort != "high" || ins1[0].Tools == nil || !ins1[0].Tools.NoMCP {
+	if ins1[0].Dispatch.Model != "claude-sonnet-4-6" || ins1[0].Dispatch.Effort != "high" || ins1[0].Tools == nil || ins1[0].Tools.MCP.Mode != wf.MCPModeNone {
 		t.Fatalf("HandOutAs 1 missing NodeSpec Model/Effort/Tools: %+v tools=%+v", ins1[0].Dispatch, ins1[0].Tools)
 	}
 	sp1, err := e.SpawnWith(run, ins1[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
@@ -1994,7 +1994,7 @@ func TestHeadlessResumeTTLAndArgvIntegration(t *testing.T) {
 	if err != nil || len(ins2) != 1 {
 		t.Fatalf("HandOutAs 2 = %+v, %v", ins2, err)
 	}
-	if ins2[0].ResumeSession != "sid-ttl-1" || ins2[0].Dispatch.Model != "claude-sonnet-4-6" || ins2[0].Dispatch.Effort != "high" || ins2[0].Tools == nil || !ins2[0].Tools.NoMCP {
+	if ins2[0].ResumeSession != "sid-ttl-1" || ins2[0].Dispatch.Model != "claude-sonnet-4-6" || ins2[0].Dispatch.Effort != "high" || ins2[0].Tools == nil || ins2[0].Tools.MCP.Mode != wf.MCPModeNone {
 		t.Fatalf("resumed HandOutAs missing ResumeSession/Model/Effort/Tools: %+v tools=%+v", ins2[0], ins2[0].Tools)
 	}
 	sp2, err := e.SpawnWith(run, ins2[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})

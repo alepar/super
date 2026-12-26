@@ -115,7 +115,8 @@ automatically through `wf.Main` / `wf.MainWith` (`wf.LoadProfileCatalog`,
   `[profiles.<name>.workflows.<def>]` overrides, alongside `model_map`
   (`@<label>.harness`, `@<label>=<model>`, `@<label>.effort`, tier keys) and
   `[profiles.<name>.headless]` (including unsandboxed headless default
-  `sandbox = "off"` and per-role `role_sandbox`). Explicit CLI flags (`--param`,
+  `sandbox = "off"` and per-role `[profiles.<name>.headless.roles.<role>]`
+  tables). Explicit CLI flags (`--param`,
   `--options`, `--model-map`, and `--headless-*` / `--subscription-only`) always
   win over profile defaults; `--no-profile` or `--profile none` disables
   profiles for a run, `resume --profile <name>` opts into a profile's
@@ -242,7 +243,7 @@ persist leaf rollouts for post-run debugging, prior-attempt retry-forking and
 in-place resume. When a launch
 falls back to `codex exec --json` (older Codex binaries without `app-server`,
 `--headless-profile` launches, or `SUPER_WF_CODEX_TRANSPORT=exec`), non-ephemeral
-sessions still enrich the stdout reading via `Headless.EnrichUsage` from the
+sessions still enrich the stdout reading inside `Headless.ReadStream(StreamReadContext, stdout)` from the
 session's rollout (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<threadID>.jsonl`
 `event_msg` `token_count` `info.last_token_usage`, bounded to the completed stdout
 usage totals), falling back gracefully to stdout turn aggregates when the rollout
@@ -756,55 +757,57 @@ the child terminates cleanly before paying for a closing model turn while
 preserving final usage and `Partial: false` (`<status>.stop` remains reserved
 for forced mid-turn aborts).
 
-Per-role MCP, built-in tool, skill, and tool-permission policies (`wf.ToolPolicy`)
-layer across four sources in precedence order: run-wide `HeadlessConfig`
-(`--headless-no-mcp`, `--headless-mcp-config`, `--headless-builtin-tools`,
-`--headless-no-skills`, `--headless-disable-skill`, `--headless-allow-tool`,
-`--headless-disallow-tool`, `--headless-min-mcp-tools <server=N>`, and matching
-`profiles.toml` `[profiles.<name>.headless]` keys `builtin_tools`, `no_skills`,
-`disable_skills`), static `Agent.Dispatch(...)` options
-(`wf.NoMCP()`, `wf.MCPConfig(path)` taking an absolute or clean
-workspace-relative path, `wf.BuiltinTools(names...)` taking bare tool names or
-sole `"default"`/`"none"` sentinels — passed verbatim on Claude `--tools`, where
-headless children need `"Bash"` to run `wf done`/`wf failed`, `wf.NoSkills()`,
-`wf.DisableSkills(paths...)` taking absolute or clean workspace-relative
-`SKILL.md` paths, `wf.AllowedTools(rules...)`,
+Per-role MCP, built-in tool, skill, and tool-permission policies (`wf.ToolPolicy`,
+aliased directly from `harness.ToolPolicy`) layer across four sources in precedence
+order: run-wide `HeadlessConfig.Tools` (`--headless-mcp <default|none|only:/abs|add:/abs>`,
+`--headless-skills <default|none|disable:/abs>`, `--headless-builtin-tools`,
+`--headless-allow-tool`, `--headless-disallow-tool`,
+`--headless-min-mcp-tools <server=N>`, and matching `profiles.toml`
+`[profiles.<name>.headless]` keys `mcp`, `skills`, `builtin_tools`, `allow_tool`,
+`disallow_tool`, `min_mcp_tools`), static `Agent.Dispatch(...)` options
+(`wf.MCPDefault()`, `wf.MCPNone()`, `wf.MCPOnly(path)`, `wf.MCPAdd(path)` taking
+an absolute or clean workspace-relative path, `wf.BuiltinTools(names...)` taking
+bare tool names or sole `"default"`/`"none"` sentinels — passed verbatim on Claude
+`--tools`, where headless children need `"Bash"` to run `wf done`/`wf failed`,
+`wf.SkillsDefault()`, `wf.SkillsNone()`, `wf.DisableSkills(paths...)` taking
+absolute or clean workspace-relative `SKILL.md` paths, `wf.AllowedTools(rules...)`,
 `wf.DisallowedTools(rules...)`, and repeatable
 `wf.RequireMCPTools(server, minCount)`, included in `Inspect`, `Render`,
 `Def.Hash()`, and `Lint`), dynamic `SpawnGraph` `NodeSpec.Tools` (journaled for
 resume and `wf.Replay`), and runtime `HeadlessConfig.RoleTools`
-(`--headless-role-no-mcp <role>`, `--headless-role-mcp-config <role=abs-path>`,
-`--headless-role-builtin-tools <role=tools>`, `--headless-role-no-skills <role>`,
-`--headless-role-disable-skill <role=abs-path>`,
+(`--headless-role-mcp <role=policy>`, `--headless-role-skills <role=policy>`,
+`--headless-role-builtin-tools <role=tools>`,
 `--headless-role-allow-tool <role=rule>`,
 `--headless-role-disallow-tool <role=rule>`,
-`--headless-role-min-mcp-tools <role=server=N>`, and matching `profiles.toml`
-keys `role_builtin_tools`, `role_no_skills`, `role_disable_skills`, matching
-state/inherited labels first and higher-precedence qualified state names last).
-Setting `NoMCP` with no `MCPConfig` on an overlay clears any inherited
-`MCPConfig` and `MinMCPTools` so pure reasoning or judge states load zero MCP
-servers; `BuiltinTools` replaces inherited `BuiltinTools` when non-empty (and
-sole `"default"` clears back to the harness default); `NoSkills` with no
-`DisabledSkillPaths` clears inherited `DisabledSkillPaths`; `DisabledSkillPaths`,
-`AllowedTools`, `DisallowedTools`, and `MinMCPTools` merge additively, the
-resolved non-zero policy surfaces on `Instruction.Tools`, and bridge seeds
-(`SeedShared`) plus cold-wave stagger group and match siblings by the target
-harness's prompt-prefix signature (`Headless.ToolPrefixKey` /
-`HeadlessSeedData.ToolSig`, excluding `MinMCPTools`) and effective seed sandbox
-(`HeadlessSeedData.Sandbox`). Each built-in harness (`harness.Adapter` and
-`harness.Headless`, registered via `harness.Register(a)` with exhaustive
-`HeadlessCapabilities` including `BuiltinTools`, `NoSkills`, per-path
-`SkillIsolation`, and `EarlySettle`) translates supported controls natively —
+`--headless-role-min-mcp-tools <role=server=N>`, and nested `profiles.toml`
+`[profiles.<name>.headless.roles.<role>]` tables reusing the same field names
+plus `sandbox`, matching state/inherited labels first and higher-precedence
+qualified state names last). Setting `MCPNone` on an overlay clears any inherited
+MCP config and `MinMCPTools` so pure reasoning or judge states load zero MCP
+servers, while `MCPDefault` resets back to login-home MCP; `BuiltinTools` replaces
+inherited `BuiltinTools` when non-empty (and sole `"default"` clears back to the
+harness default); `SkillsNone` clears inherited `DisablePaths` while `SkillsDefault`
+resets back to harness default skills; `DisableSkills`, `AllowedTools`,
+`DisallowedTools`, and `MinMCPTools` merge additively, the resolved non-zero
+policy surfaces on `Instruction.Tools`, and bridge seeds (`SeedShared`) plus
+cold-wave stagger group and match siblings by the target harness's prompt-prefix
+signature (`Headless.ToolPrefixKey` / `HeadlessSeedData.ToolSig`, excluding
+`MinMCPTools`) and effective seed sandbox (`HeadlessSeedData.Sandbox`). Each
+built-in harness (`harness.Adapter` and `harness.Headless`, registered via
+`harness.Register(a)` with static `HeadlessSpec` covering `Env`,
+`Capabilities`, `Accounting`, `EffortLadder`, and `PromptDelivery`, closed
+`LaunchMode` on `HeadlessSpawn`, centralized `harness.UnsupportedFor`, and pure
+`ReadStream(StreamReadContext, stdout)`) translates supported controls natively —
 including Claude's `--tools` and `--disable-slash-commands` (applied identically
 on seeds and forks), AGY's `--disable-slash-commands`, and Codex's cached
 `codex [-p <profile>] mcp list --json` per-server
-`-c mcp_servers.<name>.enabled=false` for `NoMCP` and `MCPConfig`
-`{"disabled": true}` entries, stdio/HTTP `MCPConfig` JSON-to-TOML translation
+`-c mcp_servers.<name>.enabled=false` for `MCPNone`/`MCPOnly` and MCP config
+`{"disabled": true}` entries, stdio/HTTP `MCPOnly`/`MCPAdd` JSON-to-TOML translation
 (using `LaunchPlan.Env` + `env_vars` / `env_http_headers` indirection for
 server credentials and redacting `mcp_servers.<name>={<redacted>}` in journaled
 `Argv`), MCP-scoped `enabled_tools`/`disabled_tools` (preserved on Codex bridge
 seeds for cache parity), per-path `-c skills.config=[{path=...,enabled=false}]`
-for `DisabledSkillPaths`, and `-c mcp_servers.<name>.required=true` for
+for `SkillsDisable`, and `-c mcp_servers.<name>.required=true` for
 configured/injected servers in `MinMCPTools` — and reports unsupported or
 partial knobs in `LaunchPlan.Unsupported`, which `spawn` and `SeedShared` record
 once per run as deduplicated `DegradedHarnessCapability` entries without failing

@@ -9,11 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 )
 
 type agySettings struct {
@@ -51,38 +48,32 @@ type agyResumer struct{}
 
 func (agyResumer) Meta() ResumeMeta { return ResumeMeta{} }
 
-func (agyHeadless) EnvSpec() HeadlessEnvSpec {
-	return HeadlessEnvSpec{
-		DefaultBin:   "agy",
-		MinVersion:   "1.6.0",
-		IdentityVars: []string{"ANTIGRAVITY_*"},
-		BillingVars:  []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"},
-		LoginHomeVar: "",
-	}
-}
-
-func (agyHeadless) Capabilities() HeadlessCapabilities {
-	return HeadlessCapabilities{
-		NoMCP:              Unsupported("agy CLI has no flag to disable configured MCP servers"),
-		MCPConfig:          Unsupported("agy CLI has no --mcp-config flag"),
-		AllowedTools:       Native("passes permissions.allow in --settings JSON"),
-		DisallowedTools:    Native("passes permissions.deny in --settings JSON"),
-		BuiltinTools:       Unsupported("agy CLI has no built-in tool allowlist flag"),
-		RequiredMCP:        Unsupported("agy CLI has no required-MCP startup gate or init tool inventory"),
-		NoSkills:           Native("passes --disable-slash-commands"),
-		SkillIsolation:     Unsupported("agy CLI has no per-path skill disable flag; use NoSkills for --disable-slash-commands"),
-		Sandbox:            Partial("omits --sandbox with --mode auto --dangerously-skip-permissions for off/danger-full-access (default); enables --sandbox with agentMode confinement for workspace-write and read-only"),
-		Profile:            Unsupported("agy CLI has no configuration profile flag"),
-		CapabilityHints:    Unsupported("agy CLI does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
-		InitMCPStatus:      Unsupported("agy stream-json init omits MCP server connection status"),
-		InitToolList:       Unsupported("agy stream-json init omits observed tool inventory"),
-		SessionFork:        Unsupported("agy CLI does not support session forking"),
-		CrossModelFork:     Unsupported("agy CLI does not support session forking"),
-		EphemeralLeafForks: Unsupported("agy CLI does not support session forking"),
-		SessionResume:      Native("passes --resume <conversation_id>"),
-		EarlySettle:        Unsupported("agy CLI has no protocol driver or pre-next-turn stop hook"),
-		LoginHomeEnv:       Unsupported("ANTIGRAVITY_APP_DATA_DIR is output-only; only HOME isolates login state"),
-		SubscriptionProof:  Native("verifies Google OAuth login via agy login --status"),
+func (agyHeadless) Spec() HeadlessSpec {
+	return HeadlessSpec{
+		Env: HeadlessEnvSpec{
+			DefaultBin:   "agy",
+			MinVersion:   "1.6.0",
+			IdentityVars: []string{"ANTIGRAVITY_*"},
+			BillingVars:  []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"},
+			LoginHomeVar: "",
+		},
+		Capabilities: HeadlessCapabilities{
+			NoMCP:           Unsupported("agy CLI has no flag to disable configured MCP servers"),
+			MCPConfig:       Unsupported("agy CLI has no --mcp-config flag"),
+			AllowedTools:    Native("passes permissions.allow in --settings JSON"),
+			DisallowedTools: Native("passes permissions.deny in --settings JSON"),
+			BuiltinTools:    Unsupported("agy CLI has no built-in tool allowlist flag"),
+			RequiredMCP:     Unsupported("agy CLI has no required-MCP startup gate or init tool inventory"),
+			NoSkills:        Native("passes --disable-slash-commands"),
+			SkillIsolation:  Unsupported("agy CLI has no per-path skill disable flag; use NoSkills for --disable-slash-commands"),
+			Sandbox:         Partial("omits --sandbox with --mode auto --dangerously-skip-permissions for off/danger-full-access (default); enables --sandbox with agentMode confinement for workspace-write and read-only"),
+			Profile:         Unsupported("agy CLI has no configuration profile flag"),
+			CapabilityHints: Unsupported("agy CLI does not map wf.Network, wf.Shell, or wf.Browser hints to CLI flags"),
+			InitMCPStatus:   Unsupported("agy stream-json init omits MCP server connection status"),
+			InitToolList:    Unsupported("agy stream-json init omits observed tool inventory"),
+			EarlySettle:     Unsupported("agy CLI has no protocol driver or pre-next-turn stop hook"),
+		},
+		EffortLadder: []string{"low", "medium", "high", "xhigh"},
 	}
 }
 
@@ -99,16 +90,15 @@ func (agyHeadless) LoginCheck(bin string) HeadlessLoginSpec {
 
 func (agyHeadless) ValidateModel(model string) error   { return agyHeadlessCheckModel(model) }
 func (agyHeadless) ValidateToolRule(rule string) error { return validateBasicToolRule(rule) }
-func (agyHeadless) EffortLadder() []string             { return []string{"low", "medium", "high", "xhigh"} }
-func (agyHeadless) PromptDelivery() PromptDeliverySpec { return PromptDeliverySpec{} }
 
 // SessionID: agy chooses its own conversation UUID, reported in
 // ANTIGRAVITY_CONVERSATION_ID and init.conversation_id.
 func (agyHeadless) SessionID(string) string { return "" }
 
-func agyToolPrefixKey(p HeadlessToolPolicy) string {
+func agyToolPrefixKey(p ToolPolicy) string {
 	disallowed := canonicalSortedNonEmpty(p.DisallowedTools)
-	if len(disallowed) == 0 && !p.NoSkills {
+	noSkills := p.Skills.Mode == SkillsNone
+	if len(disallowed) == 0 && !noSkills {
 		return ""
 	}
 	var b strings.Builder
@@ -122,7 +112,7 @@ func agyToolPrefixKey(p HeadlessToolPolicy) string {
 		}
 		b.WriteByte(']')
 	}
-	if p.NoSkills {
+	if noSkills {
 		if b.Len() > 0 {
 			b.WriteByte(' ')
 		}
@@ -131,7 +121,7 @@ func agyToolPrefixKey(p HeadlessToolPolicy) string {
 	return b.String()
 }
 
-func (agyHeadless) ToolPrefixKey(p HeadlessToolPolicy) string { return agyToolPrefixKey(p) }
+func (agyHeadless) ToolPrefixKey(p ToolPolicy) string { return agyToolPrefixKey(p) }
 
 // agy: `agy --no-server --new-project` in print mode (stdin piped without -p)
 // streaming NDJSON events (`--output-format stream-json`), requiring agy 1.6.0
@@ -143,52 +133,18 @@ func (agyHeadless) ToolPrefixKey(p HeadlessToolPolicy) string { return agyToolPr
 // mode, allowing the workflow binary, workspace/state reads, and state writes
 // while denying workspace writes when StateDir is outside Workspace.
 func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan, error) {
-	if s.ForkOf != "" || s.Seed {
+	if err := s.Validate(); err != nil {
+		return LaunchPlan{}, err
+	}
+	if s.Mode == LaunchFork || s.Mode == LaunchBridgeSeed {
 		return LaunchPlan{}, errors.New("agy headless does not support session forking or seed launches")
 	}
-	caps := h.Capabilities()
-	var unsup []UnsupportedOption
-	if s.NoMCP {
-		unsup = append(unsup, UnsupportedOption{Feature: "no-mcp", Reason: caps.NoMCP.Reason})
-	}
-	if s.MCPConfig != "" {
-		unsup = append(unsup, UnsupportedOption{Feature: "mcp-config", Reason: caps.MCPConfig.Reason})
-	}
-	if len(s.MinMCPTools) > 0 {
-		var reqServers []string
-		for srv, minCount := range s.MinMCPTools {
-			if minCount > 0 {
-				reqServers = append(reqServers, srv)
-			}
-		}
-		slices.Sort(reqServers)
-		for _, srv := range reqServers {
-			unsup = append(unsup, UnsupportedOption{
-				Feature: "min-mcp-tools",
-				Reason:  fmt.Sprintf("agy stream-json init does not expose MCP status or tool counts to verify %q (>= %d tools)", srv, s.MinMCPTools[srv]),
-			})
-		}
-	}
-	if s.Profile != "" {
-		unsup = append(unsup, UnsupportedOption{Feature: "profile", Reason: caps.Profile.Reason})
-	}
-	if s.Network || s.Shell || s.Browser {
-		unsup = append(unsup, UnsupportedOption{Feature: "capability-hints", Reason: caps.CapabilityHints.Reason})
-	}
-	if s.Ephemeral {
-		unsup = append(unsup, UnsupportedOption{Feature: "ephemeral", Reason: caps.EphemeralLeafForks.Reason})
-	}
-	if builtin := canonicalSortedNonEmpty(s.BuiltinTools); len(builtin) > 0 && !(len(builtin) == 1 && builtin[0] == form.BuiltinToolsDefault) {
-		unsup = append(unsup, UnsupportedOption{Feature: "builtin-tools", Reason: caps.BuiltinTools.Reason})
-	}
-	if len(s.DisabledSkillPaths) > 0 {
-		unsup = append(unsup, UnsupportedOption{Feature: "skill-isolation", Reason: caps.SkillIsolation.Reason})
-	}
+	unsup := UnsupportedFor(h, s)
 
 	bin := cmp.Or(s.Bin, "agy")
 	argv := []string{bin, "--no-server"}
-	if s.ResumeOf != "" {
-		argv = append(argv, "--resume", s.ResumeOf)
+	if s.Mode == LaunchResume {
+		argv = append(argv, "--resume", s.ParentSession)
 	} else {
 		argv = append(argv, "--new-project")
 	}
@@ -209,7 +165,7 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 	if addSandboxFlag {
 		argv = append(argv, "--sandbox")
 	}
-	if s.NoSkills {
+	if s.Tools.Skills.Mode == SkillsNone {
 		argv = append(argv, "--disable-slash-commands")
 	}
 	if s.StateDir != "" {
@@ -218,8 +174,8 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 	var settings agySettings
 	var perms agyPermissions
 	if !confinedReadOnly {
-		perms.Allow = s.ExtraAllowedTools
-		perms.Deny = s.DisallowedTools
+		perms.Allow = s.Tools.AllowedTools
+		perms.Deny = s.Tools.DisallowedTools
 	} else {
 		defaultMode := ""
 		settings.AgentMode = &defaultMode
@@ -236,7 +192,7 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 				"edit_file("+s.StateDir+"/**)",
 			)
 		}
-		perms.Allow = append(perms.Allow, s.ExtraAllowedTools...)
+		perms.Allow = append(perms.Allow, s.Tools.AllowedTools...)
 		if s.Workspace != "" && !agyPathWithin(s.StateDir, s.Workspace) {
 			perms.Deny = append(perms.Deny,
 				"write_file("+s.Workspace+"/**)",
@@ -245,7 +201,7 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 				"edit_file("+s.Workspace+")",
 			)
 		}
-		perms.Deny = append(perms.Deny, s.DisallowedTools...)
+		perms.Deny = append(perms.Deny, s.Tools.DisallowedTools...)
 	}
 	if len(perms.Allow) > 0 || len(perms.Deny) > 0 {
 		settings.Permissions = &perms
@@ -262,12 +218,13 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 func (agyHeadless) DriveLaunch(context.Context, HeadlessDriveIO) error {
 	return errors.New("agy headless does not use a supervisor protocol driver")
 }
-func (agyHeadless) ReadStream(stdout string) HeadlessReading  { return agyHeadlessRead(stdout) }
-func (agyHeadless) ReadTail(stdout string) HeadlessReading    { return agyHeadlessReadTail(stdout) }
-func (agyHeadless) ReadInit(string) HeadlessInit              { return HeadlessInit{} }
-func (agyHeadless) EnrichUsage(Env, string, *HeadlessReading) {}
-func (agyHeadless) Fork() Forker                              { return nil }
-func (agyHeadless) Resume() Resumer                           { return agyResumer{} }
+func (agyHeadless) ReadStream(_ StreamReadContext, stdout string) HeadlessReading {
+	return agyHeadlessRead(stdout)
+}
+func (agyHeadless) ReadTail(stdout string) HeadlessReading { return agyHeadlessReadTail(stdout) }
+func (agyHeadless) ReadInit(string) HeadlessInit           { return HeadlessInit{} }
+func (agyHeadless) Fork() Forker                           { return nil }
+func (agyHeadless) Resume() Resumer                        { return agyResumer{} }
 
 const (
 	agyMinMajor = 1

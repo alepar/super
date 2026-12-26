@@ -477,7 +477,7 @@ func (c *cycle) resolveForkUnitWith(unitName string, allowStop bool) (forkUpstre
 	}
 	var initSnap harness.InitSnapshot
 	if !c.e.recordedReplay && c.st.hasReadableHeadlessStream(hs) {
-		if hl := harness.HeadlessFor(normalizeHarness(hs.Harness)); hl != nil && hl.Capabilities().InitMCPStatus.Supported() {
+		if hl := harness.HeadlessFor(normalizeHarness(hs.Harness)); hl != nil && hl.Spec().Capabilities.InitMCPStatus.Supported() {
 			initSnap = hl.ReadInit(hs.Out).Snapshot()
 		}
 	}
@@ -503,7 +503,7 @@ func (c *cycle) resolveHeadlessProgram(target string, hl harness.Headless, env [
 	if verified != "" {
 		return verified
 	}
-	prog := cmp.Or(c.headless().bin(target), hl.EnvSpec().DefaultBin)
+	prog := cmp.Or(c.headless().bin(target), hl.Spec().Env.DefaultBin)
 	return executableOn(envValue(env, "PATH"), prog)
 }
 

@@ -87,7 +87,7 @@ func TestBuiltinToolNameAndFlags(t *testing.T) {
 	}
 }
 
-func TestRoleBuiltinToolsAndSkillPathFlags(t *testing.T) {
+func TestRoleBuiltinToolsFlags(t *testing.T) {
 	for _, tc := range []struct {
 		raw   string
 		role  string
@@ -122,41 +122,124 @@ func TestRoleBuiltinToolsAndSkillPathFlags(t *testing.T) {
 			t.Errorf("ParseRoleBuiltinToolsFlag(%q) err = %v, want ErrNotRoleBuiltinToolsFlag", bad, err)
 		}
 	}
+}
+
+func TestMCPAndSkillsPolicyFlags(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		mode string
+		path string
+	}{
+		{"default", "default", ""},
+		{"none", "none", ""},
+		{"only:/etc/mcp.json", "only", "/etc/mcp.json"},
+		{"add:/ws/my mcp.json", "add", "/ws/my mcp.json"},
+	} {
+		mode, path, err := form.ParseMCPPolicyFlag(tc.raw)
+		if err != nil || mode != tc.mode || path != tc.path {
+			t.Fatalf("ParseMCPPolicyFlag(%q) = (%q, %q, %v)", tc.raw, mode, path, err)
+		}
+		if got := form.FormatMCPPolicyFlag(mode, path); got != tc.raw {
+			t.Errorf("FormatMCPPolicyFlag = %q, want %q", got, tc.raw)
+		}
+		if p, err := form.Parse[form.MCPPolicyFlag](tc.raw); err != nil || p.String() != tc.raw {
+			t.Errorf("Parse[MCPPolicyFlag](%q) = (%q, %v)", tc.raw, p, err)
+		}
+	}
+	for _, bad := range []string{
+		"", "strict:/abs.json", "only:", "add:", "only:rel/mcp.json",
+		"add: /abs.json", "only:/abs.json ", "only:-/abs.json", "only:/abs\x00.json", "default:/abs.json",
+	} {
+		if _, _, err := form.ParseMCPPolicyFlag(bad); !errors.Is(err, form.ErrNotMCPPolicyFlag) {
+			t.Errorf("ParseMCPPolicyFlag(%q) err = %v, want ErrNotMCPPolicyFlag", bad, err)
+		}
+	}
 
 	for _, tc := range []struct {
 		raw  string
 		role string
+		mode string
 		path string
 	}{
-		{"scout=/ws/skills/heavy/SKILL.md", "scout", "/ws/skills/heavy/SKILL.md"},
-		{"main/Judge=/etc/skills/my skill/SKILL.md", "main/Judge", "/etc/skills/my skill/SKILL.md"},
+		{"judge=none", "judge", "none", ""},
+		{"scout=default", "scout", "default", ""},
+		{"main/Code=only:/etc/mcp.json", "main/Code", "only", "/etc/mcp.json"},
+		{"worker=add:/ws/mcp.json", "worker", "add", "/ws/mcp.json"},
 	} {
-		role, p, err := form.ParseRoleSkillPathFlag(tc.raw)
-		if err != nil || role != tc.role || p != tc.path {
-			t.Fatalf("ParseRoleSkillPathFlag(%q) = (%q, %q, %v)", tc.raw, role, p, err)
+		role, mode, path, err := form.ParseRoleMCPPolicyFlag(tc.raw)
+		if err != nil || role != tc.role || mode != tc.mode || path != tc.path {
+			t.Fatalf("ParseRoleMCPPolicyFlag(%q) = (%q, %q, %q, %v)", tc.raw, role, mode, path, err)
 		}
-		if formatted := form.FormatRoleSkillPathFlag(role, p); formatted != tc.raw {
-			t.Errorf("FormatRoleSkillPathFlag = %q, want %q", formatted, tc.raw)
+		if got := form.FormatRoleMCPPolicyFlag(role, mode, path); got != tc.raw {
+			t.Errorf("FormatRoleMCPPolicyFlag = %q, want %q", got, tc.raw)
 		}
-		if parsed, err := form.Parse[form.RoleSkillPathFlag](tc.raw); err != nil || parsed.String() != tc.raw {
-			t.Errorf("Parse[RoleSkillPathFlag](%q) = (%q, %v)", tc.raw, parsed, err)
+		if p, err := form.Parse[form.RoleMCPPolicyFlag](tc.raw); err != nil || p.String() != tc.raw {
+			t.Errorf("Parse[RoleMCPPolicyFlag](%q) = (%q, %v)", tc.raw, p, err)
 		}
 	}
 	for _, bad := range []string{
-		"",
-		"scout",
-		"=a",
-		"=/abs/SKILL.md",
-		"scout=",
-		"scout=relative/SKILL.md",
-		"scout= /abs/SKILL.md",
-		"scout=/abs/SKILL.md ",
-		"scout=-/abs/SKILL.md",
-		"scout=/abs/\x00/SKILL.md",
-		"bad role=/abs/SKILL.md",
+		"", "judge", "=none", "judge=", "bad role=none", "judge=only:rel.json",
 	} {
-		if _, _, err := form.ParseRoleSkillPathFlag(bad); !errors.Is(err, form.ErrNotRoleSkillPathFlag) {
-			t.Errorf("ParseRoleSkillPathFlag(%q) err = %v, want ErrNotRoleSkillPathFlag", bad, err)
+		if _, _, _, err := form.ParseRoleMCPPolicyFlag(bad); !errors.Is(err, form.ErrNotRoleMCPPolicyFlag) {
+			t.Errorf("ParseRoleMCPPolicyFlag(%q) err = %v, want ErrNotRoleMCPPolicyFlag", bad, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		mode string
+		path string
+	}{
+		{"default", "default", ""},
+		{"none", "none", ""},
+		{"disable:/ws/skills/heavy/SKILL.md", "disable", "/ws/skills/heavy/SKILL.md"},
+	} {
+		mode, path, err := form.ParseSkillsFlag(tc.raw)
+		if err != nil || mode != tc.mode || path != tc.path {
+			t.Fatalf("ParseSkillsFlag(%q) = (%q, %q, %v)", tc.raw, mode, path, err)
+		}
+		if got := form.FormatSkillsFlag(mode, path); got != tc.raw {
+			t.Errorf("FormatSkillsFlag = %q, want %q", got, tc.raw)
+		}
+		if p, err := form.Parse[form.SkillsFlag](tc.raw); err != nil || p.String() != tc.raw {
+			t.Errorf("Parse[SkillsFlag](%q) = (%q, %v)", tc.raw, p, err)
+		}
+	}
+	for _, bad := range []string{
+		"", "disable:", "disable:rel/SKILL.md", "disable: /abs/SKILL.md",
+		"disable:/abs/SKILL.md ", "disable:-/abs/SKILL.md", "disable:/abs/\x00/SKILL.md", "all",
+	} {
+		if _, _, err := form.ParseSkillsFlag(bad); !errors.Is(err, form.ErrNotSkillsFlag) {
+			t.Errorf("ParseSkillsFlag(%q) err = %v, want ErrNotSkillsFlag", bad, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		role string
+		mode string
+		path string
+	}{
+		{"judge=none", "judge", "none", ""},
+		{"worker=default", "worker", "default", ""},
+		{"scout=disable:/ws/skills/heavy/SKILL.md", "scout", "disable", "/ws/skills/heavy/SKILL.md"},
+	} {
+		role, mode, path, err := form.ParseRoleSkillsFlag(tc.raw)
+		if err != nil || role != tc.role || mode != tc.mode || path != tc.path {
+			t.Fatalf("ParseRoleSkillsFlag(%q) = (%q, %q, %q, %v)", tc.raw, role, mode, path, err)
+		}
+		if got := form.FormatRoleSkillsFlag(role, mode, path); got != tc.raw {
+			t.Errorf("FormatRoleSkillsFlag = %q, want %q", got, tc.raw)
+		}
+		if p, err := form.Parse[form.RoleSkillsFlag](tc.raw); err != nil || p.String() != tc.raw {
+			t.Errorf("Parse[RoleSkillsFlag](%q) = (%q, %v)", tc.raw, p, err)
+		}
+	}
+	for _, bad := range []string{
+		"", "scout", "=none", "scout=", "bad role=none", "scout=disable:rel/SKILL.md",
+	} {
+		if _, _, _, err := form.ParseRoleSkillsFlag(bad); !errors.Is(err, form.ErrNotRoleSkillsFlag) {
+			t.Errorf("ParseRoleSkillsFlag(%q) err = %v, want ErrNotRoleSkillsFlag", bad, err)
 		}
 	}
 }

@@ -1626,16 +1626,16 @@ func cloneToolPolicyPtr(p *ToolPolicy) *ToolPolicy {
 	if p == nil || p.IsZero() {
 		return nil
 	}
-	cp := p.clone()
+	cp := p.Clone()
 	return &cp
 }
 
 // effectiveToolPolicy resolves in's effective per-unit ToolPolicy across
 // run-wide HeadlessConfig defaults, static Agent.Dispatch options, SpawnGraph
 // ancestor NodeSpec.Tools, and HeadlessConfig.RoleTools (sorted label matches
-// followed by exact qualified state name). Relative MCPConfig paths resolve
-// against the run workspace; when requireAbsMCP is true and the run has no
-// workspace, ErrRejected is returned.
+// followed by exact qualified state name). Relative MCPConfig and
+// Skills.DisablePaths resolve against the run workspace; when requireAbsMCP is
+// true and the run has no workspace, ErrRejected is returned.
 func (c *cycle) effectiveToolPolicy(in *instance, requireAbsMCP bool) (ToolPolicy, error) {
 	if in == nil {
 		return ToolPolicy{}, nil
@@ -1643,47 +1643,32 @@ func (c *cycle) effectiveToolPolicy(in *instance, requireAbsMCP bool) (ToolPolic
 	var eff ToolPolicy
 	cfg := c.headless()
 	if cfg != nil {
-		if cfg.MCPConfig != "" {
-			if why := validateMCPConfigPath(cfg.MCPConfig, false); why != "" {
-				return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
-			}
-		}
-		for _, r := range cfg.ExtraAllowedTools {
-			if why := validateToolRule(r); why != "" {
-				return ToolPolicy{}, fmt.Errorf("%w: --headless-allow-tool: %s", ErrRejected, why)
-			}
-		}
-		for _, r := range cfg.DisallowedTools {
-			if why := validateToolRule(r); why != "" {
-				return ToolPolicy{}, fmt.Errorf("%w: --headless-disallow-tool: %s", ErrRejected, why)
-			}
-		}
 		baseTP := cfg.baseToolPolicy()
-		if why := validateToolPolicy(baseTP, false); why != "" {
+		if why := baseTP.Validate(false); why != "" {
 			return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
 		}
-		eff = mergeToolPolicy(eff, baseTP)
+		eff = eff.Merge(baseTP)
 	}
 	if n := in.node(); n != nil {
 		if k, ok := n.kind.(*agentKind); ok {
 			staticTP := toolPolicyOf(k.dispatch)
-			if why := validateToolPolicy(staticTP, true); why != "" {
+			if why := staticTP.Validate(true); why != "" {
 				return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
 			}
-			eff = mergeToolPolicy(eff, staticTP)
+			eff = eff.Merge(staticTP)
 		}
 	}
 	var chain []*ToolPolicy
 	for cur := in; cur != nil && cur.ID != ""; cur = c.st.insts[cur.Parent] {
 		if cur.Tools != nil {
-			if why := validateToolPolicy(*cur.Tools, true); why != "" {
+			if why := cur.Tools.Validate(true); why != "" {
 				return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
 			}
 			chain = append(chain, cur.Tools)
 		}
 	}
 	for i := len(chain) - 1; i >= 0; i-- {
-		eff = mergeToolPolicy(eff, *chain[i])
+		eff = eff.Merge(*chain[i])
 	}
 	if cfg != nil && len(cfg.RoleTools) > 0 {
 		qual := c.st.qualified(in)
@@ -1692,36 +1677,31 @@ func (c *cycle) effectiveToolPolicy(in *instance, requireAbsMCP bool) (ToolPolic
 				continue
 			}
 			if tp, ok := cfg.RoleTools[lbl]; ok {
-				if why := validateToolPolicy(tp, false); why != "" {
+				if why := tp.Validate(false); why != "" {
 					return ToolPolicy{}, fmt.Errorf("%w: headless role %q: %s", ErrRejected, lbl, why)
 				}
-				eff = mergeToolPolicy(eff, tp)
+				eff = eff.Merge(tp)
 			}
 		}
 		if tp, ok := cfg.RoleTools[qual]; ok {
-			if why := validateToolPolicy(tp, false); why != "" {
+			if why := tp.Validate(false); why != "" {
 				return ToolPolicy{}, fmt.Errorf("%w: headless role %q: %s", ErrRejected, qual, why)
 			}
-			eff = mergeToolPolicy(eff, tp)
+			eff = eff.Merge(tp)
 		}
 	}
-	if eff.MCPConfig != "" && !filepath.IsAbs(eff.MCPConfig) {
+	if eff.MCP.ConfigPath() != "" && !filepath.IsAbs(eff.MCP.Config) {
 		ws := c.workspace()
 		if ws != "" {
-			eff.MCPConfig = filepath.Join(ws, eff.MCPConfig)
+			eff.MCP.Config = filepath.Join(ws, eff.MCP.Config)
 		} else if requireAbsMCP {
-			return ToolPolicy{}, fmt.Errorf("%w: mcp-config %q is workspace-relative, but the run has no workspace", ErrRejected, eff.MCPConfig)
+			return ToolPolicy{}, fmt.Errorf("%w: mcp-config %q is workspace-relative, but the run has no workspace", ErrRejected, eff.MCP.Config)
 		}
 	}
-	if eff.MCPConfig != "" {
-		if why := validateMCPConfigPath(eff.MCPConfig, !requireAbsMCP); why != "" {
-			return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
-		}
-	}
-	if len(eff.DisabledSkillPaths) > 0 {
+	if len(eff.Skills.DisabledPaths()) > 0 {
 		ws := c.workspace()
-		resolved := make([]string, 0, len(eff.DisabledSkillPaths))
-		for _, sp := range eff.DisabledSkillPaths {
+		resolved := make([]string, 0, len(eff.Skills.DisablePaths))
+		for _, sp := range eff.Skills.DisablePaths {
 			if !filepath.IsAbs(sp) {
 				if ws != "" {
 					sp = filepath.Join(ws, sp)
@@ -1729,26 +1709,16 @@ func (c *cycle) effectiveToolPolicy(in *instance, requireAbsMCP bool) (ToolPolic
 					return ToolPolicy{}, fmt.Errorf("%w: skill path %q is workspace-relative, but the run has no workspace", ErrRejected, sp)
 				}
 			}
-			if why := validateSkillPath(sp, !requireAbsMCP); why != "" {
-				return ToolPolicy{}, fmt.Errorf("%w: disabledSkillPaths: %s", ErrRejected, why)
+			if why := harness.ValidatePolicyPath("disable-skill", sp, !requireAbsMCP); why != "" {
+				return ToolPolicy{}, fmt.Errorf("%w: skills: %s", ErrRejected, why)
 			}
 			if !slices.Contains(resolved, sp) {
 				resolved = append(resolved, sp)
 			}
 		}
-		eff.DisabledSkillPaths = resolved
+		eff.Skills.DisablePaths = resolved
 	}
-	for _, r := range eff.AllowedTools {
-		if why := validateToolRule(r); why != "" {
-			return ToolPolicy{}, fmt.Errorf("%w: allowedTools: %s", ErrRejected, why)
-		}
-	}
-	for _, r := range eff.DisallowedTools {
-		if why := validateToolRule(r); why != "" {
-			return ToolPolicy{}, fmt.Errorf("%w: disallowedTools: %s", ErrRejected, why)
-		}
-	}
-	if why := validateToolPolicy(eff, !requireAbsMCP); why != "" {
+	if why := eff.Validate(!requireAbsMCP); why != "" {
 		return ToolPolicy{}, fmt.Errorf("%w: %s", ErrRejected, why)
 	}
 	return eff, nil

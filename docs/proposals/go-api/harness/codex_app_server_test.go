@@ -249,14 +249,15 @@ func TestCodexTransportSelectionProbeCacheAndSecretHygiene(t *testing.T) {
 
 		ctx := appServerProbeCtx(t)
 		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
-			Workspace:   "/workspace",
-			StateDir:    "/state",
-			Writable:    true,
-			Model:       "gpt-6.3-astra",
-			Effort:      "high",
-			NoMCP:       true,
-			MCPConfig:   mcpPath,
-			MinMCPTools: map[string]int{"local_srv": 2, "missing_srv": 1},
+			Workspace: "/workspace",
+			StateDir:  "/state",
+			Writable:  true,
+			Model:     "gpt-6.3-astra",
+			Effort:    "high",
+			Tools: harness.ToolPolicy{
+				MCP:         harness.MCPPolicy{Mode: harness.MCPOnly, Config: mcpPath},
+				MinMCPTools: map[string]int{"local_srv": 2, "missing_srv": 1},
+			},
 		})
 		if err != nil {
 			t.Fatalf("BuildLaunch: %v", err)
@@ -328,14 +329,15 @@ func TestCodexAppServerModesSandboxAndProtocolNormalization(t *testing.T) {
 			{
 				name: "ephemeral leaf fork writable explicit workspace-write",
 				req: harness.HeadlessSpawn{
-					Workspace: "/w",
-					StateDir:  "/s",
-					Writable:  true,
-					Sandbox:   harness.SandboxWorkspaceWrite,
-					ForkOf:    "parent-thread-1",
-					Ephemeral: true,
-					Model:     "gpt-6.3-astra",
-					Effort:    "high",
+					Workspace:     "/w",
+					StateDir:      "/s",
+					Writable:      true,
+					Sandbox:       harness.SandboxWorkspaceWrite,
+					Mode:          harness.LaunchFork,
+					ParentSession: "parent-thread-1",
+					Ephemeral:     true,
+					Model:         "gpt-6.3-astra",
+					Effort:        "high",
 				},
 				wantMethod:  "thread/fork",
 				wantEph:     true,
@@ -347,13 +349,13 @@ func TestCodexAppServerModesSandboxAndProtocolNormalization(t *testing.T) {
 			{
 				name: "bridge seed fork forces read-only and non-ephemeral",
 				req: harness.HeadlessSpawn{
-					Workspace: "/w",
-					StateDir:  "/s",
-					Writable:  true,
-					Seed:      true,
-					ForkOf:    "parent-thread-1",
-					Ephemeral: true,
-					Model:     "gpt-6.3-mini",
+					Workspace:     "/w",
+					StateDir:      "/s",
+					Writable:      true,
+					Mode:          harness.LaunchBridgeSeed,
+					ParentSession: "parent-thread-1",
+					Ephemeral:     true,
+					Model:         "gpt-6.3-mini",
 				},
 				wantMethod:  "thread/fork",
 				wantEph:     false,
@@ -364,11 +366,12 @@ func TestCodexAppServerModesSandboxAndProtocolNormalization(t *testing.T) {
 			{
 				name: "resume danger-full-access",
 				req: harness.HeadlessSpawn{
-					Workspace: "/w",
-					StateDir:  "/s",
-					ResumeOf:  "prior-thread-9",
-					Sandbox:   harness.SandboxDangerFullAccess,
-					Model:     "gpt-6.3-astra",
+					Workspace:     "/w",
+					StateDir:      "/s",
+					Mode:          harness.LaunchResume,
+					ParentSession: "prior-thread-9",
+					Sandbox:       harness.SandboxDangerFullAccess,
+					Model:         "gpt-6.3-astra",
 				},
 				wantMethod:  "thread/resume",
 				wantEph:     false,
@@ -734,7 +737,7 @@ func TestCodexAppServerModesSandboxAndProtocolNormalization(t *testing.T) {
 		if !strings.Contains(logText, "item/commandExecution/requestApproval") || !strings.Contains(logText, "willRetry=true") {
 			t.Errorf("driver log missing expected diagnostics:\n%s", logText)
 		}
-		reading := cx.ReadStream(outPath)
+		reading := cx.ReadStream(harness.StreamReadContext{}, outPath)
 		if reading.End != harness.HeadlessEndLimit || !strings.Contains(reading.Detail, "usage limit") {
 			t.Fatalf("ReadStream End = (%q, %q), want HeadlessEndLimit", reading.End, reading.Detail)
 		}
@@ -805,7 +808,7 @@ func TestCodexAppServerModesSandboxAndProtocolNormalization(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("expected turn/interrupt before stdin close on ctx cancel")
 		}
-		reading := cx.ReadStream(outPath)
+		reading := cx.ReadStream(harness.StreamReadContext{}, outPath)
 		if !reading.PerCallTurnUsage || reading.Usage.InputTokens != 1000 || reading.Usage.CacheReadTokens != 8000 || reading.Usage.OutputTokens != 55 {
 			t.Fatalf("partial usage after cancel = %+v", reading)
 		}
@@ -1089,7 +1092,7 @@ func TestCodexAppServerModesSandboxAndProtocolNormalization(t *testing.T) {
 		if driveErr != nil {
 			t.Fatalf("DriveLaunch: %v", driveErr)
 		}
-		reading := cx.ReadStream(outPath)
+		reading := cx.ReadStream(harness.StreamReadContext{}, outPath)
 		if reading.End != harness.HeadlessEndTurn {
 			t.Fatalf("End = (%q, %q), want HeadlessEndTurn", reading.End, reading.Detail)
 		}

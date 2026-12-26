@@ -212,7 +212,7 @@ func (c *cycle) offerEnded(in *instance, cause string) error {
 		// A headless child: its own CLI's event stream says how it ended.
 		// A launch of the user's own writes a stream nobody here knows.
 		if hl := harness.HeadlessFor(normalizeHarness(hs.Harness)); hl != nil {
-			r = hl.ReadStream(hs.Out)
+			r = hl.ReadStream(harness.StreamReadContext{}, hs.Out)
 		}
 		d.Ended, d.EndDetail, d.LimitResets = string(r.End), r.Detail, r.ResetsAt
 		if r.LastTool != "" || r.LastMessage != "" {

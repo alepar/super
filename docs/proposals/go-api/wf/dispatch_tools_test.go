@@ -29,19 +29,17 @@ func buildToolPolicyDef(opts ...DispatchOption) *Def {
 func TestDispatchToolOptionsInspectRenderHashAndLint(t *testing.T) {
 	d1 := buildToolPolicyDef(
 		Model("sonnet"),
-		NoMCP(),
-		MCPConfig(".wf/mcp/ui role.json"),
+		MCPOnly(".wf/mcp/ui role.json"),
 		AllowedTools("WebSearch", "Bash(git status *)", "WebSearch"),
 		DisallowedTools("WebFetch", "Bash(rm *)"),
 	)
 	d2 := buildToolPolicyDef(
 		DisallowedTools("Bash(rm *)", "WebFetch"),
 		AllowedTools("Bash(git status *)", "WebSearch"),
-		MCPConfig(".wf/mcp/ui role.json"),
-		NoMCP(),
+		MCPOnly(".wf/mcp/ui role.json"),
 		Model("sonnet"),
 	)
-	const wantLine = `model=sonnet no-mcp mcp-config=".wf/mcp/ui role.json" allowed-tools=["Bash(git status *)","WebSearch"] disallowed-tools=["Bash(rm *)","WebFetch"]`
+	const wantLine = `model=sonnet mcp=only:".wf/mcp/ui role.json" allowed-tools=["Bash(git status *)","WebSearch"] disallowed-tools=["Bash(rm *)","WebFetch"]`
 	if got := Inspect(d1).States[0].Dispatch; got != wantLine {
 		t.Fatalf("Inspect Dispatch =\n  %s\nwant\n  %s", got, wantLine)
 	}
@@ -66,17 +64,18 @@ func TestDispatchToolOptionsInspectRenderHashAndLint(t *testing.T) {
 
 	// Lint failure cases under RuleDispatchHint.
 	bad := map[string][]DispatchOption{
-		"repeated NoMCP":              {NoMCP(), NoMCP()},
-		"repeated MCPConfig":          {MCPConfig("a.json"), MCPConfig("b.json")},
+		"repeated MCPNone":            {MCPNone(), MCPNone()},
+		"repeated MCPOnly+MCPAdd":     {MCPOnly("a.json"), MCPAdd("b.json")},
+		"repeated MCPDefault+MCPNone": {MCPDefault(), MCPNone()},
 		"repeated AllowedTools":       {AllowedTools("A"), AllowedTools("B")},
 		"repeated Disallowed":         {DisallowedTools("A"), DisallowedTools("B")},
-		"empty MCPConfig":             {MCPConfig("")},
-		"blank MCPConfig":             {MCPConfig("   ")},
-		"dotdot MCPConfig":            {MCPConfig("../escape.json")},
-		"inner dotdot MCPConfig":      {MCPConfig("a/../escape.json")},
-		"dot MCPConfig":               {MCPConfig(".")},
-		"backslash MCPConfig":         {MCPConfig(`a\b.json`)},
-		"control char MCPConfig":      {MCPConfig("a\nb.json")},
+		"empty MCPOnly":               {MCPOnly("")},
+		"blank MCPAdd":                {MCPAdd("   ")},
+		"dotdot MCPOnly":              {MCPOnly("../escape.json")},
+		"inner dotdot MCPAdd":         {MCPAdd("a/../escape.json")},
+		"dot MCPOnly":                 {MCPOnly(".")},
+		"backslash MCPAdd":            {MCPAdd(`a\b.json`)},
+		"control char MCPOnly":        {MCPOnly("a\nb.json")},
 		"empty AllowedTools":          {AllowedTools()},
 		"empty DisallowedTools":       {DisallowedTools()},
 		"blank AllowedTools rule":     {AllowedTools("WebSearch", "  ")},
@@ -84,8 +83,8 @@ func TestDispatchToolOptionsInspectRenderHashAndLint(t *testing.T) {
 		"option AllowedTools --":      {AllowedTools("--version")},
 		"option AllowedTools -x":      {AllowedTools("-x")},
 		"option DisallowedTools trim": {DisallowedTools(" --foo")},
-		"option MCPConfig --":         {MCPConfig("--version")},
-		"leading space MCPConfig":     {MCPConfig(" /etc/mcp.json")},
+		"option MCPOnly --":           {MCPOnly("--version")},
+		"leading space MCPAdd":        {MCPAdd(" /etc/mcp.json")},
 		"option Model --":             {Model("--version")},
 		"option Model trim":           {Model(" -x")},
 		"whitespace Model":            {Model("claude sonnet")},
@@ -121,15 +120,15 @@ func TestDispatchToolOptionsInspectRenderHashAndLint(t *testing.T) {
 		endM := NewTerminal[ssDone](dm, Success)
 		m := NewMap[ssAsk](dm, FromValues(item{ID: "1"}), func(it item) string { return it.ID }, childTyped)
 		m.Join(AllOK(), m.To(endM, "ok"), m.To(endM, "partial"))
-		m.Dispatch(NoMCP())
+		m.Dispatch(MCPNone())
 		hasHint := false
 		for _, p := range dm.Lint() {
-			if p.Rule == RuleDispatchHint && strings.Contains(p.Msg, "no-mcp") {
+			if p.Rule == RuleDispatchHint && strings.Contains(p.Msg, "mcp=none") {
 				hasHint = true
 			}
 		}
 		if !hasHint {
-			t.Fatalf("Map.Dispatch(NoMCP()) did not trigger RuleDispatchHint naming no-mcp: %v", dm.Lint())
+			t.Fatalf("Map.Dispatch(MCPNone()) did not trigger RuleDispatchHint naming mcp=none: %v", dm.Lint())
 		}
 
 		dg := New("sg-bad")
@@ -176,7 +175,7 @@ func TestPerRoleToolPolicyPrecedenceSpawnAndInstruction(t *testing.T) {
 	ui.Dispatch(
 		OnFamily(FamilyNamed("claude")),
 		ModelTier(TierStandard),
-		MCPConfig(".wf/mcp/ui.json"),
+		MCPOnly(".wf/mcp/ui.json"),
 		AllowedTools("mcp__playwright__navigate"),
 		Browser(),
 		Network(),
@@ -188,7 +187,7 @@ func TestPerRoleToolPolicyPrecedenceSpawnAndInstruction(t *testing.T) {
 	judge.Dispatch(
 		OnFamily(FamilyNamed("claude")),
 		ModelTier(TierStrong),
-		NoMCP(),
+		MCPNone(),
 		DisallowedTools("WebFetch"),
 		Shell(), // read-only judge with Shell(): must NOT auto-expand to unrestricted Bash(*)
 	)
@@ -201,10 +200,11 @@ func TestPerRoleToolPolicyPrecedenceSpawnAndInstruction(t *testing.T) {
 		argvs = append(argvs, slices.Clone(argv))
 	}}
 	cfg := &HeadlessConfig{
-		NoMCP:             true,
-		MCPConfig:         "/etc/default-mcp.json",
-		ExtraAllowedTools: []string{"Bash(git status *)"},
-		DisallowedTools:   []string{"NotebookEdit"},
+		Tools: ToolPolicy{
+			MCP:             MCPPolicy{Mode: MCPModeOnly, Config: "/etc/default-mcp.json"},
+			AllowedTools:    []string{"Bash(git status *)"},
+			DisallowedTools: []string{"NotebookEdit"},
+		},
 		RoleTools: map[string]ToolPolicy{
 			"team":      {AllowedTools: []string{"Bash(rg *)"}},
 			"judgeStep": {DisallowedTools: []string{"WebSearch"}},
@@ -233,7 +233,7 @@ func TestPerRoleToolPolicyPrecedenceSpawnAndInstruction(t *testing.T) {
 	if err != nil || len(insW) != 1 {
 		t.Fatalf("worker HandOutAs: %v %+v", err, insW)
 	}
-	if insW[0].Tools == nil || !insW[0].Tools.NoMCP || insW[0].Tools.MCPConfig != "/etc/default-mcp.json" {
+	if insW[0].Tools == nil || insW[0].Tools.MCP.Mode != MCPModeOnly || insW[0].Tools.MCP.Config != "/etc/default-mcp.json" {
 		t.Fatalf("worker Instruction.Tools = %+v", insW[0].Tools)
 	}
 	if _, err := e.SpawnWith(id, insW[0].Claim, co, env, SpawnOptions{SingleShot: true}); err != nil {
@@ -255,8 +255,8 @@ func TestPerRoleToolPolicyPrecedenceSpawnAndInstruction(t *testing.T) {
 		t.Fatalf("ui HandOutAs: %v %+v", err, insUI)
 	}
 	wantUIMCP := filepath.Join(ws, ".wf", "mcp", "ui.json")
-	if insUI[0].Tools == nil || !insUI[0].Tools.NoMCP || insUI[0].Tools.MCPConfig != wantUIMCP {
-		t.Fatalf("ui Instruction.Tools = %+v, want MCPConfig=%q", insUI[0].Tools, wantUIMCP)
+	if insUI[0].Tools == nil || insUI[0].Tools.MCP.Mode != MCPModeOnly || insUI[0].Tools.MCP.Config != wantUIMCP {
+		t.Fatalf("ui Instruction.Tools = %+v, want MCP=only:%q", insUI[0].Tools, wantUIMCP)
 	}
 	if _, err := e.SpawnWith(id, insUI[0].Claim, co, env, SpawnOptions{SingleShot: true}); err != nil {
 		t.Fatal(err)
@@ -280,8 +280,8 @@ func TestPerRoleToolPolicyPrecedenceSpawnAndInstruction(t *testing.T) {
 	if err != nil || len(insJ) != 1 {
 		t.Fatalf("judge HandOutAs: %v %+v", err, insJ)
 	}
-	if insJ[0].Tools == nil || !insJ[0].Tools.NoMCP || insJ[0].Tools.MCPConfig != "" {
-		t.Fatalf("judge Instruction.Tools = %+v, want NoMCP=true MCPConfig=\"\"", insJ[0].Tools)
+	if insJ[0].Tools == nil || insJ[0].Tools.MCP.Mode != MCPModeNone || insJ[0].Tools.MCP.Config != "" {
+		t.Fatalf("judge Instruction.Tools = %+v, want MCP=none", insJ[0].Tools)
 	}
 	if _, err := e.SpawnWith(id, insJ[0].Claim, co, env, SpawnOptions{SingleShot: true}); err != nil {
 		t.Fatal(err)
@@ -299,8 +299,8 @@ func TestPerRoleToolPolicyPrecedenceSpawnAndInstruction(t *testing.T) {
 		t.Errorf("read-only judge with Shell() must never gain unrestricted Bash(*):\n%s", jArgv)
 	}
 
-	// 4. Relative MCPConfig rejects cleanly in SpawnWith when Workspace == "".
-	dRel := buildToolPolicyDef(OnFamily(FamilyNamed("claude")), MCPConfig(".wf/mcp/ui.json"))
+	// 4. Relative MCPOnly rejects cleanly in SpawnWith when Workspace == "".
+	dRel := buildToolPolicyDef(OnFamily(FamilyNamed("claude")), MCPOnly(".wf/mcp/ui.json"))
 	eNoWS := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
 		Defs:            []*Def{dRel},
 		RunID:           "r-nows",
@@ -349,7 +349,7 @@ func TestSpawnGraphNodeToolsAndReplay(t *testing.T) {
 	tmpl.OnFailure(Unavailable, te)
 	tdone := ta.To(te, "ok")
 	ta.Spec(PromptText("Node task"), Retry[ssAsk](Const(1), tdone))
-	ta.Dispatch(OnFamily(FamilyNamed("claude")), ModelTier(TierLight), MCPConfig(".wf/mcp/base.json"))
+	ta.Dispatch(OnFamily(FamilyNamed("claude")), ModelTier(TierLight), MCPAdd(".wf/mcp/base.json"))
 	ta.Route(func(ssAnswer, Ctx) Edge[ssAsk] { return tdone }, tdone)
 
 	d := New("sg-tools")
@@ -361,7 +361,7 @@ func TestSpawnGraphNodeToolsAndReplay(t *testing.T) {
 					Template: "worker",
 					Input:    nodeIn{Role: "ui"},
 					Tools: &ToolPolicy{
-						MCPConfig:    ".wf/mcp/ui.json",
+						MCP:          MCPPolicy{Mode: MCPModeAdd, Config: ".wf/mcp/ui.json"},
 						AllowedTools: []string{"mcp__playwright__click"},
 					},
 				},
@@ -370,7 +370,7 @@ func TestSpawnGraphNodeToolsAndReplay(t *testing.T) {
 					Template: "worker",
 					Input:    nodeIn{Role: "judge"},
 					Tools: &ToolPolicy{
-						NoMCP:           true,
+						MCP:             MCPPolicy{Mode: MCPModeNone},
 						DisallowedTools: []string{"WebFetch"},
 					},
 				},
@@ -463,11 +463,11 @@ func TestSpawnGraphNodeToolsAndReplay(t *testing.T) {
 func TestHeadlessRoleCLIFlagsAndSeedParitySplitting(t *testing.T) {
 	// 1. CLI flag validation and orNil().
 	badFlags := [][]string{
-		{"run", "x", "--headless-role-no-mcp", ""},
-		{"run", "x", "--headless-role-no-mcp", "bad=role"},
-		{"run", "x", "--headless-role-no-mcp", "bad role"},
-		{"run", "x", "--headless-role-mcp-config", "ui"},
-		{"run", "x", "--headless-role-mcp-config", "ui=relative.json"},
+		{"run", "x", "--headless-role-mcp", ""},
+		{"run", "x", "--headless-role-mcp", "bad=role"},
+		{"run", "x", "--headless-role-mcp", "bad role=none"},
+		{"run", "x", "--headless-role-mcp", "ui"},
+		{"run", "x", "--headless-role-mcp", "ui=only:relative.json"},
 		{"run", "x", "--headless-role-allow-tool", "ui"},
 		{"run", "x", "--headless-role-allow-tool", "ui="},
 		{"run", "x", "--headless-role-disallow-tool", "ui="},
@@ -480,7 +480,7 @@ func TestHeadlessRoleCLIFlagsAndSeedParitySplitting(t *testing.T) {
 		}
 	}
 	for _, cfg := range []HeadlessConfig{
-		{RoleTools: map[string]ToolPolicy{"judge": {NoMCP: true}}},
+		{RoleTools: map[string]ToolPolicy{"judge": {MCP: MCPPolicy{Mode: MCPModeNone}}}},
 		{SkipMCPCheck: true},
 	} {
 		if cfg.orNil() == nil {
@@ -519,10 +519,10 @@ func TestHeadlessRoleCLIFlagsAndSeedParitySplitting(t *testing.T) {
 	sg := NewSpawnGraph[ssAsk](d, func(Ctx) (GraphSpec, error) {
 		return GraphSpec{
 			Nodes: []NodeSpec{
-				{ID: "j1", Template: "w", Input: nodeIn{"1"}, Tools: &ToolPolicy{NoMCP: true}},
-				{ID: "j2", Template: "w", Input: nodeIn{"2"}, Tools: &ToolPolicy{NoMCP: true}},
-				{ID: "u1", Template: "w", Input: nodeIn{"3"}, Tools: &ToolPolicy{NoMCP: true, MCPConfig: "/etc/ui.json"}},
-				{ID: "u2", Template: "w", Input: nodeIn{"4"}, Tools: &ToolPolicy{NoMCP: true, MCPConfig: "/etc/ui.json"}},
+				{ID: "j1", Template: "w", Input: nodeIn{"1"}, Tools: &ToolPolicy{MCP: MCPPolicy{Mode: MCPModeNone}}},
+				{ID: "j2", Template: "w", Input: nodeIn{"2"}, Tools: &ToolPolicy{MCP: MCPPolicy{Mode: MCPModeNone}}},
+				{ID: "u1", Template: "w", Input: nodeIn{"3"}, Tools: &ToolPolicy{MCP: MCPPolicy{Mode: MCPModeOnly, Config: "/etc/ui.json"}}},
+				{ID: "u2", Template: "w", Input: nodeIn{"4"}, Tools: &ToolPolicy{MCP: MCPPolicy{Mode: MCPModeOnly, Config: "/etc/ui.json"}}},
 			},
 		}, nil
 	}).Template("w", tmpl).Bounds(GraphBounds{MaxNodes: 6, MaxDepth: 2})
@@ -624,7 +624,7 @@ func TestOptionInjectionRefusedAcrossToolRulesMCPConfigAndModels(t *testing.T) {
 	validDef := buildToolPolicyDef(
 		OnFamily(FamilyNamed("claude")),
 		Model("claude-sonnet-4-6"),
-		MCPConfig(".wf/mcp-config/ui-tools.json"),
+		MCPAdd(".wf/mcp-config/ui-tools.json"),
 		AllowedTools("Bash(git -C * *)", "Read(/foo-bar/baz)", "mcp__server__tool-name"),
 		DisallowedTools("Write(/foo-bar/secret-*)"),
 	)
@@ -669,7 +669,7 @@ func TestOptionInjectionRefusedAcrossToolRulesMCPConfigAndModels(t *testing.T) {
 		}
 	}
 
-	// 2. CLI flags reject option-shaped tool rules and MCPConfig values.
+	// 2. CLI flags reject option-shaped tool rules and MCP policy values.
 	for _, args := range [][]string{
 		{"run", "x", "--headless-allow-tool", "--version"},
 		{"run", "x", "--headless-allow-tool", " -x"},
@@ -678,8 +678,8 @@ func TestOptionInjectionRefusedAcrossToolRulesMCPConfigAndModels(t *testing.T) {
 		{"run", "x", "--headless-role-allow-tool", "ui=--version"},
 		{"run", "x", "--headless-role-allow-tool", "ui= -x"},
 		{"run", "x", "--headless-role-disallow-tool", "ui=--foo"},
-		{"run", "x", "--headless-mcp-config", "--version"},
-		{"run", "x", "--headless-role-mcp-config", "ui=--version"},
+		{"run", "x", "--headless-mcp", "only:--version"},
+		{"run", "x", "--headless-role-mcp", "ui=only:--version"},
 	} {
 		var out, errOut bytes.Buffer
 		if code := CLI(MainConfig{}, args, &out, &errOut); code == 0 {
@@ -687,17 +687,17 @@ func TestOptionInjectionRefusedAcrossToolRulesMCPConfigAndModels(t *testing.T) {
 		}
 	}
 
-	// 3. Runtime HeadlessConfig (global ExtraAllowedTools/DisallowedTools/MCPConfig and RoleTools)
+	// 3. Runtime HeadlessConfig (global Tools and RoleTools)
 	// refuses option-shaped values before starting any run or process.
 	baseDef := buildToolPolicyDef(OnFamily(FamilyNamed("claude")), ModelTier(TierLight))
 	for name, cfg := range map[string]*HeadlessConfig{
-		"global allow --version":   {ExtraAllowedTools: []string{"--version"}},
-		"global allow trim -x":     {ExtraAllowedTools: []string{" -x"}},
-		"global disallow -p":       {DisallowedTools: []string{"-p"}},
-		"global mcp-config --":     {MCPConfig: "--version"},
+		"global allow --version":   {Tools: ToolPolicy{AllowedTools: []string{"--version"}}},
+		"global allow trim -x":     {Tools: ToolPolicy{AllowedTools: []string{" -x"}}},
+		"global disallow -p":       {Tools: ToolPolicy{DisallowedTools: []string{"-p"}}},
+		"global mcp --":            {Tools: ToolPolicy{MCP: MCPPolicy{Mode: MCPModeOnly, Config: "--version"}}},
 		"role allow --version":     {RoleTools: map[string]ToolPolicy{"ssAsk": {AllowedTools: []string{"--version"}}}},
 		"role disallow trim --foo": {RoleTools: map[string]ToolPolicy{"ssAsk": {DisallowedTools: []string{" --foo"}}}},
-		"role mcp-config -x":       {RoleTools: map[string]ToolPolicy{"ssAsk": {MCPConfig: "-x"}}},
+		"role mcp -x":              {RoleTools: map[string]ToolPolicy{"ssAsk": {MCP: MCPPolicy{Mode: MCPModeAdd, Config: "-x"}}}},
 	} {
 		t.Run("HeadlessConfig/"+name, func(t *testing.T) {
 			root := t.TempDir()
@@ -756,17 +756,17 @@ func TestOptionInjectionRefusedAcrossToolRulesMCPConfigAndModels(t *testing.T) {
 func TestRequireMCPToolsLintInspectRenderHashAndMerging(t *testing.T) {
 	d1 := buildToolPolicyDef(
 		Model("sonnet"),
-		MCPConfig(".wf/mcp/team.json"),
+		MCPAdd(".wf/mcp/team.json"),
 		RequireMCPTools("herdr", 2),
 		RequireMCPTools("playwright", 1),
 	)
 	d2 := buildToolPolicyDef(
 		RequireMCPTools("playwright", 1),
-		MCPConfig(".wf/mcp/team.json"),
+		MCPAdd(".wf/mcp/team.json"),
 		RequireMCPTools("herdr", 2),
 		Model("sonnet"),
 	)
-	const wantDispatch = `model=sonnet mcp-config=".wf/mcp/team.json" min-mcp-tools=["herdr"=2,"playwright"=1]`
+	const wantDispatch = `model=sonnet mcp=add:".wf/mcp/team.json" min-mcp-tools=["herdr"=2,"playwright"=1]`
 	if got := Inspect(d1).States[0].Dispatch; got != wantDispatch {
 		t.Fatalf("Inspect Dispatch =\n  %s\nwant\n  %s", got, wantDispatch)
 	}
@@ -776,32 +776,32 @@ func TestRequireMCPToolsLintInspectRenderHashAndMerging(t *testing.T) {
 	if d1.Hash() != d2.Hash() {
 		t.Fatalf("RequireMCPTools order changed Def.Hash(): %s != %s", d1.Hash(), d2.Hash())
 	}
-	if d1.Hash() == buildToolPolicyDef(Model("sonnet"), MCPConfig(".wf/mcp/team.json")).Hash() {
+	if d1.Hash() == buildToolPolicyDef(Model("sonnet"), MCPAdd(".wf/mcp/team.json")).Hash() {
 		t.Fatal("RequireMCPTools did not affect Def.Hash()")
 	}
 	if ps := d1.Lint(); len(ps) != 0 {
 		t.Fatalf("valid RequireMCPTools linted: %v", ps)
 	}
 
-	// MinMCPTools is a health check, NOT a prompt-prefix modifier: prefixKeyFor ignores it.
-	tpWithMin := ToolPolicy{MCPConfig: "/abs/mcp.json", MinMCPTools: map[string]int{"herdr": 2}}
-	tpNoMin := ToolPolicy{MCPConfig: "/abs/mcp.json"}
+	// MinMCPTools is a health check, NOT a prompt-prefix modifier: toolPolicyPrefixKey ignores it.
+	tpWithMin := ToolPolicy{MCP: MCPPolicy{Mode: MCPModeAdd, Config: "/abs/mcp.json"}, MinMCPTools: map[string]int{"herdr": 2}}
+	tpNoMin := ToolPolicy{MCP: MCPPolicy{Mode: MCPModeAdd, Config: "/abs/mcp.json"}}
 	for _, hName := range []string{"claude", "codex", "agy"} {
 		hl := harness.HeadlessFor(hName)
-		if tpWithMin.prefixKeyFor(hl) != tpNoMin.prefixKeyFor(hl) {
-			t.Errorf("%s prefixKeyFor changed on MinMCPTools: %q != %q", hName, tpWithMin.prefixKeyFor(hl), tpNoMin.prefixKeyFor(hl))
+		if toolPolicyPrefixKey(tpWithMin, hl) != toolPolicyPrefixKey(tpNoMin, hl) {
+			t.Errorf("%s toolPolicyPrefixKey changed on MinMCPTools: %q != %q", hName, toolPolicyPrefixKey(tpWithMin, hl), toolPolicyPrefixKey(tpNoMin, hl))
 		}
 	}
 
 	// Lint rejections under RuleDispatchHint.
 	bad := map[string][]DispatchOption{
-		"duplicate server":        {RequireMCPTools("herdr", 1), RequireMCPTools("herdr", 2)},
-		"empty server":            {RequireMCPTools("", 1)},
-		"whitespace server":       {RequireMCPTools("herdr mcp", 1)},
-		"option-shaped server":    {RequireMCPTools("--bad", 1)},
-		"zero minCount":           {RequireMCPTools("herdr", 0)},
-		"negative minCount":       {RequireMCPTools("herdr", -3)},
-		"NoMCP without MCPConfig": {NoMCP(), RequireMCPTools("herdr", 1)},
+		"duplicate server":     {RequireMCPTools("herdr", 1), RequireMCPTools("herdr", 2)},
+		"empty server":         {RequireMCPTools("", 1)},
+		"whitespace server":    {RequireMCPTools("herdr mcp", 1)},
+		"option-shaped server": {RequireMCPTools("--bad", 1)},
+		"zero minCount":        {RequireMCPTools("herdr", 0)},
+		"negative minCount":    {RequireMCPTools("herdr", -3)},
+		"MCPNone+RequireMCP":   {MCPNone(), RequireMCPTools("herdr", 1)},
 	}
 	for name, opts := range bad {
 		t.Run("lint/"+name, func(t *testing.T) {
@@ -816,9 +816,9 @@ func TestRequireMCPToolsLintInspectRenderHashAndMerging(t *testing.T) {
 			}
 		})
 	}
-	// NoMCP WITH MCPConfig + RequireMCPTools is valid (only MCPConfig servers load, and server must expose >= N tools).
-	if ps := buildToolPolicyDef(NoMCP(), MCPConfig(".wf/mcp/only.json"), RequireMCPTools("only", 1)).Lint(); len(ps) != 0 {
-		t.Fatalf("NoMCP + MCPConfig + RequireMCPTools should be valid, got: %v", ps)
+	// MCPOnly + RequireMCPTools is valid (only MCPConfig servers load, and server must expose >= N tools).
+	if ps := buildToolPolicyDef(MCPOnly(".wf/mcp/only.json"), RequireMCPTools("only", 1)).Lint(); len(ps) != 0 {
+		t.Fatalf("MCPOnly + RequireMCPTools should be valid, got: %v", ps)
 	}
 
 	// Rejected on Map.Dispatch and SpawnGraph.Dispatch.
@@ -847,18 +847,22 @@ func TestRequireMCPToolsLintInspectRenderHashAndMerging(t *testing.T) {
 		t.Fatalf("Map.Dispatch(RequireMCPTools) did not trigger RuleDispatchHint: %v", dm.Lint())
 	}
 
-	// mergeToolPolicy precedence & NoMCP clearing.
+	// ToolPolicy.Merge precedence & MCPNone clearing & MCPDefault reset.
 	base := ToolPolicy{
-		MCPConfig:   "/etc/base.json",
+		MCP:         MCPPolicy{Mode: MCPModeAdd, Config: "/etc/base.json"},
 		MinMCPTools: map[string]int{"alpha": 2, "beta": 1},
 	}
-	cleared := mergeToolPolicy(base, ToolPolicy{NoMCP: true})
-	if len(cleared.MinMCPTools) != 0 {
-		t.Fatalf("NoMCP without MCPConfig must clear inherited MinMCPTools, got %+v", cleared.MinMCPTools)
+	cleared := base.Merge(ToolPolicy{MCP: MCPPolicy{Mode: MCPModeNone}})
+	if cleared.MCP.Mode != MCPModeNone || len(cleared.MinMCPTools) != 0 {
+		t.Fatalf("MCPNone must clear inherited MinMCPTools, got %+v", cleared)
 	}
-	replaced := mergeToolPolicy(base, ToolPolicy{NoMCP: true, MCPConfig: "/etc/role.json", MinMCPTools: map[string]int{"alpha": 5, "gamma": 1}})
-	if replaced.MinMCPTools["alpha"] != 5 || replaced.MinMCPTools["beta"] != 1 || replaced.MinMCPTools["gamma"] != 1 {
-		t.Fatalf("NoMCP with MCPConfig merge = %+v", replaced.MinMCPTools)
+	restored := cleared.Merge(ToolPolicy{MCP: MCPPolicy{Mode: MCPModeDefault}})
+	if restored.MCP.Mode != MCPModeDefault || restored.MCP.Config != "" {
+		t.Fatalf("MCPDefault must reset MCPNone back to default, got %+v", restored.MCP)
+	}
+	replaced := base.Merge(ToolPolicy{MCP: MCPPolicy{Mode: MCPModeOnly, Config: "/etc/role.json"}, MinMCPTools: map[string]int{"alpha": 5, "gamma": 1}})
+	if replaced.MCP.Mode != MCPModeOnly || replaced.MCP.Config != "/etc/role.json" || replaced.MinMCPTools["alpha"] != 5 || replaced.MinMCPTools["beta"] != 1 || replaced.MinMCPTools["gamma"] != 1 {
+		t.Fatalf("MCPOnly merge = %+v", replaced)
 	}
 
 	// CLI flags validation and HeadlessConfig.orNil()/problem().
@@ -876,11 +880,11 @@ func TestRequireMCPToolsLintInspectRenderHashAndMerging(t *testing.T) {
 			t.Errorf("CLI(%v) succeeded, want non-zero", badArgs)
 		}
 	}
-	if (HeadlessConfig{MinMCPTools: map[string]int{"herdr": 1}}).orNil() == nil {
+	if (HeadlessConfig{Tools: ToolPolicy{MinMCPTools: map[string]int{"herdr": 1}}}).orNil() == nil {
 		t.Error("HeadlessConfig{MinMCPTools}.orNil() = nil, want non-nil")
 	}
-	if err := (&HeadlessConfig{NoMCP: true, MinMCPTools: map[string]int{"herdr": 1}}).problem(); !errors.Is(err, ErrRejected) {
-		t.Errorf("contradictory HeadlessConfig{NoMCP, MinMCPTools}.problem() = %v, want ErrRejected", err)
+	if err := (&HeadlessConfig{Tools: ToolPolicy{MCP: MCPPolicy{Mode: MCPModeNone}, MinMCPTools: map[string]int{"herdr": 1}}}).problem(); !errors.Is(err, ErrRejected) {
+		t.Errorf("contradictory HeadlessConfig{MCPNone, MinMCPTools}.problem() = %v, want ErrRejected", err)
 	}
 }
 
@@ -929,8 +933,7 @@ func TestCodexAndAgyNativeMCPAndDegradedCapabilities(t *testing.T) {
 	ca.Dispatch(
 		OnFamily(FamilyNamed("codex")),
 		ModelTier(TierStandard),
-		NoMCP(),
-		MCPConfig(".wf/mcp/codex.json"),
+		MCPOnly(".wf/mcp/codex.json"),
 		AllowedTools("mcp__gamma__query", "Bash(git status *)"),
 		DisallowedTools("mcp__gamma__mutate", "WebFetch"),
 		RequireMCPTools("gamma", 2),
@@ -1050,8 +1053,7 @@ func TestCodexAndAgyNativeMCPAndDegradedCapabilities(t *testing.T) {
 	agyDef := buildToolPolicyDef(
 		OnFamily(FamilyNamed("agy")),
 		Model("gemini-4-carbon-high"),
-		NoMCP(),
-		MCPConfig(".wf/mcp/codex.json"),
+		MCPOnly(".wf/mcp/codex.json"),
 		AllowedTools("WebSearch"),
 		RequireMCPTools("gamma", 1),
 		Network(),
@@ -1168,7 +1170,7 @@ func TestCodexMCPConfigDisabledAndJournalCredentialRedaction(t *testing.T) {
 		OnFamily(FamilyNamed("codex")),
 		Model("gpt-6.2-mini"),
 		Effort("low"),
-		MCPConfig(".wf/mcp/creds.json"),
+		MCPAdd(".wf/mcp/creds.json"),
 		AllowedTools("mcp__stdio__ping"),
 		RequireMCPTools("stdio", 1),
 	)
@@ -1196,7 +1198,7 @@ func TestCodexMCPConfigDisabledAndJournalCredentialRedaction(t *testing.T) {
 		OnFamily(FamilyNamed("codex")),
 		Model("gpt-6.2-astra"),
 		Effort("high"),
-		MCPConfig(".wf/mcp/creds.json"),
+		MCPAdd(".wf/mcp/creds.json"),
 		AllowedTools("mcp__stdio__ping"),
 		RequireMCPTools("stdio", 1),
 	)
@@ -1415,7 +1417,7 @@ func TestCodexSpawnDriverFileHygieneAndNoInitEventFallback(t *testing.T) {
 	d := buildToolPolicyDef(
 		OnFamily(FamilyNamed("codex")),
 		Model("gpt-6.3-astra"),
-		MCPConfig(".wf/mcp/app.json"),
+		MCPAdd(".wf/mcp/app.json"),
 		RequireMCPTools("local_srv", 2),
 	)
 

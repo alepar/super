@@ -3,7 +3,6 @@ package wf
 import (
 	"fmt"
 	"io/fs"
-	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -36,67 +35,48 @@ type GitAuthority struct {
 	Section string `json:"section,omitempty"`
 }
 
-// ToolPolicy declares per-state, per-node, or per-role MCP and tool-permission
-// overrides for headless child launches.
-type ToolPolicy struct {
-	// NoMCP disables login-home MCP servers (and clears any inherited
-	// lower-layer MCPConfig unless MCPConfig is also set on this policy).
-	NoMCP bool `json:"noMCP,omitempty"`
-	// MCPConfig is a path to an MCP configuration file. In workflow
-	// definitions (wf.MCPConfig / NodeSpec.Tools), it may be absolute or a
-	// clean workspace-relative path; in HeadlessConfig.RoleTools it must be
-	// absolute.
-	MCPConfig string `json:"mcpConfig,omitempty"`
-	// AllowedTools are additional tool permission rules merged additively onto
-	// lower layers and the harness's built-in allow list.
-	AllowedTools []string `json:"allowedTools,omitempty"`
-	// DisallowedTools are tool permission rules explicitly denied, merged
-	// additively onto lower layers (kept on Seed launches for cache parity).
-	DisallowedTools []string `json:"disallowedTools,omitempty"`
-	// MinMCPTools maps an MCP server name to the minimum number of tools that
-	// server must expose in the child's initialization event (where supported).
-	MinMCPTools map[string]int `json:"minMCPTools,omitempty"`
-	// BuiltinTools restricts the built-in tool set on harnesses that support
-	// it (e.g. Claude `--tools`). Bare tool names only; the sentinels
-	// "default" (restores harness default on merge) and "none" (disables all
-	// built-in tools) are valid only as a sole element.
-	BuiltinTools []string `json:"builtinTools,omitempty"`
-	// NoSkills disables all slash commands / skills on harnesses that support
-	// a blanket disable flag (e.g. Claude and agy `--disable-slash-commands`),
-	// and clears any inherited lower-layer DisabledSkillPaths.
-	NoSkills bool `json:"noSkills,omitempty"`
-	// DisabledSkillPaths lists SKILL.md paths to disable on harnesses that
-	// support per-path skill isolation (e.g. Codex `-c skills.config=...`).
-	// In workflow definitions (wf.DisableSkills / NodeSpec.Tools), paths may
-	// be absolute or clean workspace-relative; in HeadlessConfig / RoleTools
-	// they must be absolute.
-	DisabledSkillPaths []string `json:"disabledSkillPaths,omitempty"`
-}
+// MCPMode, MCPPolicy, SkillMode, SkillPolicy, and ToolPolicy are re-exported
+// from harness so workflow definitions, HeadlessConfig, and headless adapters
+// share one single policy value type.
+type (
+	MCPMode     = harness.MCPMode
+	MCPPolicy   = harness.MCPPolicy
+	SkillMode   = harness.SkillMode
+	SkillPolicy = harness.SkillPolicy
+	ToolPolicy  = harness.ToolPolicy
+)
 
-// IsZero reports whether p declares no MCP, tool, or skill overrides.
-func (p ToolPolicy) IsZero() bool {
-	return !p.NoMCP && p.MCPConfig == "" && len(p.AllowedTools) == 0 && len(p.DisallowedTools) == 0 &&
-		len(p.MinMCPTools) == 0 && len(p.BuiltinTools) == 0 && !p.NoSkills && len(p.DisabledSkillPaths) == 0
-}
+const (
+	MCPModeInherit = harness.MCPInherit
+	MCPModeDefault = harness.MCPDefault
+	MCPModeNone    = harness.MCPNone
+	MCPModeOnly    = harness.MCPOnly
+	MCPModeAdd     = harness.MCPAdd
 
-func (p ToolPolicy) clone() ToolPolicy {
-	var minMCP map[string]int
-	if len(p.MinMCPTools) > 0 {
-		minMCP = maps.Clone(p.MinMCPTools)
+	SkillModeInherit = harness.SkillsInherit
+	SkillModeDefault = harness.SkillsDefault
+	SkillModeNone    = harness.SkillsNone
+	SkillModeDisable = harness.SkillsDisable
+)
+
+func toolPolicyPrefixKey(p ToolPolicy, hl harness.Headless) string {
+	if hl == nil {
+		return p.DefaultPrefixKey()
 	}
-	return ToolPolicy{
-		NoMCP:              p.NoMCP,
-		MCPConfig:          p.MCPConfig,
-		AllowedTools:       slices.Clone(p.AllowedTools),
-		DisallowedTools:    slices.Clone(p.DisallowedTools),
-		MinMCPTools:        minMCP,
-		BuiltinTools:       slices.Clone(p.BuiltinTools),
-		NoSkills:           p.NoSkills,
-		DisabledSkillPaths: slices.Clone(p.DisabledSkillPaths),
-	}
+	return hl.ToolPrefixKey(p)
 }
 
-func canonicalToolList(in []string) []string {
+func appendUniqueStrings(dst, src []string) []string {
+	for _, r := range src {
+		if r == "" || slices.Contains(dst, r) {
+			continue
+		}
+		dst = append(dst, r)
+	}
+	return dst
+}
+
+func sortedUniqueStrings(in []string) []string {
 	if len(in) == 0 {
 		return nil
 	}
@@ -111,287 +91,6 @@ func canonicalToolList(in []string) []string {
 	}
 	slices.Sort(filtered)
 	return slices.Clip(slices.Compact(filtered))
-}
-
-func canonicalMinMCPTools(in map[string]int) map[string]int {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]int, len(in))
-	for k, v := range in {
-		if k != "" && v > 0 {
-			out[k] = v
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-func (p ToolPolicy) canonical() ToolPolicy {
-	return ToolPolicy{
-		NoMCP:              p.NoMCP,
-		MCPConfig:          p.MCPConfig,
-		AllowedTools:       canonicalToolList(p.AllowedTools),
-		DisallowedTools:    canonicalToolList(p.DisallowedTools),
-		MinMCPTools:        canonicalMinMCPTools(p.MinMCPTools),
-		BuiltinTools:       canonicalToolList(p.BuiltinTools),
-		NoSkills:           p.NoSkills,
-		DisabledSkillPaths: canonicalToolList(p.DisabledSkillPaths),
-	}
-}
-
-// String is the canonical rendering of p for StateView.Dispatch, Render, and
-// Def.Hash(): fixed field order, empty fields omitted, paths and rules quoted.
-func (p ToolPolicy) String() string {
-	c := p.canonical()
-	if c.IsZero() {
-		return ""
-	}
-	var b strings.Builder
-	if c.NoMCP {
-		b.WriteString("no-mcp")
-	}
-	if c.MCPConfig != "" {
-		if b.Len() > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString("mcp-config=")
-		b.WriteString(strconv.Quote(c.MCPConfig))
-	}
-	writeQuotedSlice := func(key string, items []string) {
-		if len(items) == 0 {
-			return
-		}
-		if b.Len() > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString(key)
-		b.WriteString("=[")
-		for i, r := range items {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(strconv.Quote(r))
-		}
-		b.WriteByte(']')
-	}
-	writeQuotedSlice("allowed-tools", c.AllowedTools)
-	writeQuotedSlice("disallowed-tools", c.DisallowedTools)
-	if len(c.MinMCPTools) > 0 {
-		if b.Len() > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString("min-mcp-tools=[")
-		for i, srv := range slices.Sorted(maps.Keys(c.MinMCPTools)) {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(strconv.Quote(srv))
-			b.WriteByte('=')
-			b.WriteString(strconv.Itoa(c.MinMCPTools[srv]))
-		}
-		b.WriteByte(']')
-	}
-	writeQuotedSlice("builtin-tools", c.BuiltinTools)
-	if c.NoSkills {
-		if b.Len() > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString("no-skills")
-	}
-	writeQuotedSlice("disable-skills", c.DisabledSkillPaths)
-	return b.String()
-}
-
-func (p ToolPolicy) toHeadless() harness.HeadlessToolPolicy {
-	return harness.HeadlessToolPolicy{
-		NoMCP:              p.NoMCP,
-		MCPConfig:          p.MCPConfig,
-		AllowedTools:       p.AllowedTools,
-		DisallowedTools:    p.DisallowedTools,
-		BuiltinTools:       p.BuiltinTools,
-		NoSkills:           p.NoSkills,
-		DisabledSkillPaths: p.DisabledSkillPaths,
-	}
-}
-
-func (p ToolPolicy) prefixKeyFor(hl harness.Headless) string {
-	if hl == nil {
-		return p.prefixKey()
-	}
-	return hl.ToolPrefixKey(p.toHeadless())
-}
-
-// prefixKey returns a canonical signature of the fields of p that alter a
-// headless child's prompt tool-definition prefix when no harness adapter is
-// available, or "" when all are unset.
-func (p ToolPolicy) prefixKey() string {
-	disallowed := canonicalToolList(p.DisallowedTools)
-	builtin := canonicalToolList(p.BuiltinTools)
-	if len(builtin) == 1 && builtin[0] == form.BuiltinToolsDefault {
-		builtin = nil
-	}
-	disabledSkills := canonicalToolList(p.DisabledSkillPaths)
-	if !p.NoMCP && p.MCPConfig == "" && len(disallowed) == 0 && len(builtin) == 0 && !p.NoSkills && len(disabledSkills) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	if p.NoMCP {
-		b.WriteString("no-mcp")
-	}
-	if p.MCPConfig != "" {
-		if b.Len() > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString("mcp-config=")
-		b.WriteString(strconv.Quote(p.MCPConfig))
-	}
-	writeQuotedSlice := func(key string, items []string) {
-		if len(items) == 0 {
-			return
-		}
-		if b.Len() > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString(key)
-		b.WriteString("=[")
-		for i, r := range items {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(strconv.Quote(r))
-		}
-		b.WriteByte(']')
-	}
-	writeQuotedSlice("disallowed-tools", disallowed)
-	writeQuotedSlice("builtin-tools", builtin)
-	if p.NoSkills {
-		if b.Len() > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString("no-skills")
-	}
-	writeQuotedSlice("disable-skills", disabledSkills)
-	return b.String()
-}
-
-func appendUniqueTools(dst, src []string) []string {
-	for _, r := range src {
-		if r == "" || slices.Contains(dst, r) {
-			continue
-		}
-		dst = append(dst, r)
-	}
-	return dst
-}
-
-// mergeToolPolicy overlays overlay onto base:
-//   - overlay.NoMCP with empty MCPConfig sets NoMCP=true and clears inherited MCPConfig.
-//   - overlay.NoMCP with non-empty MCPConfig sets NoMCP=true and MCPConfig=overlay.MCPConfig.
-//   - !overlay.NoMCP with non-empty MCPConfig sets MCPConfig=overlay.MCPConfig (inheriting base.NoMCP).
-//   - AllowedTools and DisallowedTools merge additively, preserving first-seen order.
-//   - BuiltinTools replaces inherited BuiltinTools when non-empty; sole ["default"] clears it to nil.
-//   - overlay.NoSkills with empty DisabledSkillPaths sets NoSkills=true and clears inherited DisabledSkillPaths;
-//     overlay.DisabledSkillPaths appends uniquely.
-func mergeToolPolicy(base, overlay ToolPolicy) ToolPolicy {
-	out := base.clone()
-	switch {
-	case overlay.NoMCP && overlay.MCPConfig == "":
-		out.NoMCP = true
-		out.MCPConfig = ""
-		out.MinMCPTools = nil
-	case overlay.NoMCP && overlay.MCPConfig != "":
-		out.NoMCP = true
-		out.MCPConfig = overlay.MCPConfig
-	case !overlay.NoMCP && overlay.MCPConfig != "":
-		out.MCPConfig = overlay.MCPConfig
-	}
-	out.AllowedTools = appendUniqueTools(out.AllowedTools, overlay.AllowedTools)
-	out.DisallowedTools = appendUniqueTools(out.DisallowedTools, overlay.DisallowedTools)
-	for _, srv := range slices.Sorted(maps.Keys(overlay.MinMCPTools)) {
-		if n := overlay.MinMCPTools[srv]; n > 0 {
-			if out.MinMCPTools == nil {
-				out.MinMCPTools = map[string]int{}
-			}
-			out.MinMCPTools[srv] = n
-		}
-	}
-	if len(out.MinMCPTools) == 0 {
-		out.MinMCPTools = nil
-	}
-	if len(overlay.BuiltinTools) > 0 {
-		if len(overlay.BuiltinTools) == 1 && overlay.BuiltinTools[0] == form.BuiltinToolsDefault {
-			out.BuiltinTools = nil
-		} else {
-			out.BuiltinTools = appendUniqueTools(nil, overlay.BuiltinTools)
-		}
-	}
-	switch {
-	case overlay.NoSkills && len(overlay.DisabledSkillPaths) == 0:
-		out.NoSkills = true
-		out.DisabledSkillPaths = nil
-	case overlay.NoSkills && len(overlay.DisabledSkillPaths) > 0:
-		out.NoSkills = true
-		out.DisabledSkillPaths = appendUniqueTools(out.DisabledSkillPaths, overlay.DisabledSkillPaths)
-	case !overlay.NoSkills && len(overlay.DisabledSkillPaths) > 0:
-		out.DisabledSkillPaths = appendUniqueTools(out.DisabledSkillPaths, overlay.DisabledSkillPaths)
-	}
-	return out
-}
-
-func validatePolicyPath(kind, p string, allowRelative bool) string {
-	trimmed := strings.TrimSpace(p)
-	if trimmed == "" {
-		return "empty " + kind + " path"
-	}
-	if trimmed != p {
-		return fmt.Sprintf("%s %q must not have leading or trailing whitespace", kind, p)
-	}
-	if trimmed[0] == '-' {
-		return fmt.Sprintf("%s %q must not start with '-'", kind, p)
-	}
-	if !utf8.ValidString(p) || hasControlByte(p) {
-		return fmt.Sprintf("%s %q contains invalid UTF-8 or control characters", kind, p)
-	}
-	if filepath.IsAbs(p) {
-		return ""
-	}
-	if !allowRelative {
-		return fmt.Sprintf("%s %q must be an absolute path", kind, p)
-	}
-	for i := 0; i < len(p); i++ {
-		if p[i] == '\\' {
-			return fmt.Sprintf("%s %q must use clean forward-slash workspace-relative paths", kind, p)
-		}
-	}
-	if p == "." || !fs.ValidPath(p) {
-		return fmt.Sprintf("%s %q is not a clean workspace-relative path", kind, p)
-	}
-	return ""
-}
-
-func validateMCPConfigPath(p string, allowRelative bool) string {
-	return validatePolicyPath("mcp-config", p, allowRelative)
-}
-
-func validateSkillPath(p string, allowRelative bool) string {
-	return validatePolicyPath("skill path", p, allowRelative)
-}
-
-func validateToolRule(rule string) string {
-	trimmed := strings.TrimSpace(rule)
-	if trimmed == "" {
-		return "tool rule must not be empty"
-	}
-	if trimmed[0] == '-' {
-		return fmt.Sprintf("tool rule %q must not start with '-'", rule)
-	}
-	if !utf8.ValidString(rule) || hasControlByte(rule) {
-		return fmt.Sprintf("tool rule %q contains invalid UTF-8 or control characters", rule)
-	}
-	return ""
 }
 
 func validateModelName(m string) string {
@@ -409,54 +108,6 @@ func validateModelName(m string) string {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return fmt.Sprintf("model %q contains whitespace or control characters", m)
 		}
-	}
-	return ""
-}
-
-func validateToolPolicy(p ToolPolicy, allowRelative bool) string {
-	if p.MCPConfig != "" {
-		if why := validateMCPConfigPath(p.MCPConfig, allowRelative); why != "" {
-			return why
-		}
-	}
-	for _, r := range p.AllowedTools {
-		if why := validateToolRule(r); why != "" {
-			return "allowedTools: " + why
-		}
-	}
-	for _, r := range p.DisallowedTools {
-		if why := validateToolRule(r); why != "" {
-			return "disallowedTools: " + why
-		}
-	}
-	for _, r := range p.AllowedTools {
-		if slices.Contains(p.DisallowedTools, r) {
-			return fmt.Sprintf("tool rule %q cannot appear in both allowedTools and disallowedTools", r)
-		}
-	}
-	for _, srv := range slices.Sorted(maps.Keys(p.MinMCPTools)) {
-		if err := form.CheckMCPServerName(srv); err != nil {
-			return fmt.Sprintf("minMCPTools: %v", err)
-		}
-		if p.MinMCPTools[srv] <= 0 {
-			return fmt.Sprintf("minMCPTools[%q]: count must be positive (got %d)", srv, p.MinMCPTools[srv])
-		}
-	}
-	if p.NoMCP && p.MCPConfig == "" && len(p.MinMCPTools) > 0 {
-		return "minMCPTools cannot be combined with noMCP without mcpConfig"
-	}
-	if len(p.BuiltinTools) > 0 {
-		if err := form.CheckBuiltinTools(p.BuiltinTools); err != nil {
-			return fmt.Sprintf("builtinTools: %v", err)
-		}
-	}
-	for _, sp := range p.DisabledSkillPaths {
-		if why := validateSkillPath(sp, allowRelative); why != "" {
-			return "disabledSkillPaths: " + why
-		}
-	}
-	if p.NoSkills && len(p.DisabledSkillPaths) > 0 {
-		return "disabledSkillPaths cannot be combined with noSkills"
 	}
 	return ""
 }
@@ -571,14 +222,12 @@ const (
 	dispatchShell
 	dispatchBrowser
 	dispatchForkFrom
-	dispatchNoMCP
-	dispatchMCPConfig
+	dispatchMCP
 	dispatchAllowedTools
 	dispatchDisallowedTools
 	dispatchMinMCPTools
 	dispatchBuiltinTools
-	dispatchNoSkills
-	dispatchDisableSkills
+	dispatchSkills
 	dispatchNotesFile
 )
 
@@ -605,6 +254,8 @@ type DispatchOption struct {
 	count    int
 	dur      time.Duration
 	forkFrom *node
+	mcp      MCPPolicy
+	skills   SkillPolicy
 }
 
 // Model hints the model of the agent's subagent.
@@ -685,18 +336,30 @@ func ForkFrom(upstream State) DispatchOption {
 	return DispatchOption{field: dispatchForkFrom, forkFrom: n}
 }
 
-// NoMCP declares that this agent state requires no MCP servers. On headless
-// launches it disables login-home MCP servers and ignores any run-wide default
-// MCPConfig unless this state (or a per-role HeadlessConfig override) also
-// sets MCPConfig.
-func NoMCP() DispatchOption { return DispatchOption{field: dispatchNoMCP} }
+// MCPDefault resets this agent state to the harness's login-home MCP servers,
+// overriding any lower-layer MCPNone, MCPOnly, or MCPAdd policy.
+func MCPDefault() DispatchOption {
+	return DispatchOption{field: dispatchMCP, mcp: MCPPolicy{Mode: MCPModeDefault}}
+}
 
-// MCPConfig declares an MCP configuration file for this agent state's headless
-// children (absolute path, or a clean workspace-relative path resolved against
-// the run workspace at spawn time). Combined with NoMCP(), only the servers in
-// this file are loaded.
-func MCPConfig(path string) DispatchOption {
-	return DispatchOption{field: dispatchMCPConfig, value: path}
+// MCPNone declares that this agent state requires no MCP servers, disabling
+// login-home MCP servers and clearing any inherited MCP config or MinMCPTools.
+func MCPNone() DispatchOption {
+	return DispatchOption{field: dispatchMCP, mcp: MCPPolicy{Mode: MCPModeNone}}
+}
+
+// MCPOnly disables login-home MCP servers and loads only the MCP configuration
+// file at path (absolute, or clean workspace-relative resolved against the run
+// workspace at spawn time).
+func MCPOnly(path string) DispatchOption {
+	return DispatchOption{field: dispatchMCP, mcp: MCPPolicy{Mode: MCPModeOnly, Config: path}}
+}
+
+// MCPAdd keeps login-home MCP servers and adds the MCP configuration file at
+// path (absolute, or clean workspace-relative resolved against the run
+// workspace at spawn time).
+func MCPAdd(path string) DispatchOption {
+	return DispatchOption{field: dispatchMCP, mcp: MCPPolicy{Mode: MCPModeAdd, Config: path}}
 }
 
 // AllowedTools declares additional tool permission rules appended to this
@@ -729,17 +392,25 @@ func BuiltinTools(names ...string) DispatchOption {
 	return DispatchOption{field: dispatchBuiltinTools, list: slices.Clone(names)}
 }
 
-// NoSkills disables all slash commands / skills on harnesses that support a
+// SkillsDefault resets this agent state to the harness's default slash
+// commands and skills, overriding any lower-layer SkillsNone or DisableSkills.
+func SkillsDefault() DispatchOption {
+	return DispatchOption{field: dispatchSkills, skills: SkillPolicy{Mode: SkillModeDefault}}
+}
+
+// SkillsNone disables all slash commands / skills on harnesses that support a
 // blanket disable flag (e.g. Claude and agy `--disable-slash-commands`), and
 // clears any inherited lower-layer DisableSkills paths.
-func NoSkills() DispatchOption { return DispatchOption{field: dispatchNoSkills} }
+func SkillsNone() DispatchOption {
+	return DispatchOption{field: dispatchSkills, skills: SkillPolicy{Mode: SkillModeNone}}
+}
 
 // DisableSkills declares SKILL.md paths to disable on harnesses that support
 // per-path skill isolation (e.g. Codex `-c skills.config=...`). Paths may be
 // absolute or clean workspace-relative paths resolved against the run
 // workspace at spawn time.
 func DisableSkills(paths ...string) DispatchOption {
-	return DispatchOption{field: dispatchDisableSkills, list: slices.Clone(paths)}
+	return DispatchOption{field: dispatchSkills, skills: SkillPolicy{Mode: SkillModeDisable, DisablePaths: slices.Clone(paths)}}
 }
 
 // NotesFile declares an opt-in visit-scoped scratch notes file for this agent
@@ -792,10 +463,8 @@ func toolPolicyOf(opts []DispatchOption) ToolPolicy {
 	var p ToolPolicy
 	for _, o := range opts {
 		switch o.field {
-		case dispatchNoMCP:
-			p.NoMCP = true
-		case dispatchMCPConfig:
-			p.MCPConfig = o.value
+		case dispatchMCP:
+			p.MCP = o.mcp
 		case dispatchAllowedTools:
 			p.AllowedTools = append(p.AllowedTools, o.list...)
 		case dispatchDisallowedTools:
@@ -809,13 +478,11 @@ func toolPolicyOf(opts []DispatchOption) ToolPolicy {
 			}
 		case dispatchBuiltinTools:
 			p.BuiltinTools = append(p.BuiltinTools, o.list...)
-		case dispatchNoSkills:
-			p.NoSkills = true
-		case dispatchDisableSkills:
-			p.DisabledSkillPaths = append(p.DisabledSkillPaths, o.list...)
+		case dispatchSkills:
+			p.Skills = o.skills.Clone()
 		}
 	}
-	return p.canonical()
+	return p.Canonical()
 }
 
 // notesFileOption returns the declared NotesFile relative name in opts, or "".
@@ -902,8 +569,8 @@ func dispatchOptionText(o DispatchOption) string {
 		return "family"
 	case dispatchForkFrom:
 		return "fork-from"
-	case dispatchMCPConfig:
-		return "mcp-config"
+	case dispatchMCP:
+		return "mcp"
 	case dispatchAllowedTools:
 		return "allowed-tools"
 	case dispatchDisallowedTools:
@@ -912,10 +579,8 @@ func dispatchOptionText(o DispatchOption) string {
 		return "min-mcp-tools"
 	case dispatchBuiltinTools:
 		return "builtin-tools"
-	case dispatchNoSkills:
-		return "no-skills"
-	case dispatchDisableSkills:
-		return "disable-skills"
+	case dispatchSkills:
+		return "skills"
 	case dispatchNotesFile:
 		return "notes-file"
 	default:
@@ -932,6 +597,7 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 	var out []Problem
 	seen := map[dispatchField]bool{}
 	seenMinServers := map[string]bool{}
+	var mcpMode MCPMode
 	var allowed, disallowed []string
 	for _, o := range opts {
 		if o.field != dispatchMinMCPTools && seen[o.field] {
@@ -965,17 +631,20 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 			if o.dur <= 0 {
 				out = append(out, n.problem(RuleDispatchHint, "stall-after must be positive"))
 			}
-		case dispatchWritable, dispatchNetwork, dispatchShell, dispatchBrowser, dispatchNoMCP:
-		case dispatchMCPConfig:
-			if why := validateMCPConfigPath(o.value, true); why != "" {
-				out = append(out, n.problem(RuleDispatchHint, "%s", why))
+		case dispatchWritable, dispatchNetwork, dispatchShell, dispatchBrowser:
+		case dispatchMCP:
+			mcpMode = o.mcp.Mode
+			if o.mcp.Mode == MCPModeOnly || o.mcp.Mode == MCPModeAdd {
+				if why := harness.ValidatePolicyPath("mcp-config", o.mcp.Config, true); why != "" {
+					out = append(out, n.problem(RuleDispatchHint, "%s", why))
+				}
 			}
 		case dispatchAllowedTools:
 			if len(o.list) == 0 {
 				out = append(out, n.problem(RuleDispatchHint, "AllowedTools requires at least one rule"))
 			}
 			for _, r := range o.list {
-				if why := validateToolRule(r); why != "" {
+				if why := harness.ValidateToolRule(r); why != "" {
 					out = append(out, n.problem(RuleDispatchHint, "AllowedTools: %s", why))
 					continue
 				}
@@ -986,7 +655,7 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 				out = append(out, n.problem(RuleDispatchHint, "DisallowedTools requires at least one rule"))
 			}
 			for _, r := range o.list {
-				if why := validateToolRule(r); why != "" {
+				if why := harness.ValidateToolRule(r); why != "" {
 					out = append(out, n.problem(RuleDispatchHint, "DisallowedTools: %s", why))
 					continue
 				}
@@ -1009,14 +678,15 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 			} else if err := form.CheckBuiltinTools(o.list); err != nil {
 				out = append(out, n.problem(RuleDispatchHint, "BuiltinTools: %v", err))
 			}
-		case dispatchNoSkills:
-		case dispatchDisableSkills:
-			if len(o.list) == 0 {
-				out = append(out, n.problem(RuleDispatchHint, "DisableSkills requires at least one path"))
-			}
-			for _, sp := range o.list {
-				if why := validateSkillPath(sp, true); why != "" {
-					out = append(out, n.problem(RuleDispatchHint, "DisableSkills: %s", why))
+		case dispatchSkills:
+			if o.skills.Mode == SkillModeDisable {
+				if len(o.skills.DisablePaths) == 0 {
+					out = append(out, n.problem(RuleDispatchHint, "DisableSkills requires at least one path"))
+				}
+				for _, sp := range o.skills.DisablePaths {
+					if why := harness.ValidatePolicyPath("disable-skill", sp, true); why != "" {
+						out = append(out, n.problem(RuleDispatchHint, "DisableSkills: %s", why))
+					}
 				}
 			}
 		case dispatchForkFrom:
@@ -1031,25 +701,22 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 			out = append(out, n.problem(RuleDispatchHint, "zero DispatchOption"))
 		}
 	}
-	for _, r := range canonicalToolList(allowed) {
+	for _, r := range sortedUniqueStrings(allowed) {
 		if slices.Contains(disallowed, r) {
 			out = append(out, n.problem(RuleDispatchHint, "tool rule %q cannot appear in both AllowedTools and DisallowedTools", r))
 		}
 	}
-	if seen[dispatchNoMCP] && !seen[dispatchMCPConfig] && seen[dispatchMinMCPTools] {
-		out = append(out, n.problem(RuleDispatchHint, "RequireMCPTools cannot be combined with NoMCP without MCPConfig"))
-	}
-	if seen[dispatchNoSkills] && seen[dispatchDisableSkills] {
-		out = append(out, n.problem(RuleDispatchHint, "DisableSkills cannot be combined with NoSkills"))
+	if mcpMode == MCPModeNone && seen[dispatchMinMCPTools] {
+		out = append(out, n.problem(RuleDispatchHint, "RequireMCPTools cannot be combined with MCPNone"))
 	}
 	if fam := hintsOf(opts).Family; fam != "" && fam != FamilyOther {
 		if hl := harness.HeadlessFor(string(fam)); hl != nil {
-			for _, r := range canonicalToolList(allowed) {
+			for _, r := range sortedUniqueStrings(allowed) {
 				if err := hl.ValidateToolRule(r); err != nil {
 					out = append(out, n.problem(RuleDispatchHint, "AllowedTools for %s: %v", fam, err))
 				}
 			}
-			for _, r := range canonicalToolList(disallowed) {
+			for _, r := range sortedUniqueStrings(disallowed) {
 				if err := hl.ValidateToolRule(r); err != nil {
 					out = append(out, n.problem(RuleDispatchHint, "DisallowedTools for %s: %v", fam, err))
 				}

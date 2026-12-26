@@ -64,7 +64,7 @@ func readHeadlessStream(harnessName, out string) harness.HeadlessReading {
 		h(harnessName, out)
 	}
 	if hl := harness.HeadlessFor(normalizeHarness(harnessName)); hl != nil {
-		return hl.ReadStream(out)
+		return hl.ReadStream(harness.StreamReadContext{}, out)
 	}
 	return harness.HeadlessReading{}
 }
@@ -75,7 +75,7 @@ func readHeadlessStream(harnessName, out string) harness.HeadlessReading {
 func headlessHomeEnv(harnessName, homeDir string) harness.Env {
 	var homeVar string
 	if hl := harness.HeadlessFor(normalizeHarness(harnessName)); hl != nil {
-		homeVar = hl.EnvSpec().LoginHomeVar
+		homeVar = hl.Spec().Env.LoginHomeVar
 	}
 	return func(k string) string {
 		if homeVar != "" && k == homeVar {
@@ -85,35 +85,21 @@ func headlessHomeEnv(harnessName, homeDir string) harness.Env {
 	}
 }
 
-func (e *Engine) enrichHeadlessReading(harnessName, homeDir, sessionID string, envOverride []string, r *harness.HeadlessReading) {
-	if e == nil || e.recordedReplay || r == nil || sessionID == "" {
-		return
-	}
-	// Test-double safety: an in-memory HeadlessProcess double without an
-	// explicit isolated login home (hs.Home == "") must never glob the host's
-	// real $HOME/.codex directory. Production runs (HeadlessProcess == nil)
-	// and tests that pass an isolated CODEX_HOME (hs.Home != "") always enrich.
-	if e.opts.HeadlessProcess != nil && homeDir == "" {
-		return
-	}
-	var envFn harness.Env
-	if len(envOverride) > 0 {
-		envFn = func(k string) string { return envValue(envOverride, k) }
-	} else {
-		envFn = headlessHomeEnv(harnessName, homeDir)
-	}
-	if hl := harness.HeadlessFor(normalizeHarness(harnessName)); hl != nil {
-		hl.EnrichUsage(envFn, sessionID, r)
-	}
-}
-
 func (c *cycle) readEnrichedHeadlessStream(hs HeadlessStartedData, fallbackSession string) harness.HeadlessReading {
-	r := readHeadlessStream(hs.Harness, hs.Out)
-	if !hs.Ephemeral {
-		sid := cmp.Or(hs.Session, fallbackSession, r.Session)
-		c.e.enrichHeadlessReading(hs.Harness, hs.Home, sid, nil, &r)
+	if h := readHeadlessStreamHook; h != nil {
+		h(hs.Harness, hs.Out)
 	}
-	return r
+	hl := harness.HeadlessFor(normalizeHarness(hs.Harness))
+	if hl == nil {
+		return harness.HeadlessReading{}
+	}
+	allowDisk := c != nil && c.e != nil && !c.e.recordedReplay && (c.e.opts.HeadlessProcess == nil || hs.Home != "")
+	return hl.ReadStream(harness.StreamReadContext{
+		Env:             headlessHomeEnv(hs.Harness, hs.Home),
+		SessionID:       cmp.Or(hs.Session, fallbackSession),
+		Ephemeral:       hs.Ephemeral,
+		AllowDiskEnrich: allowDisk,
+	}, hs.Out)
 }
 
 // normalizeHeadlessUsage converts a parsed HeadlessReading into a normalized
@@ -152,15 +138,12 @@ func normalizeForkedHeadlessUsage(r harness.HeadlessReading, defaultHarness, def
 	if forkOf == "" || baseline == nil {
 		return delta, raw, true
 	}
-	var fk harness.Forker
-	if hl := harness.HeadlessFor(normalizeHarness(delta.Harness)); hl != nil {
-		fk = hl.Fork()
-	}
-	if fk == nil {
+	hl := harness.HeadlessFor(normalizeHarness(delta.Harness))
+	if hl == nil || hl.Fork() == nil {
 		return delta, raw, true
 	}
-	forkMeta := fk.Meta()
-	if forkMeta.CumulativeTokens {
+	acc := hl.Spec().Accounting
+	if acc.CumulativeTokens {
 		sub := func(a, b int64) int64 {
 			if a <= b {
 				return 0
@@ -233,7 +216,7 @@ func normalizeForkedHeadlessUsage(r harness.HeadlessReading, defaultHarness, def
 			raw.LastTurnAggregated = lastAgg
 		}
 	}
-	if forkMeta.CumulativeCost && baseline.CostUSD > 0 {
+	if acc.CumulativeCost && baseline.CostUSD > 0 {
 		if r.CumulativeCost {
 			if raw.CostUSD < baseline.CostUSD {
 				delta.CostUSD = 0
@@ -341,13 +324,14 @@ func normalizeHeadlessLaunchUsage(r harness.HeadlessReading, hs HeadlessStartedD
 		}
 		return harness.Usage{}, harness.Usage{}, false
 	}
-	var res harness.Resumer
-	if hl := harness.HeadlessFor(normalizeHarness(curRaw.Harness)); hl != nil {
-		res = hl.Resume()
+	hl := harness.HeadlessFor(normalizeHarness(curRaw.Harness))
+	var acc harness.StreamAccounting
+	if hl != nil && hl.Resume() != nil {
+		acc = hl.Spec().Accounting
 	}
 	stepDelta := curRaw
 	newRaw := curRaw
-	if res != nil && res.Meta().CumulativeTokens && base != nil {
+	if acc.CumulativeTokens && base != nil {
 		sub := func(a, b int64) int64 {
 			if a <= b {
 				return 0
@@ -475,7 +459,7 @@ func normalizeHeadlessLaunchUsage(r harness.HeadlessReading, hs HeadlessStartedD
 			newRaw.LastTurnAggregated = base.LastTurnAggregated
 		}
 	}
-	if res != nil && res.Meta().CumulativeCost && base != nil && base.CostUSD > 0 {
+	if acc.CumulativeCost && base != nil && base.CostUSD > 0 {
 		if r.CumulativeCost {
 			if curRaw.CostUSD < base.CostUSD {
 				stepDelta.CostUSD = 0
@@ -717,7 +701,7 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 		var r harness.HeadlessReading
 		if !c.e.recordedReplay && readable {
 			r = c.readEnrichedHeadlessStream(*hs, u.Claim.Agent)
-			if hl := harness.HeadlessFor(unitHarness); hl != nil && hl.Capabilities().InitMCPStatus.Supported() {
+			if hl := harness.HeadlessFor(unitHarness); hl != nil && hl.Spec().Capabilities.InitMCPStatus.Supported() {
 				if snap := hl.ReadInit(hs.Out).Snapshot(); snap.Observed {
 					initSnap = &snap
 				}
@@ -909,7 +893,7 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 	}
 	initSnap := existing.Init
 	if !c.e.recordedReplay && c.st.hasReadableHeadlessStream(hs) {
-		if hl := harness.HeadlessFor(defaultHarness); hl != nil && hl.Capabilities().InitMCPStatus.Supported() {
+		if hl := harness.HeadlessFor(defaultHarness); hl != nil && hl.Spec().Capabilities.InitMCPStatus.Supported() {
 			if snap := hl.ReadInit(hs.Out).Snapshot(); snap.Observed {
 				initSnap = &snap
 			}

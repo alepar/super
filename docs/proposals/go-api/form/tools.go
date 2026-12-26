@@ -25,8 +25,14 @@ var (
 	ErrNotBuiltinToolsFlag = errors.New("want comma-separated built-in tool names (or \"default\" or \"none\")")
 	// ErrNotRoleBuiltinToolsFlag is the refusal of a string not in <role>=<tool1[,tool2...]> form.
 	ErrNotRoleBuiltinToolsFlag = errors.New("want <role>=<tool1[,tool2...]>")
-	// ErrNotRoleSkillPathFlag is the refusal of a string not in <role>=<absolute-path> form.
-	ErrNotRoleSkillPathFlag = errors.New("want <role>=<absolute-path>")
+	// ErrNotMCPPolicyFlag is the refusal of a string not in default|none|only:<abs-path>|add:<abs-path> form.
+	ErrNotMCPPolicyFlag = errors.New("want default, none, only:<absolute-path>, or add:<absolute-path>")
+	// ErrNotRoleMCPPolicyFlag is the refusal of a string not in <role>=<default|none|only:<abs-path>|add:<abs-path>> form.
+	ErrNotRoleMCPPolicyFlag = errors.New("want <role>=<default|none|only:<absolute-path>|add:<absolute-path>>")
+	// ErrNotSkillsFlag is the refusal of a string not in default|none|disable:<abs-path> form.
+	ErrNotSkillsFlag = errors.New("want default, none, or disable:<absolute-path>")
+	// ErrNotRoleSkillsFlag is the refusal of a string not in <role>=<default|none|disable:<abs-path>> form.
+	ErrNotRoleSkillsFlag = errors.New("want <role>=<default|none|disable:<absolute-path>>")
 )
 
 // BuiltinToolName is the grammar of one bare built-in tool identifier (or one
@@ -149,41 +155,154 @@ func FormatRoleBuiltinToolsFlag(role string, names []string) string {
 	return role + "=" + FormatBuiltinToolsFlag(names)
 }
 
-// RoleSkillPathFlag is the CLI flag grammar "<role>=<absolute-path>" for
-// --headless-role-disable-skill.
-type RoleSkillPathFlag struct{}
-
-func (RoleSkillPathFlag) Name() string { return "role-skill-path-flag" }
-func (RoleSkillPathFlag) Samples() []string {
-	return []string{"scout=/workspace/skills/heavy/SKILL.md", "main/Judge=/etc/skills/a/SKILL.md"}
+func validAbsPolicyPath(p string) bool {
+	trimmed := strings.TrimSpace(p)
+	return trimmed != "" && trimmed == p && p[0] != '-' && utf8.ValidString(p) && !hasControl(p) && filepath.IsAbs(p)
 }
 
-func (RoleSkillPathFlag) Check(s string) error {
-	_, _, err := ParseRoleSkillPathFlag(s)
+// MCPPolicyFlag is the CLI/TOML grammar for unified MCP policy selection:
+// "default", "none", "only:<absolute-path>", or "add:<absolute-path>".
+type MCPPolicyFlag struct{}
+
+func (MCPPolicyFlag) Name() string { return "mcp-policy-flag" }
+func (MCPPolicyFlag) Samples() []string {
+	return []string{"default", "none", "only:/etc/mcp.json", "add:/ws/extra-mcp.json"}
+}
+
+func (MCPPolicyFlag) Check(s string) error {
+	_, _, err := ParseMCPPolicyFlag(s)
 	return err
 }
 
-// ParseRoleSkillPathFlag parses "<role>=<absolute-path>".
-func ParseRoleSkillPathFlag(s string) (role, path string, err error) {
-	r, p, found := strings.Cut(s, "=")
-	if !found || !validRoleToken(r) {
-		return "", "", fmt.Errorf("%w: got %q", ErrNotRoleSkillPathFlag, s)
+// ParseMCPPolicyFlag parses "default", "none", "only:<abs-path>", or "add:<abs-path>".
+func ParseMCPPolicyFlag(s string) (mode, path string, err error) {
+	switch s {
+	case "default", "none":
+		return s, "", nil
 	}
-	trimmed := strings.TrimSpace(p)
-	if trimmed == "" || trimmed != p || p[0] == '-' || !utf8.ValidString(p) || hasControl(p) || !filepath.IsAbs(p) {
-		return "", "", fmt.Errorf("%w: got %q", ErrNotRoleSkillPathFlag, s)
+	if p, ok := strings.CutPrefix(s, "only:"); ok && validAbsPolicyPath(p) {
+		return "only", p, nil
 	}
-	return r, p, nil
+	if p, ok := strings.CutPrefix(s, "add:"); ok && validAbsPolicyPath(p) {
+		return "add", p, nil
+	}
+	return "", "", fmt.Errorf("%w: got %q", ErrNotMCPPolicyFlag, s)
 }
 
-// FormatRoleSkillPathFlag formats role and path as "<role>=<path>".
-func FormatRoleSkillPathFlag(role, path string) string {
-	return role + "=" + path
+// FormatMCPPolicyFlag formats an MCP policy mode and optional path.
+func FormatMCPPolicyFlag(mode, path string) string {
+	switch mode {
+	case "only", "add":
+		return mode + ":" + path
+	default:
+		return mode
+	}
+}
+
+// RoleMCPPolicyFlag is the CLI flag grammar "<role>=<default|none|only:<abs>|add:<abs>>"
+// for --headless-role-mcp.
+type RoleMCPPolicyFlag struct{}
+
+func (RoleMCPPolicyFlag) Name() string { return "role-mcp-policy-flag" }
+func (RoleMCPPolicyFlag) Samples() []string {
+	return []string{"judge=none", "scout=default", "main/Code=only:/etc/mcp.json", "worker=add:/ws/mcp.json"}
+}
+
+func (RoleMCPPolicyFlag) Check(s string) error {
+	_, _, _, err := ParseRoleMCPPolicyFlag(s)
+	return err
+}
+
+// ParseRoleMCPPolicyFlag parses "<role>=<default|none|only:<abs-path>|add:<abs-path>>".
+func ParseRoleMCPPolicyFlag(s string) (role, mode, path string, err error) {
+	r, rest, found := strings.Cut(s, "=")
+	if !found || !validRoleToken(r) {
+		return "", "", "", fmt.Errorf("%w: got %q", ErrNotRoleMCPPolicyFlag, s)
+	}
+	mode, path, err = ParseMCPPolicyFlag(rest)
+	if err != nil {
+		return "", "", "", fmt.Errorf("%w: %v", ErrNotRoleMCPPolicyFlag, err)
+	}
+	return r, mode, path, nil
+}
+
+// FormatRoleMCPPolicyFlag formats role, mode, and optional path.
+func FormatRoleMCPPolicyFlag(role, mode, path string) string {
+	return role + "=" + FormatMCPPolicyFlag(mode, path)
+}
+
+// SkillsFlag is the CLI/TOML grammar for unified skill policy selection:
+// "default", "none", or "disable:<absolute-path>".
+type SkillsFlag struct{}
+
+func (SkillsFlag) Name() string { return "skills-flag" }
+func (SkillsFlag) Samples() []string {
+	return []string{"default", "none", "disable:/workspace/skills/heavy/SKILL.md"}
+}
+
+func (SkillsFlag) Check(s string) error {
+	_, _, err := ParseSkillsFlag(s)
+	return err
+}
+
+// ParseSkillsFlag parses "default", "none", or "disable:<abs-path>".
+func ParseSkillsFlag(s string) (mode, path string, err error) {
+	switch s {
+	case "default", "none":
+		return s, "", nil
+	}
+	if p, ok := strings.CutPrefix(s, "disable:"); ok && validAbsPolicyPath(p) {
+		return "disable", p, nil
+	}
+	return "", "", fmt.Errorf("%w: got %q", ErrNotSkillsFlag, s)
+}
+
+// FormatSkillsFlag formats a skills mode and optional path.
+func FormatSkillsFlag(mode, path string) string {
+	if mode == "disable" {
+		return "disable:" + path
+	}
+	return mode
+}
+
+// RoleSkillsFlag is the CLI flag grammar "<role>=<default|none|disable:<abs-path>>"
+// for --headless-role-skills.
+type RoleSkillsFlag struct{}
+
+func (RoleSkillsFlag) Name() string { return "role-skills-flag" }
+func (RoleSkillsFlag) Samples() []string {
+	return []string{"judge=none", "worker=default", "scout=disable:/workspace/skills/heavy/SKILL.md"}
+}
+
+func (RoleSkillsFlag) Check(s string) error {
+	_, _, _, err := ParseRoleSkillsFlag(s)
+	return err
+}
+
+// ParseRoleSkillsFlag parses "<role>=<default|none|disable:<abs-path>>".
+func ParseRoleSkillsFlag(s string) (role, mode, path string, err error) {
+	r, rest, found := strings.Cut(s, "=")
+	if !found || !validRoleToken(r) {
+		return "", "", "", fmt.Errorf("%w: got %q", ErrNotRoleSkillsFlag, s)
+	}
+	mode, path, err = ParseSkillsFlag(rest)
+	if err != nil {
+		return "", "", "", fmt.Errorf("%w: %v", ErrNotRoleSkillsFlag, err)
+	}
+	return r, mode, path, nil
+}
+
+// FormatRoleSkillsFlag formats role, mode, and optional path.
+func FormatRoleSkillsFlag(role, mode, path string) string {
+	return role + "=" + FormatSkillsFlag(mode, path)
 }
 
 func init() {
 	Register[BuiltinToolName]()
 	Register[BuiltinToolsFlag]()
 	Register[RoleBuiltinToolsFlag]()
-	Register[RoleSkillPathFlag]()
+	Register[MCPPolicyFlag]()
+	Register[RoleMCPPolicyFlag]()
+	Register[SkillsFlag]()
+	Register[RoleSkillsFlag]()
 }

@@ -38,12 +38,17 @@ func (s HeadlessSeedData) effectiveToolSig() string {
 	if s.ToolSig != "" {
 		return s.ToolSig
 	}
-	legacy := ToolPolicy{
-		NoMCP:           s.NoMCP,
-		MCPConfig:       s.MCPConfig,
-		DisallowedTools: s.DisallowedTools,
+	var legacy ToolPolicy
+	switch {
+	case s.NoMCP && s.MCPConfig != "":
+		legacy.MCP = MCPPolicy{Mode: MCPModeOnly, Config: s.MCPConfig}
+	case s.NoMCP:
+		legacy.MCP = MCPPolicy{Mode: MCPModeNone}
+	case s.MCPConfig != "":
+		legacy.MCP = MCPPolicy{Mode: MCPModeAdd, Config: s.MCPConfig}
 	}
-	return legacy.prefixKeyFor(harness.HeadlessFor(s.Harness))
+	legacy.DisallowedTools = s.DisallowedTools
+	return toolPolicyPrefixKey(legacy, harness.HeadlessFor(s.Harness))
 }
 
 // sameLaunch reports whether a child launched as d describes can be a copy
@@ -233,7 +238,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			if err != nil {
 				continue
 			}
-			toolSig := eff.prefixKeyFor(hl)
+			toolSig := toolPolicyPrefixKey(eff, hl)
 			dir := c.workspace()
 			if dir == "" {
 				dir = c.e.opts.StateRoot
@@ -258,7 +263,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			if program == "" || !c.forkSupportedForProgram(target, fork, program, env, dir) {
 				continue
 			}
-			home := envValue(env, hl.EnvSpec().LoginHomeVar)
+			home := envValue(env, hl.Spec().Env.LoginHomeVar)
 			_, _, unitLabels := c.st.pinnedUnitIdentity(in, u.Name, in.Cur)
 			if up, upOK := c.resolveForkUpstream(in); upOK && up.matchesContext(target, c.workspace(), program, home) {
 				if d.Model == up.Model && d.Effort == up.Effort && toolSig == up.ToolSig {
@@ -274,6 +279,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 					if c.effectiveSandbox(in) == harness.SandboxInherit {
 						seedSandbox = harness.SandboxInherit
 					}
+					canon := eff.Canonical()
 					data := HeadlessSeedData{
 						ForkOf:          up.Session,
 						ForkBaseline:    up.CumulativeUsage,
@@ -283,10 +289,10 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 						Workspace:       c.workspace(),
 						Program:         program,
 						Home:            home,
-						NoMCP:           eff.NoMCP,
-						MCPConfig:       eff.MCPConfig,
-						DisallowedTools: canonicalToolList(eff.DisallowedTools),
-						MinMCPTools:     canonicalMinMCPTools(eff.MinMCPTools),
+						NoMCP:           eff.MCP.DisablesLoginHome(),
+						MCPConfig:       eff.MCP.ConfigPath(),
+						DisallowedTools: canon.DisallowedTools,
+						MinMCPTools:     canon.MinMCPTools,
 						ToolSig:         toolSig,
 						Tools:           cloneToolPolicyPtr(&eff),
 						Sandbox:         seedSandbox,
@@ -312,27 +318,31 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			}
 			var seedPolicy ToolPolicy
 			if l.data.Tools != nil {
-				seedPolicy = l.data.Tools.clone()
+				seedPolicy = l.data.Tools.Clone()
 			} else {
-				seedPolicy = ToolPolicy{
-					NoMCP:           l.data.NoMCP,
-					MCPConfig:       l.data.MCPConfig,
-					DisallowedTools: l.data.DisallowedTools,
-					MinMCPTools:     l.data.MinMCPTools,
+				switch {
+				case l.data.NoMCP && l.data.MCPConfig != "":
+					seedPolicy.MCP = MCPPolicy{Mode: MCPModeOnly, Config: l.data.MCPConfig}
+				case l.data.NoMCP:
+					seedPolicy.MCP = MCPPolicy{Mode: MCPModeNone}
+				case l.data.MCPConfig != "":
+					seedPolicy.MCP = MCPPolicy{Mode: MCPModeAdd, Config: l.data.MCPConfig}
 				}
+				seedPolicy.DisallowedTools = l.data.DisallowedTools
+				seedPolicy.MinMCPTools = l.data.MinMCPTools
 			}
 			initPol := buildInitPolicy(c.headless(), l.data.Harness, hl, seedPolicy, l.expectedInit, "fork", l.crossModel)
 			l.mcpCheck = initPol.active()
 			launchCtx := makeLaunchContext(c.headless(), l.data.Harness, hl, l.data.Program, l.env, l.dir, c.e.opts.HeadlessProcess != nil)
 			spawnReq := c.headless().applySpawnWithPolicy(l.data.Harness, seedPolicy, harness.HeadlessSpawn{
-				Model:     l.data.Model,
-				Effort:    l.data.Effort,
-				Session:   l.data.Session,
-				Workspace: c.workspace(),
-				StateDir:  c.e.opts.StateRoot,
-				WF:        c.e.opts.Binary,
-				Seed:      true,
-				ForkOf:    l.data.ForkOf,
+				Model:         l.data.Model,
+				Effort:        l.data.Effort,
+				Session:       l.data.Session,
+				Workspace:     c.workspace(),
+				StateDir:      c.e.opts.StateRoot,
+				WF:            c.e.opts.Binary,
+				Mode:          harness.LaunchBridgeSeed,
+				ParentSession: l.data.ForkOf,
 			})
 			spawnReq.Sandbox = l.data.Sandbox
 			plan, err := headlessLaunch(c.headless(), l.data.Harness, hl, launchCtx, spawnReq, c.run, "")
@@ -517,19 +527,35 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 		}
 		timedOut := l.data.Detail != ""
 		if p.State(l.proc) == HeadlessExited {
-			reading := readHeadlessStream(l.data.Harness, l.data.Out)
-			if l.data.Session == "" {
-				l.data.Session = reading.Session
+			allowDisk := !e.recordedReplay && (e.opts.HeadlessProcess == nil || l.data.Home != "")
+			var envFn harness.Env
+			if len(l.env) > 0 {
+				envFn = func(k string) string { return envValue(l.env, k) }
+			} else {
+				envFn = headlessHomeEnv(l.data.Harness, l.data.Home)
 			}
-			e.enrichHeadlessReading(l.data.Harness, l.data.Home, l.data.Session, l.env, &reading)
+			var reading harness.HeadlessReading
+			if hl := harness.HeadlessFor(normalizeHarness(l.data.Harness)); hl != nil {
+				if h := readHeadlessStreamHook; h != nil {
+					h(l.data.Harness, l.data.Out)
+				}
+				reading = hl.ReadStream(harness.StreamReadContext{
+					Env:             envFn,
+					SessionID:       l.data.Session,
+					AllowDiskEnrich: allowDisk,
+				}, l.data.Out)
+				if l.data.Session == "" {
+					l.data.Session = reading.Session
+				}
+				if hl.Spec().Capabilities.InitMCPStatus.Supported() {
+					if snap := hl.ReadInit(l.data.Out).Snapshot(); snap.Observed {
+						l.data.Init = &snap
+					}
+				}
+			}
 			if delta, raw, ok := normalizeForkedHeadlessUsage(reading, l.data.Harness, l.data.Model, l.data.ForkOf, l.data.ForkBaseline); ok {
 				l.data.Usage = &delta
 				l.data.CumulativeUsage = &raw
-			}
-			if hl := harness.HeadlessFor(normalizeHarness(l.data.Harness)); hl != nil && hl.Capabilities().InitMCPStatus.Supported() {
-				if snap := hl.ReadInit(l.data.Out).Snapshot(); snap.Observed {
-					l.data.Init = &snap
-				}
 			}
 			var initEval initEvalResult
 			if l.mcpCheck {

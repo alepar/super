@@ -391,8 +391,8 @@ func TestHeadlessMCPHealthDisabledAndRoleScopedCases(t *testing.T) {
 		return len(ins2) == 1 && ins2[0].Attempt == 2, proc.stopCalls
 	}
 
-	if reoffered, stops := runOnce(t, nil, NoMCP()); reoffered || stops != 0 {
-		t.Errorf("NoMCP() without MCPConfig should disable MCP check: reoffered=%v stops=%d", reoffered, stops)
+	if reoffered, stops := runOnce(t, nil, MCPNone()); reoffered || stops != 0 {
+		t.Errorf("MCPNone() should disable MCP check: reoffered=%v stops=%d", reoffered, stops)
 	}
 	if reoffered, stops := runOnce(t, &HeadlessConfig{SkipMCPCheck: true}); reoffered || stops != 0 {
 		t.Errorf("SkipMCPCheck should disable MCP check: reoffered=%v stops=%d", reoffered, stops)
@@ -400,8 +400,8 @@ func TestHeadlessMCPHealthDisabledAndRoleScopedCases(t *testing.T) {
 	if reoffered, stops := runOnce(t, &HeadlessConfig{Cmd: map[string][]string{"claude": {"/bin/echo", "{unit}"}}}); reoffered || stops != 0 {
 		t.Errorf("custom --headless-cmd should disable MCP check: reoffered=%v stops=%d", reoffered, stops)
 	}
-	if reoffered, stops := runOnce(t, nil, NoMCP(), MCPConfig(".wf/mcp/role.json")); !reoffered || stops == 0 {
-		t.Errorf("NoMCP() WITH MCPConfig must keep MCP check active: reoffered=%v stops=%d", reoffered, stops)
+	if reoffered, stops := runOnce(t, nil, MCPOnly(".wf/mcp/role.json")); !reoffered || stops == 0 {
+		t.Errorf("MCPOnly() must keep MCP check active: reoffered=%v stops=%d", reoffered, stops)
 	}
 }
 
@@ -846,8 +846,8 @@ func TestHeadlessForkMCPAndToolParity(t *testing.T) {
 		}
 	})
 
-	t.Run("same-model fork under NoMCP still enforces built-in tool digest parity", func(t *testing.T) {
-		d := buildForkDef("fork-nomcp-tools", TierStandard, TierStandard, NoMCP())
+	t.Run("same-model fork under MCPNone still enforces built-in tool digest parity", func(t *testing.T) {
+		d := buildForkDef("fork-nomcp-tools", TierStandard, TierStandard, MCPNone())
 		proc := &mcpSimProcess{}
 		proc.onSpawn = func(idx int, _ []string, c *mcpSimChild) {
 			switch idx {

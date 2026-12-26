@@ -323,8 +323,7 @@ func TestLiveCodexAppServerMCPAndEphemeralFanOut(t *testing.T) {
 			Bin:       codexBin,
 			Workspace: workDir,
 			StateDir:  stateDir,
-			NoMCP:     true,
-			MCPConfig: mcpPath,
+			Tools:     harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPOnly, Config: mcpPath}},
 		})
 		if err != nil {
 			t.Fatalf("BuildLaunch: %v", err)
@@ -352,7 +351,7 @@ func TestLiveCodexAppServerMCPAndEphemeralFanOut(t *testing.T) {
 			t.Fatalf("runErr = %v, want %v", runErr, abortErr)
 		}
 		// Verify zero LLM tokens were spent!
-		r := cx.ReadStream(outPath)
+		r := cx.ReadStream(harness.StreamReadContext{}, outPath)
 		if r.Usage.TotalTokens != 0 || r.End != harness.HeadlessEndNone {
 			t.Fatalf("expected zero tokens spent on byte-0 OnInit abort, got %+v", r)
 		}
@@ -374,13 +373,14 @@ func TestLiveCodexAppServerMCPAndEphemeralFanOut(t *testing.T) {
 		}
 
 		parentPlan, err := cx.BuildLaunch(lctx, harness.HeadlessSpawn{
-			Bin:         codexBin,
-			Workspace:   workDir,
-			StateDir:    stateDir,
-			Effort:      "low",
-			NoMCP:       true,
-			MCPConfig:   mcpPath,
-			MinMCPTools: map[string]int{"good_mcp": 2},
+			Bin:       codexBin,
+			Workspace: workDir,
+			StateDir:  stateDir,
+			Effort:    "low",
+			Tools: harness.ToolPolicy{
+				MCP:         harness.MCPPolicy{Mode: harness.MCPOnly, Config: mcpPath},
+				MinMCPTools: map[string]int{"good_mcp": 2},
+			},
 		})
 		if err != nil {
 			t.Fatalf("parent BuildLaunch: %v", err)
@@ -405,7 +405,7 @@ func TestLiveCodexAppServerMCPAndEphemeralFanOut(t *testing.T) {
 		if !parentSnap.Observed || !parentSnap.ToolsObserved || parentSnap.MCPToolCounts["good_mcp"] != 2 {
 			t.Fatalf("parent InitSnapshot = %+v", parentSnap)
 		}
-		parentReading := cx.ReadStream(parentOut)
+		parentReading := cx.ReadStream(harness.StreamReadContext{}, parentOut)
 		if parentReading.Session == "" || parentReading.End != harness.HeadlessEndTurn || !parentReading.PerCallTurnUsage {
 			t.Fatalf("parent ReadStream = %+v", parentReading)
 		}
@@ -430,15 +430,17 @@ func TestLiveCodexAppServerMCPAndEphemeralFanOut(t *testing.T) {
 			go func(idx int) {
 				defer wg.Done()
 				cPlan, bErr := cx.BuildLaunch(lctx, harness.HeadlessSpawn{
-					Bin:         codexBin,
-					Workspace:   workDir,
-					StateDir:    stateDir,
-					Effort:      "low",
-					ForkOf:      parentReading.Session,
-					Ephemeral:   true,
-					NoMCP:       true,
-					MCPConfig:   mcpPath,
-					MinMCPTools: map[string]int{"good_mcp": 2},
+					Bin:           codexBin,
+					Workspace:     workDir,
+					StateDir:      stateDir,
+					Effort:        "low",
+					Mode:          harness.LaunchFork,
+					ParentSession: parentReading.Session,
+					Ephemeral:     true,
+					Tools: harness.ToolPolicy{
+						MCP:         harness.MCPPolicy{Mode: harness.MCPOnly, Config: mcpPath},
+						MinMCPTools: map[string]int{"good_mcp": 2},
+					},
 				})
 				if bErr != nil {
 					results[idx] = childRes{idx: idx, err: bErr}
@@ -460,7 +462,7 @@ func TestLiveCodexAppServerMCPAndEphemeralFanOut(t *testing.T) {
 			if diff := cInit.CompareParity(parentSnap); diff != nil {
 				t.Fatalf("child %d InitSnapshot parity diff = %+v", res.idx, diff)
 			}
-			cr := cx.ReadStream(res.outPath)
+			cr := cx.ReadStream(harness.StreamReadContext{}, res.outPath)
 			if cr.End != harness.HeadlessEndTurn || !cr.PerCallTurnUsage || cr.CumulativeCacheDrops || cr.Usage.FirstTurnAggregated {
 				t.Fatalf("child %d ReadStream = %+v", res.idx, cr)
 			}

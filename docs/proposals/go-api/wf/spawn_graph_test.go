@@ -1307,7 +1307,7 @@ func TestSpawnGraphNodeModelAndEffortOverrides(t *testing.T) {
 			},
 			{
 				name:   "option-shaped NodeSpec.Tools MCPConfig",
-				spec:   wf.NodeSpec{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Tools: &wf.ToolPolicy{MCPConfig: "--version"}},
+				spec:   wf.NodeSpec{ID: "n1", Template: "child", Input: sgIn{Key: "n1"}, Tools: &wf.ToolPolicy{MCP: wf.MCPPolicy{Mode: wf.MCPModeOnly, Config: "--version"}}},
 				substr: "must not start with '-'",
 			},
 		} {

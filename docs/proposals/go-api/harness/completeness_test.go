@@ -135,7 +135,7 @@ func TestBuiltInHarnessesComplete(t *testing.T) {
 			if hl == nil {
 				return
 			}
-			caps := hl.Capabilities()
+			caps := hl.Spec().Capabilities
 			rv := reflect.ValueOf(caps)
 			for i := range rt.NumField() {
 				fieldName := rt.Field(i).Name
@@ -224,7 +224,7 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 		}
 		headlessCount++
 		t.Run(name, func(t *testing.T) {
-			caps := hl.Capabilities()
+			caps := hl.Spec().Capabilities
 			base := HeadlessSpawn{
 				Workspace: "/w",
 				StateDir:  "/s",
@@ -238,10 +238,10 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 				t.Fatalf("baseline BuildLaunch reported unsupported options: %+v", basePlan.Unsupported)
 			}
 
-			// 1. NoMCP
+			// 1. MCPNone
 			{
 				req := base
-				req.NoMCP = true
+				req.Tools.MCP = MCPPolicy{Mode: MCPNone}
 				plan, err := hl.BuildLaunch(ctx, req)
 				if err != nil {
 					t.Fatalf("NoMCP BuildLaunch: %v", err)
@@ -258,10 +258,10 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 				}
 			}
 
-			// 2. MCPConfig
+			// 2. MCPAdd
 			{
 				req := base
-				req.MCPConfig = mcpConfigPath
+				req.Tools.MCP = MCPPolicy{Mode: MCPAdd, Config: mcpConfigPath}
 				plan, err := hl.BuildLaunch(ctx, req)
 				if err != nil {
 					t.Fatalf("MCPConfig BuildLaunch: %v", err)
@@ -281,7 +281,7 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 			// 3. AllowedTools (MCP rule + built-in rule)
 			{
 				reqMCP := base
-				reqMCP.ExtraAllowedTools = []string{"mcp__alpha__ping"}
+				reqMCP.Tools.AllowedTools = []string{"mcp__alpha__ping"}
 				planMCP, err := hl.BuildLaunch(ctx, reqMCP)
 				if err != nil {
 					t.Fatalf("AllowedTools(MCP) BuildLaunch: %v", err)
@@ -295,7 +295,7 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 				}
 
 				reqBuiltin := base
-				reqBuiltin.ExtraAllowedTools = []string{"WebSearch"}
+				reqBuiltin.Tools.AllowedTools = []string{"WebSearch"}
 				planBuiltin, err := hl.BuildLaunch(ctx, reqBuiltin)
 				if err != nil {
 					t.Fatalf("AllowedTools(builtin) BuildLaunch: %v", err)
@@ -315,7 +315,7 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 			// 4. DisallowedTools (MCP rule + built-in rule)
 			{
 				reqMCP := base
-				reqMCP.DisallowedTools = []string{"mcp__alpha__drop"}
+				reqMCP.Tools.DisallowedTools = []string{"mcp__alpha__drop"}
 				planMCP, err := hl.BuildLaunch(ctx, reqMCP)
 				if err != nil {
 					t.Fatalf("DisallowedTools(MCP) BuildLaunch: %v", err)
@@ -329,7 +329,7 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 				}
 
 				reqBuiltin := base
-				reqBuiltin.DisallowedTools = []string{"WebFetch"}
+				reqBuiltin.Tools.DisallowedTools = []string{"WebFetch"}
 				planBuiltin, err := hl.BuildLaunch(ctx, reqBuiltin)
 				if err != nil {
 					t.Fatalf("DisallowedTools(builtin) BuildLaunch: %v", err)
@@ -349,7 +349,7 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 			// 5. MinMCPTools
 			{
 				req := base
-				req.MinMCPTools = map[string]int{"alpha": 2}
+				req.Tools.MinMCPTools = map[string]int{"alpha": 2}
 				plan, err := hl.BuildLaunch(ctx, req)
 				if err != nil {
 					t.Fatalf("MinMCPTools BuildLaunch: %v", err)
@@ -371,7 +371,7 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 			// 6. BuiltinTools
 			{
 				req := base
-				req.BuiltinTools = []string{"Read", "Grep"}
+				req.Tools.BuiltinTools = []string{"Read", "Grep"}
 				plan, err := hl.BuildLaunch(ctx, req)
 				if err != nil {
 					t.Fatalf("BuiltinTools BuildLaunch: %v", err)
@@ -388,10 +388,10 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 				}
 			}
 
-			// 6b. NoSkills
+			// 6b. SkillsNone
 			{
 				req := base
-				req.NoSkills = true
+				req.Tools.Skills = SkillPolicy{Mode: SkillsNone}
 				plan, err := hl.BuildLaunch(ctx, req)
 				if err != nil {
 					t.Fatalf("NoSkills BuildLaunch: %v", err)
@@ -408,10 +408,10 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 				}
 			}
 
-			// 6c. DisabledSkillPaths
+			// 6c. SkillsDisable
 			{
 				req := base
-				req.DisabledSkillPaths = []string{"/skills/demo/SKILL.md"}
+				req.Tools.Skills = SkillPolicy{Mode: SkillsDisable, DisablePaths: []string{"/skills/demo/SKILL.md"}}
 				plan, err := hl.BuildLaunch(ctx, req)
 				if err != nil {
 					t.Fatalf("DisabledSkillPaths BuildLaunch: %v", err)
@@ -487,15 +487,17 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 
 			// 10. SessionFork & EphemeralLeafForks
 			{
+				fk := hl.Fork()
 				forkBase := base
-				forkBase.ForkOf = "parent-sess-1"
+				forkBase.Mode = LaunchFork
+				forkBase.ParentSession = "parent-sess-1"
 				forkPlan, err := hl.BuildLaunch(ctx, forkBase)
-				if caps.SessionFork.Supported() {
+				if fk != nil {
 					if err != nil {
-						t.Fatalf("SessionFork supported on %s, but BuildLaunch failed: %v", name, err)
+						t.Fatalf("Fork supported on %s, but BuildLaunch failed: %v", name, err)
 					}
 					if sameLaunchBehavior(forkPlan, basePlan) {
-						t.Errorf("SessionFork supported on %s, but ForkOf did not change LaunchPlan", name)
+						t.Errorf("Fork supported on %s, but LaunchFork did not change LaunchPlan", name)
 					}
 					ephReq := forkBase
 					ephReq.Ephemeral = true
@@ -503,7 +505,7 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					if err != nil {
 						t.Fatalf("Ephemeral fork BuildLaunch on %s: %v", name, err)
 					}
-					if caps.EphemeralLeafForks.Supported() {
+					if fk.Meta().EphemeralLeafForks {
 						if sameLaunchBehavior(ephPlan, forkPlan) {
 							t.Errorf("EphemeralLeafForks supported on %s, but Ephemeral did not change fork LaunchPlan", name)
 						}
@@ -512,7 +514,7 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 					}
 				} else {
 					if err == nil {
-						t.Errorf("SessionFork unsupported on %s, but BuildLaunch(ForkOf) succeeded: %v", name, forkPlan.Argv)
+						t.Errorf("Fork unsupported on %s, but BuildLaunch(LaunchFork) succeeded: %v", name, forkPlan.Argv)
 					}
 					ephFresh := base
 					ephFresh.Ephemeral = true
@@ -529,17 +531,18 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 			// 11. SessionResume
 			{
 				resReq := base
-				resReq.ResumeOf = "prior-sess-1"
+				resReq.Mode = LaunchResume
+				resReq.ParentSession = "prior-sess-1"
 				resPlan, err := hl.BuildLaunch(ctx, resReq)
-				if caps.SessionResume.Supported() {
+				if hl.Resume() != nil {
 					if err != nil {
-						t.Fatalf("SessionResume supported on %s, but BuildLaunch(ResumeOf) failed: %v", name, err)
+						t.Fatalf("Resume supported on %s, but BuildLaunch(LaunchResume) failed: %v", name, err)
 					}
 					if sameLaunchBehavior(resPlan, basePlan) {
-						t.Errorf("SessionResume supported on %s, but ResumeOf did not change LaunchPlan", name)
+						t.Errorf("Resume supported on %s, but LaunchResume did not change LaunchPlan", name)
 					}
 				} else if err == nil {
-					t.Errorf("SessionResume unsupported on %s, but BuildLaunch(ResumeOf) succeeded: %v", name, resPlan.Argv)
+					t.Errorf("Resume unsupported on %s, but BuildLaunch(LaunchResume) succeeded: %v", name, resPlan.Argv)
 				}
 			}
 
@@ -578,9 +581,9 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 			},
 		}
 		plan, err := cx.BuildLaunch(fallbackCtx, HeadlessSpawn{
-			Workspace:   "/w",
-			StateDir:    "/s",
-			MinMCPTools: map[string]int{"alpha": 2},
+			Workspace: "/w",
+			StateDir:  "/s",
+			Tools:     ToolPolicy{MinMCPTools: map[string]int{"alpha": 2}},
 		})
 		if err != nil {
 			t.Fatalf("fallback BuildLaunch: %v", err)

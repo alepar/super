@@ -41,13 +41,13 @@ func TestClaudeEarlySettleBuildLaunchAndScrub(t *testing.T) {
 	}
 
 	// 2. Capability levels across built-in headless harnesses.
-	if got := HeadlessFor("claude").Capabilities().EarlySettle.Level; got != SupportNative {
+	if got := HeadlessFor("claude").Spec().Capabilities.EarlySettle.Level; got != SupportNative {
 		t.Errorf("claude EarlySettle = %v, want SupportNative", got)
 	}
-	if got := HeadlessFor("codex").Capabilities().EarlySettle.Level; got != SupportNative {
+	if got := HeadlessFor("codex").Spec().Capabilities.EarlySettle.Level; got != SupportNative {
 		t.Errorf("codex EarlySettle = %v, want SupportNative", got)
 	}
-	if got := HeadlessFor("agy").Capabilities().EarlySettle.Level; got != SupportUnsupported {
+	if got := HeadlessFor("agy").Spec().Capabilities.EarlySettle.Level; got != SupportUnsupported {
 		t.Errorf("agy EarlySettle = %v, want SupportUnsupported", got)
 	}
 
@@ -98,9 +98,14 @@ func TestClaudeEarlySettleBuildLaunchAndScrub(t *testing.T) {
 		t.Errorf("LaunchPlan.Env = %v, want %q", withSettle.Env, wantEnv)
 	}
 
-	// 6. Seed launch ignores SettledPath and keeps claudeSeedSettings without SUPER_WF_SETTLE_FILE.
-	seedReq := withSettleReq
-	seedReq.Seed = true
+	// 6. Bridge seed launch rejects SettledPath via Validate() and uses claudeSeedSettings without SUPER_WF_SETTLE_FILE.
+	badSeedReq := withSettleReq
+	badSeedReq.Mode = LaunchBridgeSeed
+	if _, err := cl.BuildLaunch(LaunchContext{}, badSeedReq); err == nil {
+		t.Fatal("BuildLaunch(LaunchBridgeSeed with SettledPath) succeeded, want validation error")
+	}
+	seedReq := base
+	seedReq.Mode = LaunchBridgeSeed
 	seedPlan, err := cl.BuildLaunch(LaunchContext{}, seedReq)
 	if err != nil {
 		t.Fatalf("BuildLaunch(seed): %v", err)
@@ -138,7 +143,7 @@ func TestCodexAppServerEarlySettle(t *testing.T) {
 	seedCfg := buildCodexAppServerConfig(HeadlessSpawn{
 		Workspace:   "/w",
 		StateDir:    "/s",
-		Seed:        true,
+		Mode:        LaunchBridgeSeed,
 		SettledPath: "/s/seed.status.settled",
 	})
 	if seedCfg.EarlySettle {
@@ -310,7 +315,7 @@ func TestCodexAppServerEarlySettle(t *testing.T) {
 		if !bytes.Contains(raw, []byte(`"turn.completed"`)) {
 			t.Fatalf("missing turn.completed in normalized stream:\n%s", raw)
 		}
-		reading := cx.ReadStream(outPath)
+		reading := cx.ReadStream(StreamReadContext{}, outPath)
 		if reading.End != HeadlessEndTurn {
 			t.Fatalf("ReadStream.End = %q, want %q", reading.End, HeadlessEndTurn)
 		}
@@ -323,12 +328,13 @@ func TestCodexAppServerEarlySettle(t *testing.T) {
 		settled := filepath.Join(t.TempDir(), "u.status.settled")
 		var sawInterrupt, sawUnsub bool
 		outPath, _, err := runDriver(t, context.Background(), HeadlessSpawn{
-			Workspace:   "/w",
-			StateDir:    "/s",
-			ForkOf:      "parent-1",
-			Ephemeral:   true,
-			Model:       "gpt-6.3-astra",
-			SettledPath: settled,
+			Workspace:     "/w",
+			StateDir:      "/s",
+			Mode:          LaunchFork,
+			ParentSession: "parent-1",
+			Ephemeral:     true,
+			Model:         "gpt-6.3-astra",
+			SettledPath:   settled,
 		}, settled, func(t *testing.T, r *bufio.Reader, writeFrame func(any)) {
 			for {
 				f, ok := readFrame(r)
@@ -389,7 +395,7 @@ func TestCodexAppServerEarlySettle(t *testing.T) {
 		if sawUnsub {
 			t.Fatal("ephemeral early settle should skip thread/unsubscribe")
 		}
-		reading := cx.ReadStream(outPath)
+		reading := cx.ReadStream(StreamReadContext{}, outPath)
 		if reading.End != HeadlessEndTurn || reading.Usage.TotalTokens != 575 {
 			t.Fatalf("ReadStream = (End=%q, TotalTokens=%d), want (%q, 575)", reading.End, reading.Usage.TotalTokens, HeadlessEndTurn)
 		}
@@ -402,11 +408,12 @@ func TestCodexAppServerEarlySettle(t *testing.T) {
 
 		settled := filepath.Join(t.TempDir(), "u.status.settled")
 		outPath, _, err := runDriver(t, context.Background(), HeadlessSpawn{
-			Workspace:   "/w",
-			StateDir:    "/s",
-			ForkOf:      "parent-1",
-			Ephemeral:   true,
-			SettledPath: settled,
+			Workspace:     "/w",
+			StateDir:      "/s",
+			Mode:          LaunchFork,
+			ParentSession: "parent-1",
+			Ephemeral:     true,
+			SettledPath:   settled,
 		}, settled, func(t *testing.T, r *bufio.Reader, writeFrame func(any)) {
 			for {
 				f, ok := readFrame(r)
@@ -446,7 +453,7 @@ func TestCodexAppServerEarlySettle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("DriveLaunch error on safety timeout: %v", err)
 		}
-		reading := cx.ReadStream(outPath)
+		reading := cx.ReadStream(StreamReadContext{}, outPath)
 		if reading.End != HeadlessEndTurn || reading.Usage.TotalTokens != 340 {
 			t.Fatalf("ReadStream = (End=%q, TotalTokens=%d), want (%q, 340)", reading.End, reading.Usage.TotalTokens, HeadlessEndTurn)
 		}

@@ -82,6 +82,7 @@ docs/proposals/go-api/harness/headless_stream.go
 docs/proposals/go-api/harness/model_class.go
 docs/proposals/go-api/harness/opencode.go
 docs/proposals/go-api/harness/pi.go
+docs/proposals/go-api/harness/policy.go
 docs/proposals/go-api/harness/prompt_envelope.go
 docs/proposals/go-api/harness/testdata/hermes/cross-task/first.log
 docs/proposals/go-api/harness/testdata/hermes/cross-task/second.log

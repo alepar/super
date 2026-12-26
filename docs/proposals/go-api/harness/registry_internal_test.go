@@ -169,37 +169,30 @@ func TestCanonicalNames(t *testing.T) {
 
 type fakeHeadlessImpl struct{}
 
-func (fakeHeadlessImpl) EnvSpec() HeadlessEnvSpec {
-	return HeadlessEnvSpec{
-		DefaultBin:   "fake",
-		IdentityVars: []string{"FAKE_SESSION"},
-		BillingVars:  []string{"FAKE_API_KEY"},
-		LoginHomeVar: "FAKE_HOME",
-	}
-}
-
-func (fakeHeadlessImpl) Capabilities() HeadlessCapabilities {
-	return HeadlessCapabilities{
-		NoMCP:              Unsupported("fake CLI has no MCP support"),
-		MCPConfig:          Unsupported("fake CLI has no MCP support"),
-		AllowedTools:       Unsupported("fake CLI has no tool allowlist"),
-		DisallowedTools:    Unsupported("fake CLI has no tool denylist"),
-		BuiltinTools:       Unsupported("fake CLI has no built-in tool allowlist"),
-		RequiredMCP:        Unsupported("fake CLI has no MCP support"),
-		NoSkills:           Unsupported("fake CLI has no blanket skill disable"),
-		SkillIsolation:     Unsupported("fake CLI has no skill isolation"),
-		Sandbox:            Unsupported("fake CLI has no sandbox flag"),
-		Profile:            Unsupported("fake CLI has no profile flag"),
-		CapabilityHints:    Unsupported("fake CLI has no capability hints"),
-		InitMCPStatus:      Unsupported("fake CLI emits no init MCP status"),
-		InitToolList:       Unsupported("fake CLI emits no init tool list"),
-		SessionFork:        Unsupported("fake CLI has no session fork"),
-		CrossModelFork:     Unsupported("fake CLI has no cross-model fork"),
-		EphemeralLeafForks: Unsupported("fake CLI has no ephemeral fork"),
-		SessionResume:      Unsupported("fake CLI has no session resume"),
-		EarlySettle:        Unsupported("fake CLI has no early settle support"),
-		LoginHomeEnv:       Native("FAKE_HOME"),
-		SubscriptionProof:  Unsupported("fake login does not distinguish subscription vs API key"),
+func (fakeHeadlessImpl) Spec() HeadlessSpec {
+	return HeadlessSpec{
+		Env: HeadlessEnvSpec{
+			DefaultBin:   "fake",
+			IdentityVars: []string{"FAKE_SESSION"},
+			BillingVars:  []string{"FAKE_API_KEY"},
+			LoginHomeVar: "FAKE_HOME",
+		},
+		Capabilities: HeadlessCapabilities{
+			NoMCP:           Unsupported("fake CLI has no MCP support"),
+			MCPConfig:       Unsupported("fake CLI has no MCP support"),
+			AllowedTools:    Unsupported("fake CLI has no tool allowlist"),
+			DisallowedTools: Unsupported("fake CLI has no tool denylist"),
+			BuiltinTools:    Unsupported("fake CLI has no built-in tool allowlist"),
+			RequiredMCP:     Unsupported("fake CLI has no MCP support"),
+			NoSkills:        Unsupported("fake CLI has no blanket skill disable"),
+			SkillIsolation:  Unsupported("fake CLI has no skill isolation"),
+			Sandbox:         Unsupported("fake CLI has no sandbox flag"),
+			Profile:         Unsupported("fake CLI has no profile flag"),
+			CapabilityHints: Unsupported("fake CLI has no capability hints"),
+			InitMCPStatus:   Unsupported("fake CLI emits no init MCP status"),
+			InitToolList:    Unsupported("fake CLI emits no init tool list"),
+			EarlySettle:     Unsupported("fake CLI has no early settle support"),
+		},
 	}
 }
 
@@ -214,24 +207,23 @@ func (fakeHeadlessImpl) LoginCheck(bin string) HeadlessLoginSpec {
 		LoggedIn: func([]byte, int) bool { return true },
 	}
 }
-func (fakeHeadlessImpl) ValidateModel(model string) error        { return validateBasicHeadlessModel(model) }
-func (fakeHeadlessImpl) ValidateToolRule(rule string) error      { return validateBasicToolRule(rule) }
-func (fakeHeadlessImpl) EffortLadder() []string                  { return nil }
-func (fakeHeadlessImpl) PromptDelivery() PromptDeliverySpec      { return PromptDeliverySpec{} }
-func (fakeHeadlessImpl) SessionID(string) string                 { return "" }
-func (fakeHeadlessImpl) ToolPrefixKey(HeadlessToolPolicy) string { return "" }
+func (fakeHeadlessImpl) ValidateModel(model string) error   { return validateBasicHeadlessModel(model) }
+func (fakeHeadlessImpl) ValidateToolRule(rule string) error { return validateBasicToolRule(rule) }
+func (fakeHeadlessImpl) SessionID(string) string            { return "" }
+func (fakeHeadlessImpl) ToolPrefixKey(ToolPolicy) string    { return "" }
 func (fakeHeadlessImpl) BuildLaunch(LaunchContext, HeadlessSpawn) (LaunchPlan, error) {
 	return LaunchPlan{Argv: []string{"fake"}}, nil
 }
 func (fakeHeadlessImpl) DriveLaunch(context.Context, HeadlessDriveIO) error {
 	return errors.New("fake does not use a protocol driver")
 }
-func (fakeHeadlessImpl) ReadStream(string) HeadlessReading         { return HeadlessReading{} }
-func (fakeHeadlessImpl) ReadTail(string) HeadlessReading           { return HeadlessReading{} }
-func (fakeHeadlessImpl) ReadInit(string) HeadlessInit              { return HeadlessInit{} }
-func (fakeHeadlessImpl) EnrichUsage(Env, string, *HeadlessReading) {}
-func (fakeHeadlessImpl) Fork() Forker                              { return nil }
-func (fakeHeadlessImpl) Resume() Resumer                           { return nil }
+func (fakeHeadlessImpl) ReadStream(StreamReadContext, string) HeadlessReading {
+	return HeadlessReading{}
+}
+func (fakeHeadlessImpl) ReadTail(string) HeadlessReading { return HeadlessReading{} }
+func (fakeHeadlessImpl) ReadInit(string) HeadlessInit    { return HeadlessInit{} }
+func (fakeHeadlessImpl) Fork() Forker                    { return nil }
+func (fakeHeadlessImpl) Resume() Resumer                 { return nil }
 
 type fakeHeadlessAdapter struct{ fakeAdapter }
 
@@ -239,9 +231,10 @@ func (fakeHeadlessAdapter) Headless() Headless { return fakeHeadlessImpl{} }
 
 type incompleteHeadlessImpl struct{ fakeHeadlessImpl }
 
-func (incompleteHeadlessImpl) Capabilities() HeadlessCapabilities {
-	var caps HeadlessCapabilities // SupportUndeclared (0)
-	return caps
+func (incompleteHeadlessImpl) Spec() HeadlessSpec {
+	s := fakeHeadlessImpl{}.Spec()
+	s.Capabilities = HeadlessCapabilities{} // SupportUndeclared (0)
+	return s
 }
 
 type incompleteHeadlessAdapter struct{ fakeAdapter }
@@ -266,7 +259,7 @@ func TestRegisteredHeadlessAdapterValidatesCapabilitiesAndBilling(t *testing.T) 
 		if got := HeadlessReserved(); !slices.Contains(got, "FAKE_HOME") {
 			t.Errorf("HeadlessReserved = %v, want FAKE_HOME", got)
 		}
-		if hl.LoginCheck("").SubscriptionOK != nil || hl.ReadStream("/nonexistent") != (HeadlessReading{}) || hl.ReadTail("/nonexistent") != (HeadlessReading{}) {
+		if hl.LoginCheck("").SubscriptionOK != nil || hl.ReadStream(StreamReadContext{}, "/nonexistent") != (HeadlessReading{}) || hl.ReadTail("/nonexistent") != (HeadlessReading{}) {
 			t.Errorf("fake Headless unexpectedly proved subscription or read a stream")
 		}
 	})

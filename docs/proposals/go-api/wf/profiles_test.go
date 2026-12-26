@@ -426,9 +426,9 @@ func TestProfileStrictTOMLValidation(t *testing.T) {
 			want: "unknown headless sandbox",
 		},
 		{
-			name: "invalid role_sandbox mode",
-			toml: "default = \"p\"\n[profiles.p.headless]\nrole_sandbox = { critique = \"yolo\" }\n",
-			want: "role_sandbox[\"critique\"]",
+			name: "invalid role sandbox mode",
+			toml: "default = \"p\"\n[profiles.p.headless.roles.critique]\nsandbox = \"yolo\"\n",
+			want: "roles.critique: unknown headless sandbox",
 		},
 		{
 			name: "agy family_homes refused with family_bins hint",
@@ -436,9 +436,9 @@ func TestProfileStrictTOMLValidation(t *testing.T) {
 			want: "isolate agy accounts with --family-bin agy=<wrapper> (or family_bins.agy in profiles.toml)",
 		},
 		{
-			name: "relative mcp_config refused",
-			toml: "default = \"p\"\n[profiles.p.headless]\nmcp_config = \"rel/mcp.json\"\n",
-			want: "must be an absolute path",
+			name: "relative mcp path refused",
+			toml: "default = \"p\"\n[profiles.p.headless]\nmcp = \"only:rel/mcp.json\"\n",
+			want: "want default, none, only:<absolute-path>, or add:<absolute-path>",
 		},
 		{
 			name: "duplicate keys inside one model_map slice",
@@ -510,9 +510,11 @@ retries = 3
 
 [profiles.team.headless]
 subscription_only = true
-no_mcp = true
+mcp = "none"
 sandbox = "workspace-write"
-role_sandbox = { design = "read-only" }
+
+[profiles.team.headless.roles.design]
+sandbox = "read-only"
 
 [profiles.team.workflows.wf-alpha]
 model_map = ["@design=haiku"]
@@ -574,7 +576,7 @@ sandbox = "off"
 	}
 
 	// 3. CLI flags override every layer: --param, --options, --model-map (dedup!),
-	// --subscription-only=false, --headless-no-mcp=false, --headless-role-sandbox.
+	// --subscription-only=false, --headless-mcp default, --headless-role-sandbox.
 	cliOptsFile := filepath.Join(t.TempDir(), "opts.json")
 	if err := os.WriteFile(cliOptsFile, []byte(`{"depth":"cli-depth"}`), 0o644); err != nil {
 		t.Fatal(err)
@@ -588,7 +590,7 @@ sandbox = "off"
 		"--options", cliOptsFile,
 		"--model-map", "@design=opus,strong=sonnet",
 		"--subscription-only=false",
-		"--headless-no-mcp=false",
+		"--headless-mcp", "default",
 		"--headless-role-sandbox", "design=inherit",
 	)
 	if codeC != 0 {
@@ -612,8 +614,8 @@ sandbox = "off"
 	if len(firstRec.Data.LabelRules) != 1 || firstRec.Data.LabelRules[0].Value != "opus" {
 		t.Errorf("deduped LabelRules = %+v, want single @design=opus", firstRec.Data.LabelRules)
 	}
-	if firstRec.Data.Headless == nil || firstRec.Data.Headless.SubscriptionOnly || firstRec.Data.Headless.NoMCP {
-		t.Errorf("fs.Visit boolean overrides failed: Headless = %+v", firstRec.Data.Headless)
+	if firstRec.Data.Headless == nil || firstRec.Data.Headless.SubscriptionOnly || firstRec.Data.Headless.Tools.MCP.Mode != wf.MCPModeDefault {
+		t.Errorf("CLI overrides failed: Headless = %+v", firstRec.Data.Headless)
 	}
 	if firstRec.Data.Headless.RoleSandbox["design"] != hn.SandboxInherit {
 		t.Errorf("CLI --headless-role-sandbox override = %q, want inherit", firstRec.Data.Headless.RoleSandbox["design"])
@@ -1030,9 +1032,16 @@ harness = "codex"
 sandbox = "off"
 subscription_only = true
 family_homes = { claude = %q, codex = %q }
-role_no_mcp = ["code", "roast-code"]
-role_mcp_config = { critique = %q }
-role_sandbox = { critique = "read-only" }
+
+[profiles.tri-harness.headless.roles.code]
+mcp = "none"
+
+[profiles.tri-harness.headless.roles.roast-code]
+mcp = "none"
+
+[profiles.tri-harness.headless.roles.critique]
+mcp = "add:%s"
+sandbox = "read-only"
 `, claudeHome, codexHome, critiqueMCP))
 
 	cfg := triHarnessMainConfig()

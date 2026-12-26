@@ -424,17 +424,21 @@ func canonicalSortedNonEmpty(in []string) []string {
 // environment bindings (`env_vars` / `env_http_headers` indirection), reporting
 // any unsupported or partially-enforced options in unsupported.
 func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string, useAppServer bool) (args []string, extraEnv []string, unsupported []UnsupportedOption) {
+	noMCP := req.Tools.MCP.DisablesLoginHome()
+	mcpCfg := req.Tools.MCP.ConfigPath()
+	isSeed := req.Mode == LaunchBridgeSeed
+
 	var parsed parsedCodexMCPConfig
-	if req.MCPConfig != "" {
-		parsed = parseCodexMCPConfig(req.MCPConfig)
+	if mcpCfg != "" {
+		parsed = parseCodexMCPConfig(mcpCfg)
 		unsupported = append(unsupported, parsed.unsup...)
 	}
 
-	needDiscovery := req.NoMCP ||
-		req.MCPConfig != "" ||
-		len(req.MinMCPTools) > 0 ||
-		hasAnyMCPRule(req.DisallowedTools) ||
-		hasAnyMCPRule(req.ExtraAllowedTools)
+	needDiscovery := noMCP ||
+		mcpCfg != "" ||
+		len(req.Tools.MinMCPTools) > 0 ||
+		hasAnyMCPRule(req.Tools.DisallowedTools) ||
+		hasAnyMCPRule(req.Tools.AllowedTools)
 
 	var listed []codexListedMCPServer
 	discoveryOK := false
@@ -460,7 +464,7 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 	activeServers := map[string]bool{}
 	toDisable := map[string]bool{}
 
-	if req.NoMCP {
+	if noMCP {
 		if discoveryOK {
 			for name := range configuredEnabled {
 				if _, keep := parsed.servers[name]; !keep {
@@ -500,7 +504,7 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 	knownServers := slices.Sorted(maps.Keys(knownServerSet))
 
 	disabledToolsByServer := map[string][]string{}
-	for _, rule := range req.DisallowedTools {
+	for _, rule := range req.Tools.DisallowedTools {
 		srv, tool, ok := form.ParseMCPToolServer(rule, knownServers)
 		if !ok {
 			unsupported = append(unsupported, UnsupportedOption{
@@ -567,22 +571,22 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 			for _, k := range envKeys {
 				v := entry.Env[k]
 				if err := form.CheckEnvVarName(k); err != nil {
-					rejectServer(fmt.Sprintf("MCP server %q in %s has invalid env variable name %q", srv, req.MCPConfig, k))
+					rejectServer(fmt.Sprintf("MCP server %q in %s has invalid env variable name %q", srv, mcpCfg, k))
 					validEnv = false
 					break
 				}
 				if err := form.CheckEnvVarValue(v); err != nil {
-					rejectServer(fmt.Sprintf("MCP server %q in %s has invalid UTF-8 or NUL value for env variable %q", srv, req.MCPConfig, k))
+					rejectServer(fmt.Sprintf("MCP server %q in %s has invalid UTF-8 or NUL value for env variable %q", srv, mcpCfg, k))
 					validEnv = false
 					break
 				}
 				if isProtectedCodexLaunchEnv(k, protectedPatterns) {
-					rejectServer(fmt.Sprintf("MCP server %q in %s cannot override protected launch env variable %q", srv, req.MCPConfig, k))
+					rejectServer(fmt.Sprintf("MCP server %q in %s cannot override protected launch env variable %q", srv, mcpCfg, k))
 					validEnv = false
 					break
 				}
 				if prev, exists := assignedEnv[k]; exists && prev != v {
-					rejectServer(fmt.Sprintf("MCP server %q in %s defines conflicting value for env variable %q across active MCP servers", srv, req.MCPConfig, k))
+					rejectServer(fmt.Sprintf("MCP server %q in %s defines conflicting value for env variable %q across active MCP servers", srv, mcpCfg, k))
 					validEnv = false
 					break
 				}
@@ -592,7 +596,7 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 			}
 			tbl, err := formatCodexStdioMCPTable(entry, envKeys)
 			if err != nil {
-				rejectServer(fmt.Sprintf("MCP server %q in %s cannot be encoded as TOML", srv, req.MCPConfig))
+				rejectServer(fmt.Sprintf("MCP server %q in %s cannot be encoded as TOML", srv, mcpCfg))
 				continue
 			}
 			for _, k := range envKeys {
@@ -614,12 +618,12 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 		validHdr := true
 		for _, hk := range hdrKeys {
 			if _, err := sink.TOMLKey(hk); err != nil {
-				rejectServer(fmt.Sprintf("MCP server %q in %s has an invalid HTTP header name", srv, req.MCPConfig))
+				rejectServer(fmt.Sprintf("MCP server %q in %s has an invalid HTTP header name", srv, mcpCfg))
 				validHdr = false
 				break
 			}
 			if err := form.CheckEnvVarValue(mergedHeaders[hk]); err != nil {
-				rejectServer(fmt.Sprintf("MCP server %q in %s has invalid UTF-8 or NUL value for HTTP header %q", srv, req.MCPConfig, hk))
+				rejectServer(fmt.Sprintf("MCP server %q in %s has invalid UTF-8 or NUL value for HTTP header %q", srv, mcpCfg, hk))
 				validHdr = false
 				break
 			}
@@ -640,7 +644,7 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 		}
 		tbl, err := formatCodexHTTPMCPTable(entry, envHTTPHeaders)
 		if err != nil {
-			rejectServer(fmt.Sprintf("MCP server %q in %s cannot be encoded as TOML", srv, req.MCPConfig))
+			rejectServer(fmt.Sprintf("MCP server %q in %s cannot be encoded as TOML", srv, mcpCfg))
 			continue
 		}
 		maps.Copy(assignedEnv, pendingHdrEnv)
@@ -651,10 +655,10 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 	}
 
 	enabledToolsByServer := map[string][]string{}
-	for _, rule := range req.ExtraAllowedTools {
+	for _, rule := range req.Tools.AllowedTools {
 		srv, tool, ok := form.ParseMCPToolServer(rule, knownServers)
 		if !ok {
-			if !req.Seed {
+			if !isSeed {
 				unsupported = append(unsupported, UnsupportedOption{
 					Feature: "allowed-tools",
 					Reason:  fmt.Sprintf("codex exec supports MCP tool rules (mcp__<server>__<tool>) only; built-in tool rule %q cannot be enforced", rule),
@@ -663,7 +667,7 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 			continue
 		}
 		if !activeServers[srv] {
-			if !req.Seed {
+			if !isSeed {
 				unsupported = append(unsupported, UnsupportedOption{
 					Feature: "allowed-tools",
 					Reason:  fmt.Sprintf("MCP server %q for allowed tool rule %q is not active in codex", srv, rule),
@@ -685,7 +689,7 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 			}
 			args = append(args, "-c", "mcp_servers."+key+".enabled=false")
 		}
-	} else if req.NoMCP && len(overrides) == 0 {
+	} else if noMCP && len(overrides) == 0 {
 		args = append(args, "-c", "mcp_servers={}")
 	}
 
@@ -734,8 +738,8 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 	}
 
 	// 5. Required MCP servers from MinMCPTools (safely gated on activeServers).
-	for _, srv := range slices.Sorted(maps.Keys(req.MinMCPTools)) {
-		minCount := req.MinMCPTools[srv]
+	for _, srv := range slices.Sorted(maps.Keys(req.Tools.MinMCPTools)) {
+		minCount := req.Tools.MinMCPTools[srv]
 		if minCount <= 0 {
 			continue
 		}
@@ -757,22 +761,9 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 		}
 	}
 
-	// 6. Built-in tool allowlist, blanket skill disable, and per-path skill exclusion.
-	codexCaps := codexHeadless{}.Capabilities()
-	if builtin := canonicalSortedNonEmpty(req.BuiltinTools); len(builtin) > 0 && !(len(builtin) == 1 && builtin[0] == form.BuiltinToolsDefault) {
-		unsupported = append(unsupported, UnsupportedOption{
-			Feature: "builtin-tools",
-			Reason:  codexCaps.BuiltinTools.Reason,
-		})
-	}
-	if req.NoSkills {
-		unsupported = append(unsupported, UnsupportedOption{
-			Feature: "no-skills",
-			Reason:  codexCaps.NoSkills.Reason,
-		})
-	}
-	if len(req.DisabledSkillPaths) > 0 {
-		if ov, err := formatCodexDisabledSkillsOverride(req.DisabledSkillPaths); err == nil {
+	// 6. Per-path skill exclusion (unsupported BuiltinTools / NoSkills are emitted by UnsupportedFor).
+	if disabledSkills := req.Tools.Skills.DisabledPaths(); len(disabledSkills) > 0 {
+		if ov, err := formatCodexDisabledSkillsOverride(disabledSkills); err == nil {
 			args = append(args, "-c", ov)
 		} else {
 			unsupported = append(unsupported, UnsupportedOption{
@@ -785,7 +776,7 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 	return args, extraEnv, unsupported
 }
 
-func codexToolPrefixKey(p HeadlessToolPolicy) string {
+func codexToolPrefixKey(p ToolPolicy) string {
 	var mcpAllowed []string
 	for _, r := range p.AllowedTools {
 		if srv, tool, ok := form.ParseMCPToolServer(r, nil); ok && tool != "*" {
@@ -800,20 +791,22 @@ func codexToolPrefixKey(p HeadlessToolPolicy) string {
 	}
 	mcpAllowed = canonicalSortedNonEmpty(mcpAllowed)
 	mcpDisallowed = canonicalSortedNonEmpty(mcpDisallowed)
-	disabledSkills := canonicalSortedNonEmpty(p.DisabledSkillPaths)
-	if !p.NoMCP && p.MCPConfig == "" && len(mcpAllowed) == 0 && len(mcpDisallowed) == 0 && len(disabledSkills) == 0 {
+	disabledSkills := canonicalSortedNonEmpty(p.Skills.DisabledPaths())
+	noMCP := p.MCP.DisablesLoginHome()
+	mcpCfg := p.MCP.ConfigPath()
+	if !noMCP && mcpCfg == "" && len(mcpAllowed) == 0 && len(mcpDisallowed) == 0 && len(disabledSkills) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	if p.NoMCP {
+	if noMCP {
 		b.WriteString("no-mcp")
 	}
-	if p.MCPConfig != "" {
+	if mcpCfg != "" {
 		if b.Len() > 0 {
 			b.WriteByte(' ')
 		}
 		b.WriteString("mcp-config=")
-		b.WriteString(strconv.Quote(p.MCPConfig))
+		b.WriteString(strconv.Quote(mcpCfg))
 	}
 	writeList := func(label string, items []string) {
 		if len(items) == 0 {

@@ -184,7 +184,7 @@ func envForTargetHarness(base harness.Env, target string, cfg *HeadlessConfig) h
 	if hl == nil {
 		return base
 	}
-	homeVar := hl.EnvSpec().LoginHomeVar
+	homeVar := hl.Spec().Env.LoginHomeVar
 	if homeVar == "" {
 		return base
 	}

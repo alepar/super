@@ -218,7 +218,7 @@ func (e *Engine) headlessProcessForLaunch(mcpHarness, initPolicyPath, driverPath
 }
 
 func buildInitPolicy(cfg *HeadlessConfig, target string, hl harness.Headless, eff ToolPolicy, expected *harness.InitSnapshot, expectKind string, crossModel bool) supervisorInitPolicy {
-	if hl == nil || !hl.Capabilities().InitMCPStatus.Supported() {
+	if hl == nil || !hl.Spec().Capabilities.InitMCPStatus.Supported() {
 		return supervisorInitPolicy{}
 	}
 	if cfg != nil && (cfg.SkipMCPCheck || cfg.customCmd(target) != nil) {
@@ -226,10 +226,10 @@ func buildInitPolicy(cfg *HeadlessConfig, target string, hl harness.Headless, ef
 	}
 	pol := supervisorInitPolicy{
 		Harness:     normalizeHarness(target),
-		CheckFailed: !(eff.NoMCP && eff.MCPConfig == ""),
+		CheckFailed: eff.MCP.Mode != MCPModeNone,
 		CrossModel:  crossModel,
 	}
-	if len(eff.MinMCPTools) > 0 && hl.Capabilities().InitToolList.Supported() {
+	if len(eff.MinMCPTools) > 0 && hl.Spec().Capabilities.InitToolList.Supported() {
 		pol.MinMCPTools = maps.Clone(eff.MinMCPTools)
 	}
 	if expected != nil && expected.Observed {
@@ -252,7 +252,7 @@ func makeLaunchContext(cfg *HeadlessConfig, target string, hl harness.Headless, 
 	if bin != "" {
 		allowProbe := !customProc || (cfg != nil && (cfg.Bins[target] != "" || cfg.Homes[target] != ""))
 		if !allowProbe && hl != nil {
-			homeVar := hl.EnvSpec().LoginHomeVar
+			homeVar := hl.Spec().Env.LoginHomeVar
 			if (homeVar != "" && envValue(env, homeVar) != "") || envValue(env, "PATH") != os.Getenv("PATH") {
 				allowProbe = true
 			}
@@ -473,7 +473,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if verified == "" {
 			verified = verifiedVer
 		}
-		toolSig := eff.prefixKeyFor(hl)
+		toolSig := toolPolicyPrefixKey(eff, hl)
 		errLog := u.errLogOf(claim)
 		if errLog == "" {
 			errLog = c.childErrLog(claim)
@@ -502,7 +502,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				fork = fk
 			}
 		}
-		home := envValue(env, hl.EnvSpec().LoginHomeVar)
+		home := envValue(env, hl.Spec().Env.LoginHomeVar)
 		earlySettle := c.allowEarlySettle(in, target)
 		started := HeadlessStartedData{
 			Handle:      handle,
@@ -545,7 +545,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				started.LeaseExpires = c.now().Add(lease)
 			}
 			var priorSnap harness.InitSnapshot
-			if !c.e.recordedReplay && c.st.hasReadableHeadlessStream(pendingResume.Prior) && hl.Capabilities().InitMCPStatus.Supported() {
+			if !c.e.recordedReplay && c.st.hasReadableHeadlessStream(pendingResume.Prior) && hl.Spec().Capabilities.InitMCPStatus.Supported() {
 				priorSnap = hl.ReadInit(pendingResume.Prior.Out).Snapshot()
 			}
 			if !priorSnap.Observed {
@@ -681,9 +681,9 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 									Workspace:       c.workspace(),
 									Program:         program,
 									Home:            home,
-									NoMCP:           eff.NoMCP,
-									MCPConfig:       eff.MCPConfig,
-									DisallowedTools: canonicalToolList(eff.DisallowedTools),
+									NoMCP:           eff.MCP.DisablesLoginHome(),
+									MCPConfig:       eff.MCP.ConfigPath(),
+									DisallowedTools: eff.Canonical().DisallowedTools,
 									ToolSig:         toolSig,
 									Sandbox:         seedSandbox,
 								}
@@ -813,8 +813,11 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			Network:   d.Network,
 			Shell:     d.Shell,
 			Browser:   d.Browser,
-			ForkOf:    forkOf,
 			Ephemeral: ephemeral,
+		}
+		if forkOf != "" {
+			hsSpawn.Mode = harness.LaunchFork
+			hsSpawn.ParentSession = forkOf
 		}
 		if earlySettle {
 			settledFile := headlessSettledPath(statusFile)
@@ -822,9 +825,9 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			hsSpawn.SettledPath = settledFile
 		}
 		if resuming {
-			hsSpawn.ResumeOf = session
+			hsSpawn.Mode = harness.LaunchResume
+			hsSpawn.ParentSession = session
 			hsSpawn.Session = ""
-			hsSpawn.ForkOf = ""
 			hsSpawn.Ephemeral = false
 		}
 		hs := c.headless().applySpawnWithPolicy(target, eff, hsSpawn)
@@ -976,7 +979,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 				verified = verifiedVer
 			}
 			tc.program = c.resolveHeadlessProgram(target, hl, env, verified)
-			tc.home = envValue(env, hl.EnvSpec().LoginHomeVar)
+			tc.home = envValue(env, hl.Spec().Env.LoginHomeVar)
 			tc.env = env
 			if fk := c.forks(target); fk != nil && c.forkSupportedForProgram(target, fk, tc.program, env, dir) {
 				tc.fork = fk
@@ -1004,7 +1007,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 			if err != nil {
 				continue
 			}
-			toolSig := eff.prefixKeyFor(hl)
+			toolSig := toolPolicyPrefixKey(eff, hl)
 			parent := u.HandSession
 			if parent == "" {
 				parent = "wf-" + claim
@@ -1056,9 +1059,9 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 								Workspace:       c.workspace(),
 								Program:         program,
 								Home:            home,
-								NoMCP:           eff.NoMCP,
-								MCPConfig:       eff.MCPConfig,
-								DisallowedTools: canonicalToolList(eff.DisallowedTools),
+								NoMCP:           eff.MCP.DisablesLoginHome(),
+								MCPConfig:       eff.MCP.ConfigPath(),
+								DisallowedTools: eff.Canonical().DisallowedTools,
 								ToolSig:         toolSig,
 								Sandbox:         seedSandbox,
 							}
@@ -1238,9 +1241,9 @@ func subscriptionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless,
 	if cfg.customCmd(target) != nil {
 		return "", fmt.Errorf("%s, and %s children start with a launch of the run's own (--headless-cmd), whose login nothing here can check", asked, target)
 	}
-	defaultBin := hl.EnvSpec().DefaultBin
+	defaultBin := hl.Spec().Env.DefaultBin
 	defaultLogin := hl.LoginCheck(defaultBin)
-	if !hl.Capabilities().SubscriptionProof.Supported() || defaultLogin.SubscriptionOK == nil || len(defaultLogin.Argv) == 0 || defaultBin == "" || defaultLogin.Argv[0] != defaultBin {
+	if defaultLogin.SubscriptionOK == nil || len(defaultLogin.Argv) == 0 || defaultBin == "" || defaultLogin.Argv[0] != defaultBin {
 		return "", fmt.Errorf("%s, and %s's login check does not prove which kind of login its children run on", asked, target)
 	}
 	prog := cmp.Or(cfg.bin(target), defaultBin)
@@ -1273,10 +1276,10 @@ func versionLaunch(cfg *HeadlessConfig, target string, hl harness.Headless, env 
 	if cfg.customCmd(target) != nil {
 		return "", nil
 	}
-	if hl.EnvSpec().MinVersion == "" {
+	if hl.Spec().Env.MinVersion == "" {
 		return "", nil
 	}
-	prog := cmp.Or(cfg.bin(target), hl.EnvSpec().DefaultBin)
+	prog := cmp.Or(cfg.bin(target), hl.Spec().Env.DefaultBin)
 	if prog == "" {
 		return "", nil
 	}
@@ -1343,7 +1346,7 @@ func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.H
 	}
 	env := harness.ScrubbedEnv(environ, drop)
 	if cfg != nil && cfg.Homes[target] != "" {
-		if home := hl.EnvSpec().LoginHomeVar; home != "" {
+		if home := hl.Spec().Env.LoginHomeVar; home != "" {
 			env = append(harness.ScrubbedEnv(env, []string{home}), home+"="+cfg.Homes[target])
 		}
 	}

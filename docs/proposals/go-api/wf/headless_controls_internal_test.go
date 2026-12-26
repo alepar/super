@@ -62,12 +62,13 @@ func TestAdditiveControlsPreserveSubscriptionOnlyAndArgv(t *testing.T) {
 	t.Cleanup(func() { loginCheck = prev })
 
 	cfg := HeadlessConfig{
-		Bins:              map[string]string{"claude": pinnedBin},
-		NoMCP:             true,
-		MCPConfig:         "/etc/mcp.json",
-		ExtraAllowedTools: []string{"Bash(git *)", "WebSearch"},
-		DisallowedTools:   []string{"WebFetch"},
-		SubscriptionOnly:  true,
+		Bins: map[string]string{"claude": pinnedBin},
+		Tools: ToolPolicy{
+			MCP:             MCPPolicy{Mode: MCPModeOnly, Config: "/etc/mcp.json"},
+			AllowedTools:    []string{"Bash(git *)", "WebSearch"},
+			DisallowedTools: []string{"WebFetch"},
+		},
+		SubscriptionOnly: true,
 	}
 	r := newSSRun(t, func(o *EngineOptions) { o.Headless = &cfg })
 	// Empty PATH proves the pinned absolute binary is resolved directly, not via PATH.
@@ -109,10 +110,12 @@ func TestAdditiveControlsPreserveReadStreamRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := HeadlessConfig{
-		Bins:              map[string]string{"claude": pinnedBin},
-		NoMCP:             true,
-		ExtraAllowedTools: []string{"WebSearch"},
-		DisallowedTools:   []string{"WebFetch"},
+		Bins: map[string]string{"claude": pinnedBin},
+		Tools: ToolPolicy{
+			MCP:             MCPPolicy{Mode: MCPModeNone},
+			AllowedTools:    []string{"WebSearch"},
+			DisallowedTools: []string{"WebFetch"},
+		},
 	}
 	r := newSSRun(t, func(o *EngineOptions) { o.Headless = &cfg })
 	res, err := r.e.SpawnWith(r.id, r.claim, r.co, []string{"PATH=" + t.TempDir()}, SpawnOptions{SingleShot: true})
@@ -189,11 +192,12 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 	runDir := func(id RunID) string { return filepath.Join(root, "runs", string(id)) }
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	cfg := &HeadlessConfig{
-		Bins:              map[string]string{"claude": pinnedBin},
-		NoMCP:             true,
-		MCPConfig:         "/etc/mcp.json",
-		ExtraAllowedTools: []string{"WebSearch"},
-		DisallowedTools:   []string{"WebFetch"},
+		Bins: map[string]string{"claude": pinnedBin},
+		Tools: ToolPolicy{
+			MCP:             MCPPolicy{Mode: MCPModeOnly, Config: "/etc/mcp.json"},
+			AllowedTools:    []string{"WebSearch"},
+			DisallowedTools: []string{"WebFetch"},
+		},
 	}
 	e := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
 		Defs: []*Def{d}, RunID: "r1", Clock: func() time.Time { return now }, StateRoot: root, RunDir: runDir,
@@ -293,7 +297,8 @@ func TestHeadlessAdditiveFlagsValidationAndOrNil(t *testing.T) {
 		{"family-bin unknown harness", []string{"run", "x", "--family-bin", "nope=/bin/x"}, "family-bin"},
 		{"family-bin relative slash", []string{"run", "x", "--family-bin", "claude=./claude"}, "family-bin"},
 		{"family-bin empty value", []string{"run", "x", "--family-bin", "claude="}, "family-bin"},
-		{"mcp-config relative", []string{"run", "x", "--headless-mcp-config", "mcp.json"}, "headless-mcp-config"},
+		{"mcp relative", []string{"run", "x", "--headless-mcp", "only:mcp.json"}, "headless-mcp"},
+		{"mcp unknown", []string{"run", "x", "--headless-mcp", "bogus"}, "headless-mcp"},
 		{"allow-tool empty", []string{"run", "x", "--headless-allow-tool", ""}, "headless-allow-tool"},
 		{"disallow-tool empty", []string{"run", "x", "--headless-disallow-tool", ""}, "headless-disallow-tool"},
 		{"sandbox unknown", []string{"run", "x", "--headless-sandbox", "bogus"}, "headless-sandbox"},
@@ -312,10 +317,10 @@ func TestHeadlessAdditiveFlagsValidationAndOrNil(t *testing.T) {
 	// Each additive field alone makes orNil() non-nil so it is journaled.
 	for _, cfg := range []HeadlessConfig{
 		{Bins: map[string]string{"claude": "/opt/claude"}},
-		{NoMCP: true},
-		{MCPConfig: "/etc/mcp.json"},
-		{ExtraAllowedTools: []string{"WebSearch"}},
-		{DisallowedTools: []string{"WebFetch"}},
+		{Tools: ToolPolicy{MCP: MCPPolicy{Mode: MCPModeNone}}},
+		{Tools: ToolPolicy{MCP: MCPPolicy{Mode: MCPModeAdd, Config: "/etc/mcp.json"}}},
+		{Tools: ToolPolicy{AllowedTools: []string{"WebSearch"}}},
+		{Tools: ToolPolicy{DisallowedTools: []string{"WebFetch"}}},
 		{Sandbox: harness.SandboxInherit},
 		{Profile: "review"},
 	} {
@@ -386,8 +391,8 @@ func TestHeadlessCodexSandboxAndProfileFlowToSpawn(t *testing.T) {
 
 func TestHeadlessAgyInternalGuards(t *testing.T) {
 	hl := harness.HeadlessFor("agy")
-	if hl == nil || hl.EnvSpec().LoginHomeVar != "" {
-		t.Fatalf("agy headless = %v, home = %q", hl, hl.EnvSpec().LoginHomeVar)
+	if hl == nil || hl.Spec().Env.LoginHomeVar != "" {
+		t.Fatalf("agy headless = %v, home = %q", hl, hl.Spec().Env.LoginHomeVar)
 	}
 	cfg := &HeadlessConfig{Homes: map[string]string{"agy": "/ignored"}}
 	if err := cfg.problem(); !errors.Is(err, ErrRejected) {

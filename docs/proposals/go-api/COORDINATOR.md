@@ -643,7 +643,7 @@ or `--headless-role-sandbox <role>=inherit` is explicitly set so the caller's
 ambient Codex config/profile governs the bridge). Pass `run --headless-sandbox <mode>`
 (`off`, `workspace-write`, `read-only`, `danger-full-access`, `inherit`) for a
 run-wide sandbox policy, or repeatable `run --headless-role-sandbox <role=mode>`
-(`role_sandbox` in `profiles.toml`) to confine or open specific roles matching a
+(`[profiles.<name>.headless.roles.<role>].sandbox` in `profiles.toml`) to confine or open specific roles matching a
 state/inherited label or qualified state name (`child/State` or `State`, with
 qualified state names taking precedence over label matches):
 - under `workspace-write`, a state declared writable (`wf.Writable()`) roots
@@ -689,39 +689,38 @@ variable set to a handle of its own, new at every start and shown as
 `Handle` in `status --json`, for a tool that seats or addresses a process
 by a name in its environment (herdr-threads reads `HERDR_THREADS_SEAT_NAME`;
 drop the coordinator's own pane identity with `--child-env-drop` when you
-use it); `run --headless-no-mcp`, `run --headless-mcp-config <abs-path>`,
-`run --headless-builtin-tools <tools>`, `run --headless-no-skills`,
-`run --headless-disable-skill <abs-path>`,
+use it); `run --headless-mcp <default|none|only:/abs|add:/abs>`,
+`run --headless-skills <default|none|disable:/abs>` (repeatable for `disable:`),
+`run --headless-builtin-tools <tools>`,
 `run --headless-allow-tool <rule>`, `run --headless-disallow-tool <rule>` and
 `run --headless-min-mcp-tools <server=N>`
-set run-wide headless MCP, built-in tool, skill, minimum per-server MCP tool count and tool-permission defaults, while
-`run --headless-role-no-mcp <role>`,
-`run --headless-role-mcp-config <role=abs-path>`,
+set run-wide headless MCP, skill, built-in tool, tool-permission and minimum per-server MCP tool count defaults, while
+`run --headless-role-mcp <role=policy>`,
+`run --headless-role-skills <role=policy>`,
 `run --headless-role-builtin-tools <role=tools>`,
-`run --headless-role-no-skills <role>`,
-`run --headless-role-disable-skill <role=abs-path>`,
 `run --headless-role-allow-tool <role=rule>`,
 `run --headless-role-disallow-tool <role=rule>` and
-`run --headless-role-min-mcp-tools <role=server=N>` (each repeatable) layer
+`run --headless-role-min-mcp-tools <role=server=N>` (each repeatable, or nested under `[profiles.<name>.headless.roles.<role>]` in `profiles.toml`) layer
 per-role overrides onto units matching `<role>` (a state or inherited label, or
 a qualified state name such as `child/State` or `State`, with qualified state
 names taking precedence over label matches, layered over static
-`Agent.Dispatch` options and `SpawnGraph` `NodeSpec.Tools`; setting `noMCP`
-without `mcpConfig` on a higher layer clears any inherited `mcpConfig` and
-`minMCPTools` so a reasoning or judge role loads zero MCP servers, `builtinTools`
-replaces inherited built-in tools with sole `"default"` restoring harness defaults
-and `"none"` disabling all built-in tools — passed verbatim to Claude `--tools`,
-so include `"Bash"` for children that run `wf done`/`failed` — `noSkills` clears
-inherited `disabledSkillPaths` and passes `--disable-slash-commands` on Claude
-and agy, while `disabledSkillPaths`, allow, deny and `minMCPTools` entries merge
-additively; Codex translates `noMCP` and `mcpConfig` `{"disabled": true}` entries
-via `codex [-p <profile>] mcp list --json` into per-server
-`-c mcp_servers.<name>.enabled=false`, stdio/HTTP `mcpConfig` JSON into
-`-c mcp_servers.<name>={...}` TOML overrides with `env_vars` /
+`Agent.Dispatch` options and `SpawnGraph` `NodeSpec.Tools`; setting `mcp=none`
+on a higher layer clears any inherited MCP config and `minMCPTools` so a
+reasoning or judge role loads zero MCP servers, while `mcp=default` resets back
+to login-home MCP; `builtinTools` replaces inherited built-in tools with sole
+`"default"` restoring harness defaults and `"none"` disabling all built-in tools
+— passed verbatim to Claude `--tools`, so include `"Bash"` for children that run
+`wf done`/`failed` — `skills=none` clears inherited disabled skill paths and
+passes `--disable-slash-commands` on Claude and agy, while `skills=default`
+resets back to default skills, and `skills=disable:/abs`, allow, deny and
+`minMCPTools` entries merge additively; Codex translates `mcp=none`/`only:` and
+MCP config `{"disabled": true}` entries via `codex [-p <profile>] mcp list --json`
+into per-server `-c mcp_servers.<name>.enabled=false`, stdio/HTTP `only:`/`add:`
+JSON into `-c mcp_servers.<name>={...}` TOML overrides with `env_vars` /
 `env_http_headers` environment indirection (redacted as
 `mcp_servers.<name>={<redacted>}` in journaled `argv`), MCP-scoped tool rules into
 `enabled_tools`/`disabled_tools` (including on bridge seeds for cache parity),
-`disabledSkillPaths` into `-c skills.config=[{path=...,enabled=false}]`, and
+`skills=disable:/abs` into `-c skills.config=[{path=...,enabled=false}]`, and
 `minMCPTools` into `-c mcp_servers.<name>.required=true` for active servers,
 while unsupported or partial options on any harness record deduplicated
 `DegradedHarnessCapability` entries and byte-0 supervisor `--init-policy` checks
@@ -761,8 +760,8 @@ when it is your own harness; "other" means the other family of `<harness>`.
 For example, a single `profiles.toml` entry can drive all three headless
 harnesses (`agy`, `claude` and `codex`) in one `workflow drive <run>` run —
 routing `@design` and `@code` to `agy`, `@roast-design` to `claude`, and
-`@roast-code` and `@critique` to `codex`, with `role_sandbox = { critique = "read-only" }`
-and per-role `role_no_mcp` / `role_mcp_config`.
+`@roast-code` and `@critique` to `codex`, with `[profiles.<name>.headless.roles.critique]`
+setting `sandbox = "read-only"` and per-role `mcp` policies.
 `workflow drive <run>` is that program: it starts each ready unit's child with
 `spawn --single-shot`, gives the answers the run's starter delegated, and
 prints one line per started child and a short status block when something

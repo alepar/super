@@ -166,21 +166,23 @@ func buildCodexAppServerConfig(req HeadlessSpawn) codexAppServerConfig {
 	cfg := codexAppServerConfig{
 		Model:       req.Model,
 		Effort:      req.Effort,
-		EarlySettle: !req.Seed && req.SettledPath != "",
+		EarlySettle: req.Mode != LaunchBridgeSeed && req.SettledPath != "",
 	}
-	switch {
-	case req.ResumeOf != "":
+	switch req.Mode {
+	case LaunchResume:
 		cfg.Mode = "resume"
-		cfg.ThreadID = req.ResumeOf
-	case req.ForkOf != "":
+		cfg.ThreadID = req.ParentSession
+	case LaunchFork:
 		cfg.Mode = "fork"
-		cfg.ThreadID = req.ForkOf
-		cfg.Ephemeral = !req.Seed && req.Ephemeral
-	default:
-		cfg.Mode = "start"
-	}
-
-	if req.Seed {
+		cfg.ThreadID = req.ParentSession
+		cfg.Ephemeral = req.Ephemeral
+	case LaunchBridgeSeed:
+		if req.ParentSession != "" {
+			cfg.Mode = "fork"
+			cfg.ThreadID = req.ParentSession
+		} else {
+			cfg.Mode = "start"
+		}
 		cfg.Cwd = normalizeCodexDirPath(req.StateDir)
 		if req.Sandbox == SandboxInherit {
 			cfg.SandboxMode = ""
@@ -193,6 +195,8 @@ func buildCodexAppServerConfig(req HeadlessSpawn) codexAppServerConfig {
 			}
 		}
 		return cfg
+	default:
+		cfg.Mode = "start"
 	}
 
 	var roots []string

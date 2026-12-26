@@ -49,7 +49,7 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 		req := harness.HeadlessSpawn{
 			Bin:      "/opt/bin/codex",
 			Profile:  "review",
-			NoMCP:    true,
+			Tools:    harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPNone}},
 			StateDir: "/s",
 		}
 		plan1, err := cx.BuildLaunch(ctx, req)
@@ -147,9 +147,8 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 		}
 
 		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
-			StateDir:  "/s",
-			NoMCP:     true,
-			MCPConfig: mcpPath,
+			StateDir: "/s",
+			Tools:    harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPOnly, Config: mcpPath}},
 		})
 		if err != nil {
 			t.Fatalf("BuildLaunch: %v", err)
@@ -206,11 +205,10 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 			},
 		}
 
-		// 1. NoMCP: false — "existing" disabled via -c, "unconfigured" omitted so Codex does not fail bootstrap, "keep_me" untouched.
+		// 1. MCPAdd — "existing" disabled via -c, "unconfigured" omitted so Codex does not fail bootstrap, "keep_me" untouched.
 		planFalse, err := cx.BuildLaunch(ctxOK, harness.HeadlessSpawn{
-			StateDir:  "/s",
-			NoMCP:     false,
-			MCPConfig: mcpPath,
+			StateDir: "/s",
+			Tools:    harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPAdd, Config: mcpPath}},
 		})
 		if err != nil {
 			t.Fatalf("BuildLaunch(NoMCP=false): %v", err)
@@ -232,11 +230,10 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 			t.Fatalf("NoMCP=false unexpected Unsupported: %+v", planFalse.Unsupported)
 		}
 
-		// 2. NoMCP: true — both "existing" and "keep_me" disabled; "injected" kept active.
+		// 2. MCPOnly — both "existing" and "keep_me" disabled; "injected" kept active.
 		planTrue, err := cx.BuildLaunch(ctxOK, harness.HeadlessSpawn{
-			StateDir:  "/s",
-			NoMCP:     true,
-			MCPConfig: mcpPath,
+			StateDir: "/s",
+			Tools:    harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPOnly, Config: mcpPath}},
 		})
 		if err != nil {
 			t.Fatalf("BuildLaunch(NoMCP=true): %v", err)
@@ -260,14 +257,13 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 			Dir: t.TempDir(),
 			Env: []string{"CODEX_HOME=" + t.TempDir()},
 		}
-		for _, noMCP := range []bool{false, true} {
+		for _, mode := range []harness.MCPMode{harness.MCPAdd, harness.MCPOnly} {
 			planDeg, err := cx.BuildLaunch(ctxNoProbe, harness.HeadlessSpawn{
-				StateDir:  "/s",
-				NoMCP:     noMCP,
-				MCPConfig: mcpPath,
+				StateDir: "/s",
+				Tools:    harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: mode, Config: mcpPath}},
 			})
 			if err != nil {
-				t.Fatalf("BuildLaunch(noProbe, NoMCP=%v): %v", noMCP, err)
+				t.Fatalf("BuildLaunch(noProbe, mode=%v): %v", mode, err)
 			}
 			mcpCfgWarns := 0
 			for _, u := range planDeg.Unsupported {
@@ -276,7 +272,7 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 				}
 			}
 			if mcpCfgWarns < 2 {
-				t.Fatalf("NoMCP=%v without discovery must report mcp-config warnings for disabled entries, got %+v", noMCP, planDeg.Unsupported)
+				t.Fatalf("mode=%v without discovery must report mcp-config warnings for disabled entries, got %+v", mode, planDeg.Unsupported)
 			}
 		}
 	})
@@ -317,8 +313,8 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 			},
 		}
 		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
-			StateDir:  "/s",
-			MCPConfig: mcpPath,
+			StateDir: "/s",
+			Tools:    harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPAdd, Config: mcpPath}},
 		})
 		if err != nil {
 			t.Fatalf("BuildLaunch: %v", err)
@@ -361,22 +357,27 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 
 		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
 			StateDir: "/s",
-			ExtraAllowedTools: []string{
-				"mcp__github__get_issue",
-				"mcp__srv__v2__query",
-				"Bash(git status)", // built-in -> Unsupported
+			Tools: harness.ToolPolicy{
+				AllowedTools: []string{
+					"mcp__github__get_issue",
+					"mcp__srv__v2__query",
+					"Bash(git status)", // built-in -> Unsupported
+				},
+				DisallowedTools: []string{
+					"mcp__github__delete_repo",
+					"mcp__kill_me__*", // whole-server wildcard -> enabled=false
+					"WebFetch",        // built-in -> Unsupported
+				},
+				MinMCPTools: map[string]int{
+					"github":      2, // active -> emits required=true + min-mcp-tools warning
+					"missing_srv": 1, // unconfigured -> MUST NOT emit required=true; emits min-mcp-tools warning
+					"kill_me":     1, // disabled by mcp__kill_me__* -> MUST NOT emit required=true; emits warning
+				},
+				Skills: harness.SkillPolicy{
+					Mode:         harness.SkillsDisable,
+					DisablePaths: []string{"/workspace/skills/heavy/SKILL.md"},
+				},
 			},
-			DisallowedTools: []string{
-				"mcp__github__delete_repo",
-				"mcp__kill_me__*", // whole-server wildcard -> enabled=false
-				"WebFetch",        // built-in -> Unsupported
-			},
-			MinMCPTools: map[string]int{
-				"github":      2, // active -> emits required=true + min-mcp-tools warning
-				"missing_srv": 1, // unconfigured -> MUST NOT emit required=true; emits min-mcp-tools warning
-				"kill_me":     1, // disabled by mcp__kill_me__* -> MUST NOT emit required=true; emits warning
-			},
-			DisabledSkillPaths: []string{"/workspace/skills/heavy/SKILL.md"},
 		})
 		if err != nil {
 			t.Fatalf("BuildLaunch: %v", err)
@@ -418,7 +419,7 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 		ag := harness.HeadlessFor("agy")
 
 		// Built-in AllowedTools do not alter prompt tool prefix on Claude, Codex, or agy.
-		builtinOnly := harness.HeadlessToolPolicy{AllowedTools: []string{"Bash(git *)"}}
+		builtinOnly := harness.ToolPolicy{AllowedTools: []string{"Bash(git *)"}}
 		for _, h := range []harness.Headless{cl, cx, ag} {
 			if got := h.ToolPrefixKey(builtinOnly); got != "" {
 				t.Errorf("ToolPrefixKey(builtin AllowedTools) = %q, want empty", got)
@@ -426,7 +427,7 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 		}
 
 		// Built-in DisallowedTools alter Claude and agy, but NOT Codex (Codex ignores built-in tool rules).
-		builtinDeny := harness.HeadlessToolPolicy{DisallowedTools: []string{"WebFetch"}}
+		builtinDeny := harness.ToolPolicy{DisallowedTools: []string{"WebFetch"}}
 		if cl.ToolPrefixKey(builtinDeny) == "" || ag.ToolPrefixKey(builtinDeny) == "" {
 			t.Error("Claude and agy must include DisallowedTools in ToolPrefixKey")
 		}
@@ -435,9 +436,8 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 		}
 
 		// MCP-scoped AllowedTools and DisallowedTools alter Codex's prompt tool prefix.
-		mcpRules := harness.HeadlessToolPolicy{
-			NoMCP:           true,
-			MCPConfig:       "/etc/mcp.json",
+		mcpRules := harness.ToolPolicy{
+			MCP:             harness.MCPPolicy{Mode: harness.MCPOnly, Config: "/etc/mcp.json"},
 			AllowedTools:    []string{"mcp__github__get_issue"},
 			DisallowedTools: []string{"mcp__herdr__*"},
 		}
@@ -446,26 +446,28 @@ func TestCodexMCPDiscoveryCachingAndLaunchTranslation(t *testing.T) {
 			!strings.Contains(cxKey, "allowed-tools=") || !strings.Contains(cxKey, "disallowed-tools=") {
 			t.Fatalf("Codex ToolPrefixKey(mcpRules) = %q", cxKey)
 		}
-		// agy ignores NoMCP and MCPConfig in ToolPrefixKey because agy CLI has neither flag.
-		if got := ag.ToolPrefixKey(harness.HeadlessToolPolicy{NoMCP: true, MCPConfig: "/etc/mcp.json"}); got != "" {
-			t.Errorf("agy ToolPrefixKey(NoMCP+MCPConfig) = %q, want empty", got)
+		// agy ignores MCP in ToolPrefixKey because agy CLI has neither flag.
+		if got := ag.ToolPrefixKey(harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPOnly, Config: "/etc/mcp.json"}}); got != "" {
+			t.Errorf("agy ToolPrefixKey(MCPOnly) = %q, want empty", got)
 		}
 
-		// Codex includes DisabledSkillPaths in ToolPrefixKey and ignores BuiltinTools / NoSkills.
-		if got := cx.ToolPrefixKey(harness.HeadlessToolPolicy{BuiltinTools: []string{"Read"}, NoSkills: true}); got != "" {
-			t.Errorf("Codex ToolPrefixKey(BuiltinTools+NoSkills) = %q, want empty", got)
+		// Codex includes DisabledSkillPaths in ToolPrefixKey and ignores BuiltinTools / SkillsNone.
+		if got := cx.ToolPrefixKey(harness.ToolPolicy{BuiltinTools: []string{"Read"}, Skills: harness.SkillPolicy{Mode: harness.SkillsNone}}); got != "" {
+			t.Errorf("Codex ToolPrefixKey(BuiltinTools+SkillsNone) = %q, want empty", got)
 		}
-		cxSkillKey := cx.ToolPrefixKey(harness.HeadlessToolPolicy{DisabledSkillPaths: []string{"/ws/b/SKILL.md", "/ws/a/SKILL.md"}})
+		cxSkillKey := cx.ToolPrefixKey(harness.ToolPolicy{Skills: harness.SkillPolicy{Mode: harness.SkillsDisable, DisablePaths: []string{"/ws/b/SKILL.md", "/ws/a/SKILL.md"}}})
 		if !strings.Contains(cxSkillKey, `disable-skills=["/ws/a/SKILL.md","/ws/b/SKILL.md"]`) {
 			t.Errorf("Codex ToolPrefixKey(DisabledSkillPaths) = %q", cxSkillKey)
 		}
 	})
 
-	t.Run("Codex BuiltinTools and NoSkills report UnsupportedOption", func(t *testing.T) {
+	t.Run("Codex BuiltinTools and SkillsNone report UnsupportedOption", func(t *testing.T) {
 		plan, err := cx.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
-			StateDir:     "/s",
-			BuiltinTools: []string{"Read", "Grep"},
-			NoSkills:     true,
+			StateDir: "/s",
+			Tools: harness.ToolPolicy{
+				BuiltinTools: []string{"Read", "Grep"},
+				Skills:       harness.SkillPolicy{Mode: harness.SkillsNone},
+			},
 		})
 		if err != nil {
 			t.Fatalf("BuildLaunch: %v", err)

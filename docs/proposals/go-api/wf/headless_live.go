@@ -27,7 +27,7 @@ func (c *cycle) allowEarlySettle(in *instance, target string) bool {
 		return false
 	}
 	hl := harness.HeadlessFor(target)
-	if hl == nil || !hl.Capabilities().EarlySettle.Supported() {
+	if hl == nil || !hl.Spec().Capabilities.EarlySettle.Supported() {
 		return false
 	}
 	if c.headless().customCmd(target) != nil {
