@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.39.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.39.0`. GitHub installs use `plugin-v0.39.0`.
+
+### What changed
+
+- Unified MCP and skill policies across the Go API, CLI, and run profiles. A state or role can explicitly restore the harness defaults after a run-wide restriction.
+- Headless adapters declare one specification for capabilities, environment, accounting, effort, and prompt delivery. Launch plans distinguish fresh, fork, bridge seed, and resume, with validation before dispatch. Codex stream reading owns rollout enrichment.
+- The engine reads earlier tool-policy journal records and rebuilds SQLite fold caches at version 14.
+
+### Upgrading
+
+- Replace `wf.NoMCP()` with `wf.MCPNone()` and `wf.MCPConfig(path)` with `wf.MCPAdd(path)` or `wf.MCPOnly(path)` when suppressing the login home's servers. Use `wf.SkillsNone()` for the previous `wf.NoSkills()` and `wf.DisableSkills(paths...)` for individual skills.
+- Move launch flags to `--headless-mcp` and `--headless-skills`, or their `--headless-role-*` forms. The new options accept `default`, `none`, and the applicable `only:<path>`, `add:<path>`, or `disable:<path>` mode.
+- In `profiles.toml`, use `mcp` and `skills` and move per-role options into `[profiles.<name>.headless.roles.<role>]`. See the [profile and launch reference](docs/proposals/go-api/COORDINATOR.md#4a-units-on-another-harness-spawn).
+- Go consumers that construct headless launches now put tool settings in `HeadlessConfig.Tools` or `HeadlessSpawn.Tools`. Custom adapters implement `Spec()` and `ReadStream(StreamReadContext, stdout)` and use the explicit launch mode and parent session.
+
 ## v0.38.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
