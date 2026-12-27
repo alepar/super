@@ -946,6 +946,10 @@ func (pi) EndVerdict(transcript string) EndVerdict {
 // every other stop may be followed by a retry or a compaction (EndVerdict).
 func (pi) Ended(transcript string) bool { return pi{}.EndVerdict(transcript) == EndYes }
 
+func (pi) TurnActivity(transcript string) TurnActivity {
+	return piTranscriptActivity(transcript)
+}
+
 // ChildLive: whether the child's launched pi process is still running on
 // this host: a process carrying the child's marker (piChildMarker) in its
 // environment that is that pi itself (piChildLive). A process the child

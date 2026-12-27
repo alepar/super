@@ -421,7 +421,7 @@ func (h *drv) pump(session string, dead ...string) {
 		// A lease that ran out asks the coordinator; the pump's children
 		// are gone, so it answers died.
 		for _, u := range st.Units {
-			if u.State == "stalled" {
+			if u.State == "stalled" || u.State == "quiet" {
 				h.must(h.e.Heartbeat(h.id, wf.HeartbeatTarget{Name: u.Name}, false))
 			}
 		}

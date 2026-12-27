@@ -97,6 +97,7 @@ func TestReservedGateCoordinatorRepeatsWholeHumanHandoff(t *testing.T) {
 		result.More = 3
 		result.Blocked = &BlockedView{State: "unrelated", Reason: "must not leak"}
 		result.Stalled = []StalledView{{Name: "unrelated"}}
+		result.Quiet = []StalledView{{Name: "unrelated-quiet"}}
 		got := RenderNext(result, "codex", func(string, ...string) string { return "unexpected extra command" })
 		if got != want {
 			t.Fatalf("whole output:\n%s\nwant:\n%s", got, want)

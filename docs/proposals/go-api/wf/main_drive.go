@@ -684,7 +684,7 @@ func RenderDriveStatus(rs RunStatus, read func(UnitStatus) harness.HeadlessReadi
 	var b strings.Builder
 	for _, u := range rs.Units {
 		switch u.State {
-		case UnitHanded.String(), UnitStarted.String(), UnitRunning.String(), UnitStalled.String():
+		case UnitHanded.String(), UnitStarted.String(), UnitRunning.String(), UnitQuiet.String(), UnitStalled.String():
 		default:
 			continue
 		}

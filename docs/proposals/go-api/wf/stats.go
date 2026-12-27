@@ -156,10 +156,11 @@ func (s *classStats) Duration(class string) (time.Duration, bool) {
 }
 
 // StallThreshold is the default stall threshold of class: 3x its duration
-// EWMA, else StallDefault.
+// EWMA, floored at StallDefault so fast prior completions never drop the
+// model-turn stall threshold below StallDefault.
 func (s *classStats) StallThreshold(class string) time.Duration {
 	if d, ok := s.Duration(class); ok {
-		return 3 * d
+		return max(3*d, s.cfg.StallDefault)
 	}
 	return s.cfg.StallDefault
 }

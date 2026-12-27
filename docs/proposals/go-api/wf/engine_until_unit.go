@@ -170,7 +170,7 @@ func (c *cycle) untilUnitStatus() UntilUnitStatus {
 		}
 		if rec.Kind == JournalHeartbeat {
 			var heartbeat HeartbeatData
-			if json.Unmarshal(rec.Data, &heartbeat) == nil && heartbeat.Status == "stalled" {
+			if json.Unmarshal(rec.Data, &heartbeat) == nil && (heartbeat.Status == "stalled" || heartbeat.Status == "quiet") {
 				result.Settled, result.Class = true, Blocked
 			}
 		}

@@ -228,6 +228,8 @@ type Engine struct {
 	// skipForkSessionVerify is set only by tests (SkipForkSessionVerify) for
 	// in-memory HeadlessProcess doubles that write no CLI session files.
 	skipForkSessionVerify bool
+	// customMtime records whether the caller injected EngineOptions.TranscriptMtime.
+	customMtime bool
 
 	j    Journal
 	reg  *Adapters
@@ -242,6 +244,7 @@ type Engine struct {
 	verbChecked      map[string]bool             // ChildVerbCheck: the checks that passed in this process
 	endChecked       map[string]time.Time        // loseEndedChildren: each transcript's mtime when last read for its end marker
 	endPending       map[string]endPend          // loseEndedChildren: the transcripts that read EndIfSettled, by path
+	activityCache    map[string]activityEntry    // livenessOf: cached TurnActivity by (path, mtime, size)
 	originWorkspaces map[RunID]string            // on-disk origin workspace per loaded run
 
 	// afterAppend, when set by a test, sees every record the cycle appends.
@@ -291,6 +294,7 @@ func NewEngine(j Journal, reg *Adapters, opts EngineOptions) Executor {
 	if opts.StallDefault == 0 {
 		opts.StallDefault = 20 * time.Minute
 	}
+	customMtime := opts.TranscriptMtime != nil
 	if opts.TranscriptMtime == nil {
 		opts.TranscriptMtime = func(path string) (time.Time, error) {
 			fi, err := os.Stat(path)
@@ -347,7 +351,7 @@ func NewEngine(j Journal, reg *Adapters, opts EngineOptions) Executor {
 		}
 		j = &rootedJournal{Journal: j, workspace: opts.Workspace, state: opts.StateRoot, active: map[RunID]PathRoots{}}
 	}
-	e := &Engine{j: j, opts: opts, defs: map[string]*Def{}}
+	e := &Engine{j: j, opts: opts, defs: map[string]*Def{}, customMtime: customMtime}
 	e.reg = reg.withRuntime(engineRuntime{e})
 	for _, d := range opts.Defs {
 		e.defs[d.name] = d
@@ -444,9 +448,9 @@ type cycle struct {
 	// (unstartedCause); next's wait schedules every deadline after it.
 	handAt time.Time
 
-	// unstatable names the units whose transcript could not be statted this
-	// cycle (an error other than not-exist): they have no stall deadline.
-	unstatable map[string]bool
+	// liveness holds each claimed unit's sampled stream/transcript liveness
+	// and turn activity for this cycle, lazily populated by livenessOf.
+	liveness map[string]unitLiveness
 
 	// captured is this cycle's last world capture while nothing has changed
 	// the world since it (worldUnchanged): a later checkpoint of the cycle
@@ -2673,7 +2677,7 @@ func (c *cycle) reloadWith(pre *prefolded, recs []JournalRecord) error {
 	c.usageDirty, c.usageFullDirty, c.dirtyUsageUnits, c.usageCleanFrom = false, false, nil, 0
 	c.issuing = nil
 	c.polled, c.transient, c.detached = nil, nil, nil
-	c.requeried, c.unstatable, c.turnWaitingMaps = nil, nil, nil
+	c.requeried, c.liveness, c.turnWaitingMaps = nil, nil, nil
 	c.captured, c.capturedStamp = nil, ""
 	c.stats, c.statsAt = nil, 0
 	c.docsMu.Lock()

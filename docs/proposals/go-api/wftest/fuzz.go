@@ -1444,11 +1444,16 @@ func (f *fuzzRun) readPromptBody(name, transcript string) error {
 		if err != nil {
 			return err
 		}
+		resultLine, err := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "toolu_fuzz", "content": "prompt read"}}}})
+		if err != nil {
+			return err
+		}
 		file, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			return err
 		}
-		_, err = file.Write(append(line, '\n'))
+		_, err = file.Write(append(append(line, '\n'), append(resultLine, '\n')...))
 		if closeErr := file.Close(); err == nil {
 			err = closeErr
 		}

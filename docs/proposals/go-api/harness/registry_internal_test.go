@@ -220,10 +220,11 @@ func (fakeHeadlessImpl) DriveLaunch(context.Context, HeadlessDriveIO) error {
 func (fakeHeadlessImpl) ReadStream(StreamReadContext, string) HeadlessReading {
 	return HeadlessReading{}
 }
-func (fakeHeadlessImpl) ReadTail(string) HeadlessReading { return HeadlessReading{} }
-func (fakeHeadlessImpl) ReadInit(string) HeadlessInit    { return HeadlessInit{} }
-func (fakeHeadlessImpl) Fork() Forker                    { return nil }
-func (fakeHeadlessImpl) Resume() Resumer                 { return nil }
+func (fakeHeadlessImpl) ReadTail(string) HeadlessReading  { return HeadlessReading{} }
+func (fakeHeadlessImpl) ReadInit(string) HeadlessInit     { return HeadlessInit{} }
+func (fakeHeadlessImpl) ReadActivity(string) TurnActivity { return ActivityUnknown }
+func (fakeHeadlessImpl) Fork() Forker                     { return nil }
+func (fakeHeadlessImpl) Resume() Resumer                  { return nil }
 
 type fakeHeadlessAdapter struct{ fakeAdapter }
 

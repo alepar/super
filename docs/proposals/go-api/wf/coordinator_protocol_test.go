@@ -166,9 +166,9 @@ func TestNewSessionKeepsLiveChildrenUntilTheyGoQuiet(t *testing.T) {
 	if again := handOutAsH(t, h, run, 1, "new", "remote"); len(again) != 0 || len(h.kind(run, wf.JournalDegraded)) != 0 {
 		t.Fatalf("the quiet child of the old session was swept on elapsed time: %+v", again)
 	}
-	h.now = h.now.Add(10 * time.Minute) // past the 30m lease: asked
-	if again := handOutAsH(t, h, run, 1, "new", "remote"); len(again) != 0 || countStatus(heartbeats(t, h, run), "stalled") != 1 {
-		t.Fatalf("past the lease: offered %+v, stalled %d; want the question", again, countStatus(heartbeats(t, h, run), "stalled"))
+	h.now = h.now.Add(10 * time.Minute) // past the 30m lease: asked (as quiet, not stalled)
+	if again := handOutAsH(t, h, run, 1, "new", "remote"); len(again) != 0 || countStatus(heartbeats(t, h, run), "quiet") != 1 || countStatus(heartbeats(t, h, run), "stalled") != 0 {
+		t.Fatalf("past the lease: offered %+v, quiet %d, stalled %d; want one quiet question", again, countStatus(heartbeats(t, h, run), "quiet"), countStatus(heartbeats(t, h, run), "stalled"))
 	}
 	if err := h.e.(*wf.Engine).HeartbeatAs(run, wf.HeartbeatTarget{Name: ins[0].Name}, false, wf.Coordinator{Harness: "remote", Session: "new"}); err != nil {
 		t.Fatal(err)

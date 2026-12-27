@@ -1954,13 +1954,14 @@ type PromptFetchedData struct {
 }
 
 // HeartbeatData is the payload of heartbeat: active (the subagent is working,
-// Expires renews the lease; By "transcript" stamps a transcript write), stalled
-// (the engine saw no transcript write past the class threshold), asked (a
-// blocking next put the stall question to the coordinator: the clock of its
+// Expires renews the lease; By "transcript" or "stream" stamps a file write),
+// stalled (the engine saw a model turn go quiet past the class threshold),
+// quiet (an unobservable unit passed its lease without a sign of life), asked
+// (a blocking next put the check question to the coordinator: the clock of its
 // rechecks) or died, and who reported it.
 type HeartbeatData struct {
 	Name    string
-	Status  string    // "active", "stalled", "asked" or "died"
+	Status  string    // "active", "stalled", "quiet", "asked" or "died"
 	By      string    `json:",omitempty"`
 	Expires time.Time `json:",omitzero"`
 	// Written is the transcript write a by-transcript heartbeat reports; zero

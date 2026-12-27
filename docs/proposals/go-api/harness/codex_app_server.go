@@ -43,6 +43,11 @@ const (
 // (a var: a test seam).
 var codexEarlySettleTimeout = 5 * time.Second
 
+// codexDeltaTouchInterval debounces mtime touches on the stream file when
+// model streaming deltas arrive without emitting a normalized JSONL event
+// (a var: a test seam).
+var codexDeltaTouchInterval = 5 * time.Second
+
 type codexAppServerProbeKey struct {
 	bin   string
 	mtime int64
@@ -697,8 +702,29 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 		_, err = w.Write(b)
 		return err
 	}
+	var streamFilePath string
+	if named, ok := dio.StreamOut.(interface{ Name() string }); ok {
+		streamFilePath = named.Name()
+	}
+	var lastStreamTouch time.Time
+	touchStream := func() {
+		if streamFilePath == "" {
+			return
+		}
+		now := time.Now()
+		if !lastStreamTouch.IsZero() && now.Sub(lastStreamTouch) < codexDeltaTouchInterval {
+			return
+		}
+		if os.Chtimes(streamFilePath, now, now) == nil {
+			lastStreamTouch = now
+		}
+	}
 	emitEvent := func(v any) error {
-		return writeJSONLine(dio.StreamOut, v)
+		err := writeJSONLine(dio.StreamOut, v)
+		if err == nil {
+			lastStreamTouch = time.Now()
+		}
+		return err
 	}
 	emitErrorEvent := func(msg, code string) {
 		_ = emitEvent(struct {
@@ -1011,6 +1037,14 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			lastFatalErrMsg = p.Error.Message
 			lastFatalErrCode = code
 			emitErrorEvent(p.Error.Message, code)
+		case "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/plan/delta":
+			var p struct {
+				ThreadID string `json:"threadId"`
+				TurnID   string `json:"turnId"`
+			}
+			if json.Unmarshal(params, &p) == nil && acceptTurnNotification(p.ThreadID, p.TurnID) {
+				touchStream()
+			}
 		case "turn/completed":
 			var p struct {
 				ThreadID string `json:"threadId"`

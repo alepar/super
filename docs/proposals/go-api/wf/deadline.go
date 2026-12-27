@@ -164,20 +164,22 @@ func (c *cycle) instanceDeadlines(in *instance, now time.Time) []deadline {
 				}
 			}
 		} else {
-			// A stalled unit has no lease deadline: its lease expiry was a stall
-			// report, the coordinator's question (leaseExpired), and listing it
-			// again would be due on every drive. A heartbeat active (or a write
-			// to a watched transcript) answers it and renews the lease.
-			if u.State.claimed() && u.State != UnitStalled {
+			// A stalled or quiet unit has no lease deadline: its lease expiry
+			// already raised the coordinator check question (leaseExpired), and
+			// listing it again would be due on every drive. A unit demonstrably
+			// executing a tool call (suppressesStall) has neither a lease nor a
+			// stall deadline while the tool runs.
+			lv := c.livenessOf(in)
+			if u.State.claimed() && !u.State.needsCheck() && !lv.suppressesStall() {
 				switch {
 				case !u.LeaseExpires.IsZero():
 					unitDue(deadlineLease, u.LeaseExpires)
-				case c.implicitLease(u):
+				case c.implicitLease(in):
 					unitDue(deadlineLease, u.liveAt().Add(c.leaseLength(in)))
 				}
 			}
-			if u.State == UnitRunning && !u.FetchedAt.IsZero() && c.watched(u) {
-				unitDue(deadlineStall, u.lastSign().Add(c.stallThreshold(in)))
+			if u.State == UnitRunning && !u.FetchedAt.IsZero() && c.watched(in) {
+				unitDue(deadlineStall, u.liveAt().Add(c.stallThreshold(in)))
 			}
 			if due, ok := c.stallRecheck(in); ok {
 				unitDue(deadlineStallRecheck, due)
@@ -201,7 +203,7 @@ func (c *cycle) instanceDeadlines(in *instance, now time.Time) []deadline {
 					// a blocking next wakes for it.
 					unitDue(deadlineHandOut, u.HandedAt.Add(c.e.opts.UnstartedGrace))
 				}
-			case UnitStarted, UnitRunning, UnitStalled:
+			case UnitStarted, UnitRunning, UnitStalled, UnitQuiet:
 				// A prompt fetch is the spawn signal: a fetched unit lives by its
 				// lease (the Map's, else the implicit one), or by its watched
 				// transcript. Only a unit claimed by started and never fetched
@@ -226,15 +228,13 @@ func (c *cycle) instanceDeadlines(in *instance, now time.Time) []deadline {
 	return out
 }
 
-// implicitLease reports whether u, a claimed unit, lives by the implicit lease:
+// implicitLease reports whether in's claimed unit lives by the implicit lease:
 // it fetched its prompt (so it has no spawn window), it has no Map lease and
-// the engine cannot watch a transcript for it. Its lease deadline is
-// leaseLength past its last sign of life (liveAt): then the coordinator is
-// asked whether its child still runs (leaseExpired), and a started, a
-// heartbeat, a re-fetch or a validate renews it. FetchedLease is deliberately much longer than
-// SpawnWindow: a slow serial spawner's started routinely trails the child's
-// prompt fetch by minutes, and a drive in between must not lose the unit.
-// Wave claims are the coordinator's own and have none.
-func (c *cycle) implicitLease(u *unit) bool {
-	return !u.FetchedAt.IsZero() && u.LeaseExpires.IsZero() && !u.waveClaim() && !c.watched(u)
+// the engine does not observe an active model turn or tool call for it. Its
+// lease deadline is leaseLength past its last sign of life (liveAt): then the
+// coordinator is asked whether its child still runs (leaseExpired), without
+// labeling it "stalled". Wave claims are the coordinator's own and have none.
+func (c *cycle) implicitLease(in *instance) bool {
+	u := in.Unit
+	return u != nil && !u.FetchedAt.IsZero() && u.LeaseExpires.IsZero() && !u.waveClaim() && !c.watched(in) && !c.livenessOf(in).suppressesStall()
 }

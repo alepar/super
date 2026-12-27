@@ -140,15 +140,15 @@ func (e *Engine) StartedNote(run RunID, name string, cl Claim) (string, error) {
 					// of life: it renews that lease (RestartedAt), even when it
 					// arrives past it, so a late started never loses a fetched
 					// unit. Only a drive's expireTimers does.
-					implicit := c.implicitLease(u)
-					if merged == *u.Claim && !implicit {
+					implicit := c.implicitLease(in)
+					if merged == *u.Claim && (!implicit || !c.now().After(u.liveAt())) {
 						return nil
 					}
 					// Metadata can remove an unmonitored deadline. Settle the
 					// earliest one first, before changing the claim's liveness.
 					now := c.now()
 					d, pending := c.dueFor(in, deadlineSpawn, now)
-					if lease, ok := c.dueFor(in, deadlineLease, now); ok && !implicit && !(u.State == UnitRunning && c.watched(u)) && (!pending || !lease.Due.After(d.Due)) {
+					if lease, ok := c.dueFor(in, deadlineLease, now); ok && !implicit && !(u.State == UnitRunning && c.watched(in)) && (!pending || !lease.Due.After(d.Due)) {
 						d, pending = lease, true
 					}
 					if pending && !now.Before(d.Due) {

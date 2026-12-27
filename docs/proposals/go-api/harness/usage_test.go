@@ -483,6 +483,7 @@ type detailerTestAdapter struct {
 func (d detailerTestAdapter) Transcripts() TranscriptReader               { return d }
 func (detailerTestAdapter) Resolve(string, string, []Want) map[Want]Child { return nil }
 func (detailerTestAdapter) EndVerdict(string) EndVerdict                  { return EndNo }
+func (detailerTestAdapter) TurnActivity(string) TurnActivity              { return ActivityUnknown }
 func (detailerTestAdapter) ChildLive(string) (bool, error)                { return false, nil }
 func (detailerTestAdapter) ReadAny(string, []string) (bool, bool)         { return false, false }
 func (d detailerTestAdapter) Telemetry() Telemetry                        { return d }

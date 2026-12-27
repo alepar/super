@@ -8,7 +8,7 @@ import (
 )
 
 // statusOrder is the order of the per-state counts on the totals line.
-var statusOrder = []UnitState{UnitStalled, UnitRunning, UnitStarted, UnitHanded, UnitHeld, UnitPending, UnitWaiting,
+var statusOrder = []UnitState{UnitStalled, UnitQuiet, UnitRunning, UnitStarted, UnitHanded, UnitHeld, UnitPending, UnitWaiting,
 	UnitDone, UnitFailed, UnitLost, UnitWithdrawn}
 
 // RenderStatus is the default `wf status` view: one line per subagent unit, in
@@ -241,7 +241,7 @@ func statCell(u UnitStatus) string {
 			return fmtMS(u.Elapsed) + "  over " + fmtMS(-u.Remaining)
 		}
 		return fmtMS(u.Elapsed) + "  eta ~" + fmtMS(u.Remaining)
-	case UnitStalled.String():
+	case UnitStalled.String(), UnitQuiet.String():
 		return fmtMS(u.Elapsed) + "  quiet " + fmtMS(u.Quiet)
 	case UnitHanded.String():
 		return fmtMS(u.Elapsed) + "  window " + fmtWindow(u.Window)

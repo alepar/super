@@ -92,13 +92,18 @@ func TestDeadlinesListUnitWindows(t *testing.T) {
 
 	// Late attachment retains the first start and lease; replay begins watching
 	// the transcript without extending either timestamp.
-	r.must(JournalAttemptStarted, AttemptStartedData{Name: name, Transcript: "/t", Expires: unitT0.Add(time.Hour)})
+	trPath := t.TempDir() + "/child.jsonl"
+	if err := os.WriteFile(trPath, []byte(`{"type":"user","message":{"role":"user","content":"go"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.must(JournalAttemptStarted, AttemptStartedData{Name: name, Harness: "claude", Transcript: trPath, Expires: unitT0.Add(time.Hour)})
+	restarted := r.recs[len(r.recs)-1].At
 	c = dlCycle(t, r.recs, r.def)
 	wantDeadlines(t, c.deadlines(unitT0),
 		deadline{Kind: deadlineLease, Unit: name, Due: unitT0.Add(45 * time.Minute)},
-		deadline{Kind: deadlineStall, Unit: name, Due: started.Add(c.stallThreshold(c.st.insts[""]))})
+		deadline{Kind: deadlineStall, Unit: name, Due: restarted.Add(c.stallThreshold(c.st.insts[""]))})
 	u := c.st.insts[""].Unit
-	if !u.StartedAt.Equal(started) || u.Claim.Agent != "ag" || u.Claim.Transcript != "/t" {
+	if !u.StartedAt.Equal(started) || u.Claim.Agent != "ag" || u.Claim.Transcript != trPath {
 		t.Fatalf("replayed attachment changed start or ownership: %+v", u)
 	}
 }

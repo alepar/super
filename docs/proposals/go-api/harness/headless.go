@@ -424,6 +424,7 @@ type Headless interface {
 	ReadStream(ctx StreamReadContext, stdout string) HeadlessReading
 	ReadTail(stdout string) HeadlessReading
 	ReadInit(stdout string) HeadlessInit
+	ReadActivity(stdout string) TurnActivity
 
 	Fork() Forker    // nil when session forking is unsupported
 	Resume() Resumer // nil when in-place session resume is unsupported
@@ -895,8 +896,11 @@ func (codexHeadless) ReadStream(ctx StreamReadContext, stdout string) HeadlessRe
 }
 func (codexHeadless) ReadTail(stdout string) HeadlessReading { return codexHeadlessReadTail(stdout) }
 func (codexHeadless) ReadInit(stdout string) HeadlessInit    { return codexHeadlessReadInit(stdout) }
-func (codexHeadless) Fork() Forker                           { return codexForker{} }
-func (codexHeadless) Resume() Resumer                        { return codexResumer{} }
+func (codexHeadless) ReadActivity(stdout string) TurnActivity {
+	return codexHeadlessReadActivity(stdout)
+}
+func (codexHeadless) Fork() Forker    { return codexForker{} }
+func (codexHeadless) Resume() Resumer { return codexResumer{} }
 
 // --- Claude Headless implementation ---
 
@@ -1193,8 +1197,11 @@ func (claudeHeadless) ReadStream(_ StreamReadContext, stdout string) HeadlessRea
 }
 func (claudeHeadless) ReadTail(stdout string) HeadlessReading { return claudeHeadlessReadTail(stdout) }
 func (claudeHeadless) ReadInit(stdout string) HeadlessInit    { return claudeHeadlessReadInit(stdout) }
-func (claudeHeadless) Fork() Forker                           { return claudeForker{} }
-func (claudeHeadless) Resume() Resumer                        { return claudeResumer{} }
+func (claudeHeadless) ReadActivity(stdout string) TurnActivity {
+	return claudeHeadlessReadActivity(stdout)
+}
+func (claudeHeadless) Fork() Forker    { return claudeForker{} }
+func (claudeHeadless) Resume() Resumer { return claudeResumer{} }
 
 var _ = []Headless{claudeHeadless{}, codexHeadless{}, agyHeadless{}}
 

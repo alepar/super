@@ -118,7 +118,7 @@ func TestEveryNextResultHasOneStatus(t *testing.T) {
 				ins = append(ins, p)
 			}
 		}
-		for bits := range 32 {
+		for bits := range 64 {
 			r := NextResult{Instructions: ins, Timeout: bits&1 != 0, Freed: bits&2 != 0, childRunning: bits&4 != 0}
 			if bits&8 != 0 {
 				r.Blocked = &BlockedView{State: "s", Reason: "r"}
@@ -126,11 +126,14 @@ func TestEveryNextResultHasOneStatus(t *testing.T) {
 			if bits&16 != 0 {
 				r.Stalled = []StalledView{{Name: "a#1"}}
 			}
+			if bits&32 != 0 {
+				r.Quiet = []StalledView{{Name: "q#1"}}
+			}
 			status := r.Status()
 			if !slices.Contains(NextStatuses, status) {
 				t.Fatalf("mask %b bits %b: status %q is outside the set", mask, bits, status)
 			}
-			want := !r.childRunning && r.Blocked == nil && len(r.Stalled) == 0
+			want := !r.childRunning && r.Blocked == nil && len(r.Stalled) == 0 && len(r.Quiet) == 0
 			for _, in := range ins {
 				switch in.Kind {
 				case InstructionHumanGate, InstructionManualVerification, InstructionEnded, InstructionStopped, InstructionWaiting:
@@ -204,7 +207,7 @@ func TestTurnSentencesHaveOneCopy(t *testing.T) {
 	sentences := []string{NextNothing, NextFreed, NextMore, NextDriveReminder, NextWaitAgain, NextTurnRule, NextStopContinue,
 		NextHandoffReceipt, nextForkSettledText, nextHeldApprovalText, "run next again, and next waits for a sign of life"}
 	for _, s := range NextStatuses {
-		if text := nextRules[s].Text; text != "" && s != NextStatusStalled {
+		if text := nextRules[s].Text; text != "" && s != NextStatusStalled && s != NextStatusQuiet {
 			sentences = append(sentences, text)
 		}
 	}

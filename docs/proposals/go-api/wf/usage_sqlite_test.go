@@ -5019,7 +5019,10 @@ func (freshPathCoordTestAdapter) Resolve(string, string, []harness.Want) map[har
 	return nil
 }
 func (freshPathCoordTestAdapter) EndVerdict(string) harness.EndVerdict { return harness.EndNo }
-func (freshPathCoordTestAdapter) ChildLive(string) (bool, error)       { return false, nil }
+func (freshPathCoordTestAdapter) TurnActivity(string) harness.TurnActivity {
+	return harness.ActivityUnknown
+}
+func (freshPathCoordTestAdapter) ChildLive(string) (bool, error) { return false, nil }
 func (freshPathCoordTestAdapter) ReadAny(string, []string) (bool, bool) {
 	return false, false
 }

@@ -480,6 +480,10 @@ func (a agy) EndVerdict(transcript string) EndVerdict {
 	return EndNo
 }
 
+func (agy) TurnActivity(transcript string) TurnActivity {
+	return agyTranscriptActivity(transcript)
+}
+
 func (agy) ChildLive(string) (bool, error) { return false, nil }
 
 func (a agy) Telemetry() Telemetry { return a }

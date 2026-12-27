@@ -524,6 +524,7 @@ func nextLineHeads(t *testing.T) []string {
 		{Instructions: ins[:1]},
 		{Blocked: &wf.BlockedView{State: "<state>", Reason: "r"}},
 		{Stalled: []wf.StalledView{{Name: "<name>"}}},
+		{Quiet: []wf.StalledView{{Name: "<name>"}}},
 		{Timeout: true},
 	} {
 		inBrief := false

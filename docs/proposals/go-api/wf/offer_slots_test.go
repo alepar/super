@@ -253,7 +253,7 @@ func TestFullCapAsksAboutExpiredChildren(t *testing.T) {
 		fetchAs(t, h, run, in, codexChild("boss", "kid-"+in.Name))
 	}
 	h.now = h.now.Add(21 * time.Minute) // past the stall default, inside the 30m lease
-	if res, err := e.NextWait(run, wf.NextAuto, co, 20*time.Millisecond); err != nil || !res.Timeout || len(res.Stalled) != 0 {
+	if res, err := e.NextWait(run, wf.NextAuto, co, 20*time.Millisecond); err != nil || !res.Timeout || len(res.Stalled) != 0 || len(res.Quiet) != 0 {
 		t.Fatalf("inside the lease next = %+v, %v; want nothing yet", res, err)
 	}
 	h.now = h.now.Add(10 * time.Minute) // past the lease
@@ -261,8 +261,8 @@ func TestFullCapAsksAboutExpiredChildren(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Timeout || len(res.Stalled) != 2 || len(agentsOf(res.Instructions)) != 0 {
-		t.Fatalf("expired children with the cap full = %+v; want both asked about, nothing offered", res)
+	if res.Timeout || len(res.Stalled) != 0 || len(res.Quiet) != 2 || res.Status() != wf.NextStatusQuiet || len(agentsOf(res.Instructions)) != 0 {
+		t.Fatalf("expired children with the cap full = %+v (status %q); want both asked as quiet, nothing stalled or offered", res, res.Status())
 	}
 	out := wf.RenderNext(res, "codex", func(v string, a ...string) string { return v + " " + strings.Join(a, " ") })
 	for _, in := range two {
@@ -298,8 +298,8 @@ func TestLeaseExpiryAsksInsteadOfFreeingACap(t *testing.T) {
 	for _, later := range []time.Duration{31 * time.Minute, 3 * time.Hour} {
 		h.now = h.now.Add(later)
 		res, err = e.NextWait(run, wf.NextAuto, co, time.Second)
-		if err != nil || len(agentsOf(res.Instructions)) != 0 || len(res.Stalled) != 2 {
-			t.Fatalf("next %v past the lease = %+v, %v; want both asked about, no place freed", later, res, err)
+		if err != nil || len(agentsOf(res.Instructions)) != 0 || len(res.Stalled) != 0 || len(res.Quiet) != 2 || res.Status() != wf.NextStatusQuiet {
+			t.Fatalf("next %v past the lease = %+v (status %q), %v; want both asked as quiet, no place freed", later, res, res.Status(), err)
 		}
 	}
 	if lost := lostRecords(t, h, run); len(lost) != 0 {
@@ -334,8 +334,8 @@ func TestReplacementCoordinatorIsAskedNotOrphaning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Stalled) != 1 || res.Stalled[0].Name != a[0].Name || res.Stalled[0].Claim != claimToken(t, a[0]) {
-		t.Fatalf("stalled = %+v, want %s asked about by its child's claim", res.Stalled, a[0].Name)
+	if len(res.Stalled) != 0 || len(res.Quiet) != 1 || res.Status() != wf.NextStatusQuiet || res.Quiet[0].Name != a[0].Name || res.Quiet[0].Claim != claimToken(t, a[0]) {
+		t.Fatalf("quiet = %+v, stalled = %+v (status %q); want %s asked about as quiet by its child's claim", res.Quiet, res.Stalled, res.Status(), a[0].Name)
 	}
 	if lost := lostRecords(t, h, run); len(lost) != 0 {
 		t.Fatalf("lost before an answer: %+v", lost)
@@ -367,7 +367,7 @@ func TestZeroDurationClassIsNoZeroThreshold(t *testing.T) {
 		}
 	}
 	res, err := e.NextWait(run, wf.NextAuto, co, 20*time.Millisecond)
-	if err != nil || !res.Timeout || len(res.Stalled) != 0 {
+	if err != nil || !res.Timeout || len(res.Stalled) != 0 || len(res.Quiet) != 0 {
 		t.Fatalf("a just-fetched child after a zero-duration sample = %+v, %v; want nothing yet", res, err)
 	}
 }

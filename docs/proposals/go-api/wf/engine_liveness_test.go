@@ -75,16 +75,20 @@ func heartbeats(t *testing.T, h *harness, run wf.RunID) []wf.HeartbeatData {
 	return out
 }
 
-// askedThenDied checks that a passed lease asked the coordinator about name
-// (one stalled heartbeat, no loss), answers heartbeat died and returns the
-// losses after the answer.
+// askedThenDied checks that a passed lease on an unobservable unit asked the
+// coordinator about name (one quiet heartbeat, no stall label, no loss),
+// answers heartbeat died and returns the losses after the answer.
 func askedThenDied(t *testing.T, h *harness, run wf.RunID, name string) []wf.AttemptLostData {
 	t.Helper()
 	if lost := lostRecords(t, h, run); len(lost) != 0 {
 		t.Fatalf("lease expiry lost %+v, want the coordinator asked", lost)
 	}
-	if n := countStatus(heartbeats(t, h, run), "stalled"); n != 1 {
-		t.Fatalf("stalled heartbeats = %d, want the one question: %+v", n, heartbeats(t, h, run))
+	hbs := heartbeats(t, h, run)
+	if n := countStatus(hbs, "quiet"); n != 1 {
+		t.Fatalf("quiet heartbeats = %d, want the one question: %+v", n, hbs)
+	}
+	if n := countStatus(hbs, "stalled"); n != 0 {
+		t.Fatalf("stalled heartbeats = %d, want 0 for an unobservable unit: %+v", n, hbs)
 	}
 	if err := h.e.Heartbeat(run, wf.HeartbeatTarget{Name: name}, false); err != nil {
 		t.Fatalf("heartbeat died %s: %v", name, err)
@@ -386,8 +390,8 @@ func TestStartedTranscriptAttachmentLeaseBoundary(t *testing.T) {
 						if err := h.e.Started(run, original.Name, wf.Claim{Harness: "h"}); err != nil {
 							t.Fatalf("metadata for watched stalled attempt: %v", err)
 						}
-					} else if len(lost) != 0 || countStatus(heartbeats(t, h, run), "stalled") != 1 {
-						t.Fatalf("unmonitored fetched lease must ask, losses=%+v heartbeats=%+v", lost, heartbeats(t, h, run))
+					} else if len(lost) != 0 || countStatus(heartbeats(t, h, run), "quiet") != 1 || countStatus(heartbeats(t, h, run), "stalled") != 0 {
+						t.Fatalf("unmonitored fetched lease must ask as quiet (not stalled), losses=%+v heartbeats=%+v", lost, heartbeats(t, h, run))
 					}
 					return
 				}
@@ -466,7 +470,7 @@ func TestStallFromOldMtime(t *testing.T) {
 	if err := h.e.Started(run, first.Name, claim("a")); err != nil {
 		t.Fatal(err)
 	}
-	h.now = h.now.Add(2 * time.Minute) // the class learns a 2m attempt
+	h.now = h.now.Add(2 * time.Minute) // a fast 2m attempt stays floored at StallDefault (20m)
 	if _, err := h.e.Failed(run, first.Name, "no"); err != nil {
 		t.Fatal(err)
 	}
@@ -478,16 +482,16 @@ func TestStallFromOldMtime(t *testing.T) {
 	started := h.now
 	lvRunning(t, h, m, run, again[0])
 
-	h.now = started.Add(5 * time.Minute)
-	h.handOut(run, 0)
-	if n := countStatus(heartbeats(t, h, run), "stalled"); n != 0 {
-		t.Fatalf("stalled at 5m with a 6m threshold: %d heartbeats", n)
-	}
-	m.set("/t/a.jsonl", started) // the transcript is 7m old at the next drive
 	h.now = started.Add(7 * time.Minute)
 	h.handOut(run, 0)
+	if n := countStatus(heartbeats(t, h, run), "stalled"); n != 0 {
+		t.Fatalf("stalled at 7m despite 20m StallDefault floor: %d heartbeats", n)
+	}
+	m.set("/t/a.jsonl", started) // the transcript is 21m old at the next drive
+	h.now = started.Add(21 * time.Minute)
+	h.handOut(run, 0)
 	if n := countStatus(heartbeats(t, h, run), "stalled"); n != 1 {
-		t.Fatalf("stalled heartbeats at 7m with a 6m threshold = %d, want 1", n)
+		t.Fatalf("stalled heartbeats at 21m with 20m floor = %d, want 1", n)
 	}
 }
 
@@ -700,12 +704,12 @@ func TestUnstatableTranscriptNeverStalls(t *testing.T) {
 		t.Fatalf("heartbeats for an unstatable transcript = %+v, want none", hbs)
 	}
 	// Past the stall threshold, still nothing; the lease (10m, Map-claimed)
-	// running out is what asks the coordinator.
+	// running out is what asks the coordinator, without calling it "stalled".
 	h.now = h.now.Add(2 * time.Minute)
 	h.handOut(run, 0)
 	hbs := heartbeats(t, h, run)
-	if len(hbs) != 1 || hbs[0].Status != "stalled" || hbs[0].By != "engine" {
-		t.Fatalf("heartbeats = %+v, want the lease's one question", hbs)
+	if len(hbs) != 1 || hbs[0].Status != "quiet" || hbs[0].By != "engine" {
+		t.Fatalf("heartbeats = %+v, want the lease's one quiet question", hbs)
 	}
 	if got := lostRecords(t, h, run); len(got) != 0 {
 		t.Fatalf("losses = %+v, want none before the answer", got)

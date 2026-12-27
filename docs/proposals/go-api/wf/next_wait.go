@@ -33,11 +33,13 @@ func capWait(d time.Duration) time.Duration {
 
 // NextResult is what next <n> --wait returns: the instructions for the
 // coordinator (units to spawn, a gate, the ended, stopped or waiting one),
-// a halt that waits on a human, stalled units, or nothing before the timeout.
+// a halt that waits on a human, stalled units, quiet check-ins for units whose
+// activity phase is unobservable, or nothing before the timeout.
 type NextResult struct {
 	Instructions []Instruction
 	Blocked      *BlockedView
 	Stalled      []StalledView
+	Quiet        []StalledView
 	Timeout      bool
 	// Waited is how long a call that timed out blocked.
 	Waited time.Duration
@@ -181,12 +183,16 @@ func (e *Engine) NextWait(run RunID, n int, co Coordinator, timeout time.Duratio
 			if len(res.Instructions) == 0 && res.Blocked == nil {
 				now := c.now()
 				for _, id := range c.st.order {
-					v, err := c.askStalled(c.st.insts[id], now)
+					v, quiet, err := c.askStalled(c.st.insts[id], now)
 					if err != nil {
 						return err
 					}
 					if v != nil {
-						res.Stalled = append(res.Stalled, *v)
+						if quiet {
+							res.Quiet = append(res.Quiet, *v)
+						} else {
+							res.Stalled = append(res.Stalled, *v)
+						}
 					}
 				}
 			}
@@ -198,7 +204,7 @@ func (e *Engine) NextWait(run RunID, n int, co Coordinator, timeout time.Duratio
 				res.Freed = true
 			}
 			// next 0 asks for no units: one pass, nothing to wait for.
-			done = n == 0 || len(res.Instructions) > 0 || res.Blocked != nil || len(res.Stalled) > 0 || res.Freed
+			done = n == 0 || len(res.Instructions) > 0 || res.Blocked != nil || len(res.Stalled) > 0 || len(res.Quiet) > 0 || res.Freed
 			if done {
 				ended = c.st.ended
 				if c.st.ended && c.st.turn != nil {
@@ -218,6 +224,12 @@ func (e *Engine) NextWait(run RunID, n int, co Coordinator, timeout time.Duratio
 			}
 			if c.hasPendingHeadlessMCPCheck() {
 				due := now.Add(DefaultDrivePoll)
+				if next.IsZero() || due.Before(next) {
+					next = due
+				}
+			}
+			if step := c.toolPollInterval(); step > 0 {
+				due := now.Add(step)
 				if next.IsZero() || due.Before(next) {
 					next = due
 				}
@@ -302,7 +314,7 @@ func (c *cycle) hasRunningChild() bool {
 	for _, id := range c.st.order {
 		in := c.st.insts[id]
 		u := in.Unit
-		if in.Settled || u == nil || !u.State.claimed() || u.State == UnitStalled || u.PendingResume != nil {
+		if in.Settled || u == nil || !u.State.claimed() || u.State.needsCheck() || u.PendingResume != nil {
 			continue
 		}
 		if u.childOwner() == c.caller.Session {
@@ -470,41 +482,56 @@ func RenderNext(r NextResult, harnessName string, l func(verb string, args ...st
 			l("retry", child...), l("retry", append(child, "--stop")...))
 	}
 	for _, s := range r.Stalled {
-		// Observational only (rule 5): no harness check is printed, and a
-		// quiet child may be working inside one long tool call.
-		claim := ""
-		if s.Claim != "" {
-			claim = " (claim " + s.Claim + ")"
-		}
-		recheck := "its next recheck"
-		if !s.Recheck.IsZero() {
-			recheck = "its recheck at " + s.Recheck.UTC().Format(time.RFC3339)
-		}
-		again := fmt.Sprintf(NextStatusStalled.text(), recheck)
-		if s.Unprogressed >= unprogressedAsk {
-			// A child stuck on a prompt its coordinator could not
-			// see kept its lease on bare liveness answers, forever.
-			fmt.Fprintf(&b, "stalled %s: you answered active %d times in a row, and its child%s showed the engine no progress in between. Running alone is not enough now: look in the child's own thread.\n", s.Name, s.Unprogressed, claim)
-			fmt.Fprintf(&b, "  If you saw it work since the last question (new output, a command still running), say what you saw:\n  %s\n", l("heartbeat", "active", s.Name, "--note", "<what you saw>"))
-			fmt.Fprintf(&b, "  If it waits on a pending prompt (an approval or a question), resolve it as your harness allows, then run:\n  %s\n  If it shows an error, or you confirmed it exited without done or failed, run:\n  %s\n  and the unit is offered again.\n",
-				l("heartbeat", "active", s.Name), l("heartbeat", "died", s.Name))
-			// One cannot-tell instruction per round: the first waits for the
-			// recheck, the next is died.
-			if s.Asks > 1 {
-				fmt.Fprintf(&b, "  You could not tell when last asked: if you still cannot tell (you cannot see its thread, or cannot judge it), run:\n  %s\n", l("heartbeat", "died", s.Name))
-			} else {
-				fmt.Fprintf(&b, "  If you cannot see its thread or cannot tell, run neither: %s.\n", again)
-			}
-			continue
-		}
-		fmt.Fprintf(&b, "stalled %s: its child%s has shown the engine no sign of life since %s. Is it still running?\n", s.Name, claim, s.Since.UTC().Format(time.RFC3339))
-		fmt.Fprintf(&b, "  Look with your own harness, without stopping it: a quiet child may be inside one long tool call. If it is still working, run:\n  %s\n  If you confirmed it has exited without done or failed, run:\n  %s\n  If you cannot tell (you cannot see it, or your check failed or was refused), run neither and wait for fresh evidence: %s. Its claim stays pending meanwhile. Not seeing a child does not mean it is gone.\n",
-			l("heartbeat", "active", s.Name), l("heartbeat", "died", s.Name), again)
+		renderStallCheck(&b, s, false, l)
 	}
-	// A stall question asks for a look first: its rule has no reminder,
+	for _, s := range r.Quiet {
+		renderStallCheck(&b, s, true, l)
+	}
+	// A stall or quiet question asks for a look first: its rule has no reminder,
 	// which would send a coordinator that cannot tell straight back to the
 	// same question.
 	return b.String() + r.driveReminder()
+}
+
+func renderStallCheck(b *strings.Builder, s StalledView, quiet bool, l func(verb string, args ...string) string) {
+	claim := ""
+	if s.Claim != "" {
+		claim = " (claim " + s.Claim + ")"
+	}
+	recheck := "its next recheck"
+	if !s.Recheck.IsZero() {
+		recheck = "its recheck at " + s.Recheck.UTC().Format(time.RFC3339)
+	}
+	status := NextStatusStalled
+	label := "stalled"
+	if quiet {
+		status = NextStatusQuiet
+		label = "quiet"
+	}
+	again := fmt.Sprintf(status.text(), recheck)
+	if s.Unprogressed >= unprogressedAsk {
+		// A child stuck on a prompt its coordinator could not
+		// see kept its lease on bare liveness answers, forever.
+		fmt.Fprintf(b, "%s %s: you answered active %d times in a row, and its child%s showed the engine no progress in between. Running alone is not enough now: look in the child's own thread.\n", label, s.Name, s.Unprogressed, claim)
+		fmt.Fprintf(b, "  If you saw it work since the last question (new output, a command still running), say what you saw:\n  %s\n", l("heartbeat", "active", s.Name, "--note", "<what you saw>"))
+		fmt.Fprintf(b, "  If it waits on a pending prompt (an approval or a question), resolve it as your harness allows, then run:\n  %s\n  If it shows an error, or you confirmed it exited without done or failed, run:\n  %s\n  and the unit is offered again.\n",
+			l("heartbeat", "active", s.Name), l("heartbeat", "died", s.Name))
+		// One cannot-tell instruction per round: the first waits for the
+		// recheck, the next is died.
+		if s.Asks > 1 {
+			fmt.Fprintf(b, "  You could not tell when last asked: if you still cannot tell (you cannot see its thread, or cannot judge it), run:\n  %s\n", l("heartbeat", "died", s.Name))
+		} else {
+			fmt.Fprintf(b, "  If you cannot see its thread or cannot tell, run neither: %s.\n", again)
+		}
+		return
+	}
+	if quiet {
+		fmt.Fprintf(b, "quiet %s: its child%s has shown the engine no sign of life since %s (activity phase unknown). Is it still running?\n", s.Name, claim, s.Since.UTC().Format(time.RFC3339))
+	} else {
+		fmt.Fprintf(b, "stalled %s: its child%s has shown the engine no sign of life since %s. Is it still running?\n", s.Name, claim, s.Since.UTC().Format(time.RFC3339))
+	}
+	fmt.Fprintf(b, "  Look with your own harness, without stopping it: a quiet child may be inside one long tool call. If it is still working, run:\n  %s\n  If you confirmed it has exited without done or failed, run:\n  %s\n  If you cannot tell (you cannot see it, or your check failed or was refused), run neither and wait for fresh evidence: %s. Its claim stays pending meanwhile. Not seeing a child does not mean it is gone.\n",
+		l("heartbeat", "active", s.Name), l("heartbeat", "died", s.Name), again)
 }
 
 func indent(s string) string {

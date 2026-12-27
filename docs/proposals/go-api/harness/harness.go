@@ -182,6 +182,7 @@ type CoordinatorSpec struct {
 type TranscriptReader interface {
 	Resolve(root, session string, wants []Want) map[Want]Child
 	EndVerdict(transcript string) EndVerdict
+	TurnActivity(transcript string) TurnActivity
 	ChildLive(child string) (bool, error)
 	ReadAny(transcript string, paths []string) (read, known bool)
 	Telemetry() Telemetry // nil when the harness reads transcripts without token/tail telemetry (hermes)
@@ -589,6 +590,10 @@ func (c claude) EndVerdict(transcript string) EndVerdict {
 	return EndNo
 }
 
+func (claude) TurnActivity(transcript string) TurnActivity {
+	return claudeTranscriptActivity(transcript)
+}
+
 func (claude) ChildLive(string) (bool, error) { return false, nil }
 
 func (claude) Resolve(root, session string, wants []Want) map[Want]Child {
@@ -823,6 +828,10 @@ func (c codex) EndVerdict(transcript string) EndVerdict {
 		return EndYes
 	}
 	return EndNo
+}
+
+func (codex) TurnActivity(transcript string) TurnActivity {
+	return codexTranscriptActivity(transcript)
 }
 
 func (codex) ChildLive(string) (bool, error) { return false, nil }
@@ -1681,6 +1690,10 @@ func (h hermes) EndVerdict(transcript string) EndVerdict {
 		return EndYes
 	}
 	return EndNo
+}
+
+func (hermes) TurnActivity(transcript string) TurnActivity {
+	return hermesTranscriptActivity(transcript)
 }
 
 func (hermes) ChildLive(string) (bool, error) { return false, nil }

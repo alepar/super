@@ -107,10 +107,13 @@ func TestCodexSilentResumeReoffersThroughStall(t *testing.T) {
 		t.Fatalf("restart after resume = %v, want no open recovery offer", err)
 	}
 	// No tool turns, new transcript writes or child calls take place.
+	// Because the transcript still ends at the prior turn's task_complete
+	// (no new model turn observed), lease expiry surfaces as a quiet check
+	// where confirmed death re-offers the unit.
 	now = now.Add(time.Hour)
 	next, err := s.e.NextWait(s.run, 0, s.co, time.Millisecond)
-	if err != nil || len(next.Stalled) != 1 || next.Stalled[0].Name != s.unit.Name {
-		t.Fatalf("next after silence = %+v, %v; want the stalled child", next, err)
+	if err != nil || len(next.Stalled) != 0 || len(next.Quiet) != 1 || next.Quiet[0].Name != s.unit.Name || next.Status() != wf.NextStatusQuiet {
+		t.Fatalf("next after silence = %+v (status %q), %v; want the quiet child", next, next.Status(), err)
 	}
 	if q := wf.RenderNext(next, s.co.Harness, func(verb string, args ...string) string {
 		return strings.Join(append([]string{"wf", verb}, args...), " ")

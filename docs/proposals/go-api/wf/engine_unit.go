@@ -28,6 +28,7 @@ const (
 	UnitWithdrawn
 	UnitWaiting
 	UnitHeld
+	UnitQuiet
 )
 
 var unitStateNames = [...]string{
@@ -42,6 +43,7 @@ var unitStateNames = [...]string{
 	UnitWithdrawn: "withdrawn",
 	UnitWaiting:   "waiting",
 	UnitHeld:      "held",
+	UnitQuiet:     "quiet",
 }
 
 // String returns the lower-case state name.
@@ -52,15 +54,24 @@ func (s UnitState) String() string {
 	return fmt.Sprintf("UnitState(%d)", int(s))
 }
 
-// live reports whether the unit holds an agent: handed, started, running or
-// stalled.
+// live reports whether the unit holds an agent: handed, started, running,
+// quiet or stalled.
 func (s UnitState) live() bool {
-	return s == UnitHanded || s == UnitStarted || s == UnitRunning || s == UnitStalled
+	return s == UnitHanded || s.claimed()
 }
 
-// claimed reports whether the unit has been claimed: started, running or
+// claimed reports whether the unit has been claimed: started, running, quiet or
 // stalled.
-func (s UnitState) claimed() bool { return s >= UnitStarted && s <= UnitStalled }
+func (s UnitState) claimed() bool {
+	return s == UnitStarted || s == UnitRunning || s == UnitStalled || s == UnitQuiet
+}
+
+// needsCheck reports whether the engine asked the coordinator to check on the
+// unit: a model-turn stall (UnitStalled) or an unobservable lease expiry
+// (UnitQuiet).
+func (s UnitState) needsCheck() bool {
+	return s == UnitStalled || s == UnitQuiet
+}
 
 // terminal reports whether the unit has settled.
 func (s UnitState) terminal() bool {
@@ -654,7 +665,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			if !d.LeaseExpires.IsZero() {
 				u.LeaseExpires = d.LeaseExpires
 			}
-			if u.State == UnitStalled {
+			if u.State.needsCheck() {
 				u.State = UnitRunning
 			}
 		}
@@ -736,7 +747,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		// A fetch is a sign of life: it starts a started unit, and a re-fetch
 		// of a bound unit (held to its bound token, so it is the child's own;
 		// its record names no claim) answers a stalled unit's question.
-		if u.State == UnitStarted || u.State == UnitStalled && u.Bound != "" {
+		if u.State == UnitStarted || u.State.needsCheck() && u.Bound != "" {
 			u.State = UnitRunning
 		}
 	case *HeartbeatData:
@@ -746,11 +757,11 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		}
 		switch d.Status {
 		case "active":
-			if d.By == "transcript" {
-				// A transcript write: the unit is alive, but writing says
-				// nothing of whether it fetched its prompt, so a started unit
-				// keeps its spawn window.
-				if u.State == UnitStalled {
+			if d.By == "transcript" || d.By == "stream" {
+				// A transcript or headless stream write: the unit is alive,
+				// but writing says nothing of whether it fetched its prompt,
+				// so a started unit keeps its spawn window.
+				if u.State.needsCheck() {
 					u.State = UnitRunning
 				}
 			} else {
@@ -762,9 +773,9 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 				if d.Note != "" {
 					u.Observed = d.Note
 				}
-			case "transcript":
+			case "transcript", "stream":
 				// A harness's file moved: liveness, not an engine event from
-				// the child (rule 5), so the count runs on.
+				// the child, so the count runs on.
 			default:
 				u.Unprogressed = 0 // the child's own verb: progress
 			}
@@ -781,8 +792,14 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			}
 			u.State, u.StalledAt, u.AskedAt = UnitStalled, r.At, time.Time{}
 			u.Answered, u.Asks = false, 0 // a new stall episode
+		case "quiet":
+			if u.State != UnitStarted && u.State != UnitRunning {
+				return true, corrupt(r, "heartbeat: quiet unit %q is %s", d.Name, u.State)
+			}
+			u.State, u.StalledAt, u.AskedAt = UnitQuiet, r.At, time.Time{}
+			u.Answered, u.Asks = false, 0 // a new check-in episode
 		case "asked":
-			if u.State != UnitStalled {
+			if !u.State.needsCheck() {
 				return true, corrupt(r, "heartbeat: asked about unit %q, which is %s", d.Name, u.State)
 			}
 			u.AskedAt = r.At

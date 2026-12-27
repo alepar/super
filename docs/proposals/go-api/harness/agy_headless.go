@@ -221,10 +221,11 @@ func (agyHeadless) DriveLaunch(context.Context, HeadlessDriveIO) error {
 func (agyHeadless) ReadStream(_ StreamReadContext, stdout string) HeadlessReading {
 	return agyHeadlessRead(stdout)
 }
-func (agyHeadless) ReadTail(stdout string) HeadlessReading { return agyHeadlessReadTail(stdout) }
-func (agyHeadless) ReadInit(string) HeadlessInit           { return HeadlessInit{} }
-func (agyHeadless) Fork() Forker                           { return nil }
-func (agyHeadless) Resume() Resumer                        { return agyResumer{} }
+func (agyHeadless) ReadTail(stdout string) HeadlessReading  { return agyHeadlessReadTail(stdout) }
+func (agyHeadless) ReadInit(string) HeadlessInit            { return HeadlessInit{} }
+func (agyHeadless) ReadActivity(stdout string) TurnActivity { return agyHeadlessReadActivity(stdout) }
+func (agyHeadless) Fork() Forker                            { return nil }
+func (agyHeadless) Resume() Resumer                         { return agyResumer{} }
 
 const (
 	agyMinMajor = 1

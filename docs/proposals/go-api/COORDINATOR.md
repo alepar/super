@@ -305,6 +305,7 @@ What it prints, one entry per line, each with the rule that applies to it:
 | `blocked <state>: <reason>` | the run waits on a human at a halt: report the cause and end the session. The line names the `retry` and `retry --stop` answers (section 7). A unit that failed with no route is offered to you first, as `recovery <unit>:` (section 7a) |
 | `waiting:` | every remaining unit is held for a human: report each `held:` line and its `fix:` line, and end the session (section 7) |
 | `stalled <name>: its child ... has shown the engine no sign of life since <time>. Is it still running?` | look at that child with your own harness, without stopping it, then run the `heartbeat active` line, or `heartbeat died` only for a confirmed exit; if you cannot tell, run neither and run `next` again: it waits for a sign of life or the recheck, then asks again (section 8) |
+| `quiet <name>: its child ... has shown the engine no sign of life since <time> (activity phase unknown). Is it still running?` | same check as `stalled`, for a child whose activity phase the engine cannot observe (section 8) |
 | `stalled <name>: you answered active <n> times in a row, and its child ... showed the engine no progress in between.` | look in that child's own thread: work you saw since the last question, `heartbeat active <name> --note '<what you saw>'`; a pending prompt, resolve it and `heartbeat active`; an error or a confirmed exit, `heartbeat died`; cannot tell, run neither and `next` again; when the recheck asks again and you still cannot tell, `heartbeat died` (section 8) |
 | `stopped:` | the run was stopped (section 9): start nothing, report it, quoting the text and the totals line under it, and end the session (exit 7) |
 | `ended: <terminal>, outcome <outcome>` | the run is over: write your final report now, quoting this line and the totals line under it (exit 7); when the run recorded usage, an indented `Usage by label:` summary table follows under `ended:` |
@@ -333,12 +334,12 @@ these fields.
 - `status`: the one status of the whole hand-out, the same on every element
   (an empty array is `idle`). The closed set, in the order a hand-out holding
   several is named by: `ended`, `stopped`, `held` (the `waiting` instruction),
-  `person`, `settle`, `choose`, `recheck`, `blocked`, `stalled`, `recovery`,
-  `offers`, `freed`, `wait`, `idle`. The text form of `next` has the same
-  status and prints its rule from it; `blocked`, `stalled` and `freed` arise
-  only there. `ended`, `stopped`, `held`, `person` and `blocked` ask you to
-  report and end the session; every other status asks you to act on the
-  output and run `next` again.
+  `person`, `settle`, `choose`, `recheck`, `blocked`, `stalled`, `quiet`,
+  `recovery`, `offers`, `freed`, `wait`, `idle`. The text form of `next` has
+  the same status and prints its rule from it; `blocked`, `stalled`, `quiet`
+  and `freed` arise only there. `ended`, `stopped`, `held`, `person` and
+  `blocked` ask you to report and end the session; every other status asks you
+  to act on the output and run `next` again.
 - `attempt`: 1-based attempt number.
 - `name`: the unit name of an agent unit. It is the handle of every later call
   about the unit.
@@ -1516,21 +1517,25 @@ workflow heartbeat <run> died <name>
 `active` clears the stall and restarts the stall clock; `died` marks the
 attempt lost, and the unit is handed out again.
 
-Liveness rule: once the engine has found a claimed unit's transcript, it stats
-it (transcript mtime) during every driving call, and a write since the unit's
-last sign of life counts as an active heartbeat on its own. A transcript is
-written only at message and tool-result boundaries, so the mtime proves a turn
-boundary and nothing more: a subagent inside one long, silent tool call can
-stall while it works, so check its task status before answering `died`. Without a transcript path, liveness is the heartbeat and the lease alone. A
-fetched unit whose lease expires is reported as a stall too, with or without a
-transcript, and never lost on its own: `next` returns it as the question "is
-this child still running?", and you answer with the two lines it prints,
-`heartbeat active` (it is: the lease starts again) or `heartbeat died` (it is
-gone: the unit is handed out again at once). The lease is a Map's lease, else
-the step's own length (`wf.StallAfter`), else the fetched-unit lease (default 30
-min), measured from the unit's last sign of life: its claim, a prompt fetch, a
-`heartbeat active`, or a `validate` from the child. Until you answer, the unit
-stays claimed and is not handed out again.
+Liveness rule: for a headless child, the engine watches its public stdout event
+stream (`hs.Out`, covering fresh launches, persistent and ephemeral forks, and
+resumes); for a native subagent whose harness writes a transcript, it watches
+that driven session's transcript. During every driving call it stats the
+watched file (stream or transcript mtime), and a write since the unit's last
+sign of life counts as an active heartbeat (`by: stream` or `by: transcript`).
+The engine also checks the stream or transcript's turn activity: while a tool
+call, command, MCP call, or background task is executing on a live child,
+neither stall detection nor lease expiry fires. Only a model turn that goes
+quiet past its threshold (the state's `wf.StallAfter`, else
+`max(3 * EWMA, StallDefault)`, default 20 min) is flagged `stalled`. Without a transcript path or observable activity phase, liveness is the
+heartbeat and the lease alone (for example `opencode` or `generic`, an
+unresolved or unstatable transcript, a custom `--headless-cmd` whose stdout
+stopped, or a headless child whose supervisor heartbeat went stale): an expired
+lease (a Map's lease, else `wf.StallAfter`, else the fetched-unit lease,
+default 30 min) still asks the coordinator to check on the child via `next`
+(`quiet <name>: ...`) and accepts `heartbeat active` or `heartbeat died`,
+without calling it `stalled` or emitting a stall event. Until
+you answer, the unit stays claimed and is not handed out again.
 
 An active answer counts at most once per stall question, and only engine
 events from the child are progress: a prompt fetch, `started`, `validate`,
@@ -1556,8 +1561,8 @@ that tool, which keeps its transcript moving, rather than a polling or wait
 loop: a permission checker refuses those shapes.
 
 Agents' own tool calls never pass through the engine and are not constrained by
-it: the engine reads a transcript's modification time and nothing else, and it
-limits no tool an agent runs.
+it: the engine inspects only the driven session's public stream or transcript
+for liveness and turn phase, and it limits no tool an agent runs.
 
 ### Optional native coordinator Stop hook
 
@@ -1892,7 +1897,7 @@ prints one line per subagent unit (name, state, elapsed time, session, context
 mode: `fresh`, `inherited` or `unrecorded`, for units that were claimed) and a
 totals line, then the `degraded:`, `due:`, `open effect`, `lock:`, `nothing
 ready:` and `delegated:` lines that apply. Unit states: `pending`,
-`handed`, `started`, `running`, `stalled`, `done`, `failed`, `lost`, `withdrawn`,
+`handed`, `started`, `running`, `quiet`, `stalled`, `done`, `failed`, `lost`, `withdrawn`,
 `waiting`, `held` (only in a run an older engine journaled, where a blocked failure held the unit for a human), and `future` (an agent state ahead of the current one on an
 unconditional path: not handed out yet; the totals line adds "(+N future
 steps not counted)"). `workflow status <run> --json` prints the same data as the RunStatus

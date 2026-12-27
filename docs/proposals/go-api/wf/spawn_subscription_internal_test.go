@@ -115,10 +115,11 @@ func (unprovenHeadless) DriveLaunch(context.Context, harness.HeadlessDriveIO) er
 func (unprovenHeadless) ReadStream(harness.StreamReadContext, string) harness.HeadlessReading {
 	return harness.HeadlessReading{}
 }
-func (unprovenHeadless) ReadTail(string) harness.HeadlessReading { return harness.HeadlessReading{} }
-func (unprovenHeadless) ReadInit(string) harness.HeadlessInit    { return harness.HeadlessInit{} }
-func (unprovenHeadless) Fork() harness.Forker                    { return nil }
-func (unprovenHeadless) Resume() harness.Resumer                 { return nil }
+func (unprovenHeadless) ReadTail(string) harness.HeadlessReading  { return harness.HeadlessReading{} }
+func (unprovenHeadless) ReadInit(string) harness.HeadlessInit     { return harness.HeadlessInit{} }
+func (unprovenHeadless) ReadActivity(string) harness.TurnActivity { return harness.ActivityUnknown }
+func (unprovenHeadless) Fork() harness.Forker                     { return nil }
+func (unprovenHeadless) Resume() harness.Resumer                  { return nil }
 
 // A harness whose login check proves no login kind is refused; a run that
 // did not ask is not checked at all.

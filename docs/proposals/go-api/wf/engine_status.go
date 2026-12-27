@@ -98,10 +98,10 @@ func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 		case UnitHanded:
 			view.Since = u.HandedAt
 			us.Elapsed, us.Window = now.Sub(u.HandedAt), u.HandExpires.Sub(u.HandedAt)
-		case UnitStarted, UnitRunning, UnitStalled:
+		case UnitStarted, UnitRunning, UnitStalled, UnitQuiet:
 			us.Elapsed = now.Sub(u.StartedAt)
-			if u.State == UnitStalled {
-				us.Quiet = now.Sub(u.lastSign())
+			if u.State.needsCheck() {
+				us.Quiet = now.Sub(u.liveAt())
 			} else if d, ok := stats.Duration(class); ok {
 				us.Estimate, us.Remaining = d, d-us.Elapsed
 			}
@@ -143,7 +143,7 @@ func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 	}
 
 	var ordered []row
-	for _, s := range []UnitState{UnitStalled, UnitRunning, UnitStarted, UnitHanded, UnitHeld} {
+	for _, s := range []UnitState{UnitStalled, UnitQuiet, UnitRunning, UnitStarted, UnitHanded, UnitHeld} {
 		ordered = append(ordered, groups[s]...)
 	}
 	ordered = append(ordered, pending...)
@@ -687,7 +687,7 @@ func (c *cycle) statusReasons(rs *RunStatus, now time.Time) {
 			}
 		}
 	}
-	running, stalled := 0, ""
+	running, stalled, quiet := 0, "", ""
 	for _, id := range c.st.order {
 		in := c.st.insts[id]
 		if u := in.Unit; u != nil && in.Phase == phaseIssued && !in.Settled { // a unit in backoff is waiting on the clock
@@ -695,6 +695,11 @@ func (c *cycle) statusReasons(rs *RunStatus, now time.Time) {
 			case UnitStalled:
 				if stalled == "" {
 					stalled = u.Name
+				}
+				running++
+			case UnitQuiet:
+				if quiet == "" {
+					quiet = u.Name
 				}
 				running++
 			case UnitHanded, UnitStarted, UnitRunning:
@@ -707,6 +712,8 @@ func (c *cycle) statusReasons(rs *RunStatus, now time.Time) {
 		// Only next asks whether its child still runs, and nothing moves
 		// until that is answered: not a unit to wait on.
 		rs.NothingReadyReason = "unit " + stalled + " is stalled: run next, which asks whether its child is still running"
+	case quiet != "":
+		rs.NothingReadyReason = "unit " + quiet + " has been quiet past its lease: run next, which asks whether its child is still running"
 	case running > 0:
 		rs.NothingReadyReason = "waiting on " + itoa(running) + " running units"
 	case len(rs.Due) > 0:

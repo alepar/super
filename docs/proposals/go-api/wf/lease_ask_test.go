@@ -41,7 +41,7 @@ func TestLeaseLengthIsPerStep(t *testing.T) {
 	start := h.now
 	h.now = start.Add(5*time.Minute - time.Nanosecond)
 	h.handOut(run, 0)
-	if n := countStatus(heartbeats(t, h, run), "stalled"); n != 0 {
+	if n := countStatus(heartbeats(t, h, run), "quiet") + countStatus(heartbeats(t, h, run), "stalled"); n != 0 {
 		t.Fatalf("asked %d times inside the step's lease", n)
 	}
 	h.now = start.Add(5 * time.Minute)
@@ -63,13 +63,13 @@ func TestLeaseQuestionExtendAnswer(t *testing.T) {
 	if again := h.handOut(run, 1); len(again) != 0 {
 		t.Fatalf("handed out %+v while the coordinator is asked", again)
 	}
-	if n := countStatus(heartbeats(t, h, run), "stalled"); n != 1 {
-		t.Fatalf("stalled = %d, want the one question", n)
+	if n := countStatus(heartbeats(t, h, run), "quiet"); n != 1 || countStatus(heartbeats(t, h, run), "stalled") != 0 {
+		t.Fatalf("quiet = %d, stalled = %d, want one quiet question", n, countStatus(heartbeats(t, h, run), "stalled"))
 	}
 	h.now = start.Add(time.Hour) // unanswered, it stays asked: no second question, no loss
 	h.handOut(run, 0)
-	if n, lost := countStatus(heartbeats(t, h, run), "stalled"), lostRecords(t, h, run); n != 1 || len(lost) != 0 {
-		t.Fatalf("an unanswered question: stalled=%d lost=%+v", n, lost)
+	if n, lost := countStatus(heartbeats(t, h, run), "quiet"), lostRecords(t, h, run); n != 1 || len(lost) != 0 {
+		t.Fatalf("an unanswered question: quiet=%d lost=%+v", n, lost)
 	}
 	answered := h.now
 	if err := h.e.Heartbeat(run, wf.HeartbeatTarget{Name: ins.Name}, true); err != nil {
@@ -77,13 +77,13 @@ func TestLeaseQuestionExtendAnswer(t *testing.T) {
 	}
 	h.now = answered.Add(5*time.Minute - time.Nanosecond)
 	h.handOut(run, 0)
-	if n := countStatus(heartbeats(t, h, run), "stalled"); n != 1 {
+	if n := countStatus(heartbeats(t, h, run), "quiet"); n != 1 {
 		t.Fatalf("asked again inside the extended lease: %d", n)
 	}
 	h.now = answered.Add(5 * time.Minute)
 	h.handOut(run, 0)
-	if n, lost := countStatus(heartbeats(t, h, run), "stalled"), lostRecords(t, h, run); n != 2 || len(lost) != 0 {
-		t.Fatalf("after the extension ran out: stalled=%d lost=%+v, want asked again", n, lost)
+	if n, lost := countStatus(heartbeats(t, h, run), "quiet"), lostRecords(t, h, run); n != 2 || len(lost) != 0 {
+		t.Fatalf("after the extension ran out: quiet=%d lost=%+v, want asked again", n, lost)
 	}
 }
 
@@ -123,13 +123,13 @@ func TestValidateRenewsTheLease(t *testing.T) {
 	renewed := h.now
 	h.now = start.Add(8 * time.Minute) // the original lease: renewed, not asked
 	h.handOut(run, 0)
-	if n := countStatus(heartbeats(t, h, run), "stalled"); n != 0 {
+	if n := countStatus(heartbeats(t, h, run), "quiet") + countStatus(heartbeats(t, h, run), "stalled"); n != 0 {
 		t.Fatalf("asked inside the renewed lease: %d", n)
 	}
 	h.now = renewed.Add(8 * time.Minute)
 	h.handOut(run, 0)
-	if n := countStatus(heartbeats(t, h, run), "stalled"); n != 1 {
-		t.Fatalf("not asked when the renewed lease ran out: %d", n)
+	if n := countStatus(heartbeats(t, h, run), "quiet"); n != 1 || countStatus(heartbeats(t, h, run), "stalled") != 0 {
+		t.Fatalf("not asked as quiet when the renewed lease ran out: quiet=%d stalled=%d", n, countStatus(heartbeats(t, h, run), "stalled"))
 	}
 	validate() // the child is alive after all: its call answers the question
 	if n := byChild(); n != 2 {
@@ -162,7 +162,7 @@ func TestValidateRenewsAMapLease(t *testing.T) {
 	}
 	h.now = claimAt.Add(10 * time.Minute)
 	h.handOut(run, 0)
-	if n := countStatus(heartbeats(t, h, run), "stalled"); n != 0 {
+	if n := countStatus(heartbeats(t, h, run), "quiet") + countStatus(heartbeats(t, h, run), "stalled"); n != 0 {
 		t.Fatalf("asked at the original Map lease despite the renewal: %d", n)
 	}
 }
@@ -176,8 +176,8 @@ func TestRefetchAnswersTheQuestion(t *testing.T) {
 	run, ins := fetchedUnit(t, h, d)
 	h.now = h.now.Add(5 * time.Minute)
 	h.handOut(run, 0)
-	if st := h.status(run); len(st.Units) != 1 || st.Units[0].State != "stalled" {
-		t.Fatalf("status at the lease = %+v, want stalled", st.Units)
+	if st := h.status(run); len(st.Units) != 1 || st.Units[0].State != "quiet" {
+		t.Fatalf("status at the lease = %+v, want quiet", st.Units)
 	}
 	if _, err := h.e.PromptClaim(run, ins.Name, claimToken(t, ins)); err != nil {
 		t.Fatal(err)
@@ -186,7 +186,7 @@ func TestRefetchAnswersTheQuestion(t *testing.T) {
 		t.Fatalf("status after the re-fetch = %+v, want running", st.Units)
 	}
 	res, err := h.e.(*wf.Engine).NextWait(run, 0, wf.Coordinator{}, time.Millisecond)
-	if err != nil || len(res.Stalled) != 0 {
+	if err != nil || len(res.Stalled) != 0 || len(res.Quiet) != 0 {
 		t.Fatalf("next after the re-fetch = %+v, %v; want no question", res, err)
 	}
 }

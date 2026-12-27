@@ -56,8 +56,8 @@ func TestRepeatedActiveWithoutProgressAsksForEvidence(t *testing.T) {
 	}
 	const evidence = "look in the child's own thread"
 
-	if q := expire(); !strings.Contains(q, "stalled "+ins.Name) || strings.Contains(q, evidence) {
-		t.Fatalf("first question:\n%s\nwant the plain stall question", q)
+	if q := expire(); !strings.Contains(q, "quiet "+ins.Name) || strings.Contains(q, "stalled "+ins.Name) || strings.Contains(q, evidence) {
+		t.Fatalf("first question:\n%s\nwant the plain quiet check question (not stalled)", q)
 	}
 	answer() // after the child's fetch: progress since, counts nothing
 	if q := expire(); strings.Contains(q, evidence) {

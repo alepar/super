@@ -18,7 +18,8 @@ const (
 	NextStatusChoose   NextStatus = "choose"   // a fanout fork's gate or effect the coordinator answers itself
 	NextStatusRecheck  NextStatus = "recheck"  // an effect whose check failed for now: the next call checks again
 	NextStatusBlocked  NextStatus = "blocked"  // a halt that waits on a human's retry
-	NextStatusStalled  NextStatus = "stalled"  // a claimed unit the coordinator is asked about
+	NextStatusStalled  NextStatus = "stalled"  // a claimed unit in a quiet model turn the coordinator is asked about
+	NextStatusQuiet    NextStatus = "quiet"    // a claimed unit whose activity phase is unknown and whose lease ran out
 	NextStatusRecovery NextStatus = "recovery" // a unit the coordinator recovers by its choice
 	NextStatusOffers   NextStatus = "offers"   // units to start
 	NextStatusFreed    NextStatus = "freed"    // a child finished and ready units wait beyond the count asked for
@@ -29,7 +30,7 @@ const (
 // NextStatuses is the closed set, in naming order.
 var NextStatuses = []NextStatus{
 	NextStatusEnded, NextStatusStopped, NextStatusHeld, NextStatusPerson, NextStatusSettle, NextStatusChoose,
-	NextStatusRecheck, NextStatusBlocked, NextStatusStalled, NextStatusRecovery, NextStatusOffers, NextStatusFreed,
+	NextStatusRecheck, NextStatusBlocked, NextStatusStalled, NextStatusQuiet, NextStatusRecovery, NextStatusOffers, NextStatusFreed,
 	NextStatusWait, NextStatusIdle,
 }
 
@@ -116,6 +117,7 @@ var nextRules = map[NextStatus]nextRule{
 	NextStatusRecheck:  {Turn: TurnContinue, Text: nextRecheckText},
 	NextStatusBlocked:  {Turn: TurnEnd, Text: nextBlockedText},
 	NextStatusStalled:  {Turn: TurnContinue, Text: nextStalledText},
+	NextStatusQuiet:    {Turn: TurnContinue, Text: nextStalledText},
 	NextStatusRecovery: {Turn: TurnContinue, Text: nextRecoveryText, Remind: true},
 	NextStatusOffers:   {Turn: TurnContinue, Remind: true},
 	NextStatusFreed:    {Turn: TurnContinue, Text: NextFreed, Remind: true},
@@ -203,6 +205,9 @@ func (r NextResult) Status() NextStatus {
 	}
 	if len(r.Stalled) > 0 {
 		take(NextStatusStalled)
+	}
+	if len(r.Quiet) > 0 {
+		take(NextStatusQuiet)
 	}
 	if r.Freed {
 		take(NextStatusFreed)
