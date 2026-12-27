@@ -480,7 +480,7 @@ func (c *cycle) meetCoordinator(co Coordinator) error {
 // instance order of runState.order).
 // Hides: the tie-break rules.
 // Does not: hand anything out. Engine.HandOut takes the first n and journals
-// handed_out; Status and the ETA's critical-path bound read the same order.
+// handed_out; Status reads the same order.
 // Extend by: a new tie-break goes only here; callers never sort pending units.
 func (c *cycle) handOutOrder(pending []*instance) []*instance {
 	pos := make(map[string]int, len(c.st.order))

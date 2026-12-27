@@ -188,7 +188,7 @@ func unitCountsLine(n UnitCounts) string {
 }
 
 // StatusTotals is the totals line of the status view: the subagent count, the
-// count per state, elapsed, ETA and the binding constraint.
+// count per state, elapsed and the binding constraint.
 func StatusTotals(rs RunStatus) string {
 	counts := map[string]int{}
 	total := 0
@@ -219,11 +219,6 @@ func StatusTotals(rs RunStatus) string {
 	if !rs.Started.IsZero() {
 		segs = append(segs, "elapsed "+fmtHM(rs.Now.Sub(rs.Started)))
 	}
-	if rs.ETAKnown {
-		segs = append(segs, "eta ~"+fmtHM(rs.ETA))
-	} else {
-		segs = append(segs, "eta --")
-	}
 	if rs.Binding != BindingNone {
 		segs = append(segs, string(rs.Binding))
 	}
@@ -234,13 +229,7 @@ func StatusTotals(rs RunStatus) string {
 func statCell(u UnitStatus) string {
 	switch u.State {
 	case UnitRunning.String():
-		switch {
-		case u.Estimate <= 0:
-			return fmtMS(u.Elapsed)
-		case u.Remaining < 0:
-			return fmtMS(u.Elapsed) + "  over " + fmtMS(-u.Remaining)
-		}
-		return fmtMS(u.Elapsed) + "  eta ~" + fmtMS(u.Remaining)
+		return fmtMS(u.Elapsed)
 	case UnitStalled.String(), UnitQuiet.String():
 		return fmtMS(u.Elapsed) + "  quiet " + fmtMS(u.Quiet)
 	case UnitHanded.String():
@@ -248,9 +237,6 @@ func statCell(u UnitStatus) string {
 	case UnitStarted.String():
 		return fmtMS(u.Elapsed)
 	case UnitPending.String(), UnitWaiting.String(), "future":
-		if u.Estimate > 0 {
-			return "est ~" + fmtMS(u.Estimate)
-		}
 		return "--"
 	default: // done, failed, lost, withdrawn
 		if u.Elapsed > 0 {

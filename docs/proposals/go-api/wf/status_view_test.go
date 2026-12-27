@@ -18,20 +18,20 @@ func TestRenderStatusGolden(t *testing.T) {
 	rs := wf.RunStatus{
 		Run: "r1", Phase: wf.RunRunning,
 		Started: t0, Now: t0.Add(mins(42)),
-		ETA: mins(65), ETAKnown: true, Binding: wf.BindingGraph, Future: 3,
+		Binding: wf.BindingGraph, Future: 3,
 		UnitCounts: wf.UnitCounts{Ready: 3, Handed: 1, Running: 4},
 		Progress:   wf.Progress{Done: 1, Total: 12, TotalIsLowerBound: true},
 		Units: []wf.UnitStatus{
 			{Name: "Review/b#1", State: "stalled", Elapsed: mins(12) + 4*sec, Quiet: mins(9) + 40*sec, Session: "sess-1"},
-			{Name: "Review/a#1", State: "running", Elapsed: mins(2) + 10*sec, Estimate: mins(3) + 15*sec, Remaining: 65 * sec, Session: "sess-1"},
-			{Name: "Review/over#1", State: "running", Elapsed: mins(5), Estimate: mins(4), Remaining: -mins(1), Session: "sess-2"},
+			{Name: "Review/a#1", State: "running", Elapsed: mins(2) + 10*sec, Session: "sess-1"},
+			{Name: "Review/over#1", State: "running", Elapsed: mins(5), Session: "sess-2"},
 			{Name: "Review/s#1", State: "started", Elapsed: 5 * sec, Session: "sess-2"},
 			{Name: "Review/h#1", State: "handed", Elapsed: 20 * sec, Window: mins(2)},
-			{Name: "Review/p#1", State: "pending", Estimate: mins(3) + 15*sec},
+			{Name: "Review/p#1", State: "pending"},
 			{Name: "Review/p#2", State: "pending", Note: "(attempt 1 lost)"},
-			{Name: "Impl/Sub/x#1", State: "pending", Estimate: mins(1)},
-			{Name: "Review/w#1", State: "waiting", Estimate: mins(3), Note: "deps"},
-			{Name: "Merge", State: "future", Estimate: mins(2)},
+			{Name: "Impl/Sub/x#1", State: "pending"},
+			{Name: "Review/w#1", State: "waiting", Note: "deps"},
+			{Name: "Merge", State: "future"},
 			{Name: "Review/d#1", State: "done", Elapsed: mins(3)},
 			{Name: "Review/f#1", State: "failed", Elapsed: mins(1) + 30*sec},
 			{Name: "Review/l#1", State: "lost", Note: "(attempt 1 lost)"},
@@ -39,20 +39,20 @@ func TestRenderStatusGolden(t *testing.T) {
 		},
 	}
 	want := `Review/b#1     stalled    12m04s  quiet 9m40s  session sess-1
-Review/a#1     running    2m10s  eta ~1m05s  session sess-1
-Review/over#1  running    5m00s  over 1m00s  session sess-2
+Review/a#1     running    2m10s  session sess-1
+Review/over#1  running    5m00s  session sess-2
 Review/s#1     started    0m05s  session sess-2
 Review/h#1     handed     0m20s  window 2m
-Review/p#1     pending    est ~3m15s
+Review/p#1     pending    --
 Review/p#2     pending    --  (attempt 1 lost)
-Impl/Sub/x#1   pending    est ~1m00s
-Review/w#1     waiting    est ~3m00s  deps
-Merge          future     est ~2m00s
+Impl/Sub/x#1   pending    --
+Review/w#1     waiting    --  deps
+Merge          future     --
 Review/d#1     done       3m00s
 Review/f#1     failed     1m30s
 Review/l#1     lost       --  (attempt 1 lost)
 Review/x#1     withdrawn  --  item left the source
-subagents ≥ 13: 1 stalled, 2 running, 1 started, 1 handed, 3 pending, 1 waiting, 1 done, 1 failed, 1 lost, 1 withdrawn (+3 future steps not counted) · elapsed 0:42 · eta ~1:05 · graph-bound
+subagents ≥ 13: 1 stalled, 2 running, 1 started, 1 handed, 3 pending, 1 waiting, 1 done, 1 failed, 1 lost, 1 withdrawn (+3 future steps not counted) · elapsed 0:42 · graph-bound
 harness: generic (legacy generic fallback)
 build: not recorded (the run predates build stamps)
 units: 3 ready, 1 handed, 4 running

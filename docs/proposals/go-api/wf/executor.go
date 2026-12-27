@@ -472,12 +472,10 @@ type RunStatus struct {
 	// human view renders from it and from the fields below.
 	Units    []UnitStatus `json:",omitempty"`
 	Progress Progress
-	ETA      time.Duration `json:",omitempty"`
-	ETAKnown bool          `json:",omitempty"` // some class has history
-	Binding  Binding       `json:",omitempty"`
-	Future   int           `json:",omitempty"` // agent steps ahead that are not counted in Units
-	Started  time.Time     `json:",omitzero"`  // run_started's stamp
-	Now      time.Time     `json:",omitzero"`  // the clock sample, so the renderer is a pure function of the status
+	Binding  Binding   `json:",omitempty"`
+	Future   int       `json:",omitempty"` // agent steps ahead that are not counted in Units
+	Started  time.Time `json:",omitzero"`  // run_started's stamp
+	Now      time.Time `json:",omitzero"`  // the clock sample, so the renderer is a pure function of the status
 
 	// Why the run stands where it does (see Engine.Status).
 	Due                []DueTime    `json:",omitempty"` // every deadline the clock decides, earliest first
@@ -550,8 +548,6 @@ type UnitStatus struct {
 	Session        string        `json:",omitempty"` // the claiming coordinator session
 	Context        string        `json:",omitempty"` // claimed and settled units: fresh, inherited or unrecorded
 	Elapsed        time.Duration `json:",omitempty"` // running, started, stalled, handed; settled: the attempt's duration
-	Estimate       time.Duration `json:",omitempty"` // running, pending, waiting, future: the class estimate
-	Remaining      time.Duration `json:",omitempty"` // running: estimate - elapsed (negative: over)
 	Quiet          time.Duration `json:",omitempty"` // stalled: since the last sign of life
 	Window         time.Duration `json:",omitempty"` // handed: the hand-out window
 	Note           string        `json:",omitempty"` // "(attempt 1 lost)", "deps", a withdrawal reason

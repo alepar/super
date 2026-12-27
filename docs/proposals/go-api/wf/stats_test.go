@@ -2,7 +2,6 @@ package wf
 
 import (
 	"encoding/json"
-	"slices"
 	"testing"
 	"time"
 )
@@ -100,23 +99,6 @@ func TestDurationClosersAndDropped(t *testing.T) {
 	}
 }
 
-func TestParallelismEWMA(t *testing.T) {
-	d := stChain()
-	st := &runState{insts: map[string]*instance{"": {def: d}, "a": {ID: "a", def: d, DefName: "kid"}, "b": {ID: "b", def: d, DefName: "kid"}}}
-	st.initIndex()
-	st.names["x#1"] = unitRef{Instance: "a", State: "stA"}
-	st.names["y#1"] = unitRef{Instance: "b", State: "stA"}
-	recs := []JournalRecord{
-		rec(JournalAttemptStarted, "a", statsT0, AttemptStartedData{Name: "x#1"}),
-		rec(JournalAttemptStarted, "b", statsT0.Add(mins(1)), AttemptStartedData{Name: "y#1"}),
-	}
-	s := foldStats(recs, st, statsConfig{})
-	// The second start sees two running units of kid/stA: 0.3*2 + 0.7*1.
-	if got, want := s.classes["kid/stA"].par, 1.3; got < want-1e-9 || got > want+1e-9 {
-		t.Errorf("parallelism EWMA = %v, want %v", got, want)
-	}
-}
-
 func TestStallThresholdDefault(t *testing.T) {
 	st := statsState(stChain(), "stA", "stA#1")
 	s := foldStats(attemptRecs("", "stA#1", statsT0, mins(10), JournalAccepted), st, statsConfig{})
@@ -129,112 +111,16 @@ func TestStallThresholdDefault(t *testing.T) {
 }
 
 // statsWith is classStats with fixed class estimates.
-func statsWith(dur, par float64, classes ...string) *classStats {
+func statsWith(dur float64, classes ...string) *classStats {
 	s := &classStats{cfg: statsConfig{}.withDefaults(), classes: map[string]*classStat{}}
 	for _, c := range classes {
-		s.classes[c] = &classStat{dur: float64(mins(dur)), par: par, samples: 1}
+		s.classes[c] = &classStat{dur: float64(mins(dur)), samples: 1}
 	}
 	return s
 }
 
-func TestRemaining(t *testing.T) {
-	s := statsWith(10, 1, "x")
-	now := statsT0.Add(mins(30))
-	for _, tc := range []struct {
-		u    unitView
-		want time.Duration
-		ok   bool
-	}{
-		{unitView{Class: "x", State: UnitRunning, Since: now.Add(-mins(4))}, mins(6), true},
-		{unitView{Class: "x", State: UnitRunning, Since: now.Add(-mins(14))}, -mins(4), true}, // over
-		{unitView{Class: "x", State: UnitPending, Since: now.Add(-mins(4))}, mins(10), true},
-		{unitView{Class: "x", State: UnitDone, Since: now.Add(-mins(4))}, 0, true},
-		{unitView{Class: "unseen", State: UnitRunning, Since: now}, 0, false},
-	} {
-		if got, ok := s.Remaining(tc.u, now); got != tc.want || ok != tc.ok {
-			t.Errorf("Remaining(%v %s) = %v, %v; want %v, %v", tc.u.Class, tc.u.State, got, ok, tc.want, tc.ok)
-		}
-	}
-}
-
-func TestETANeverBelowCriticalPath(t *testing.T) {
-	s := statsWith(10, 1, "x", "y")
-	s.classes["x"].par, s.classes["y"].par = 5, 5 // 10 units in parallel
-	now := statsT0.Add(time.Hour)
-	units := []unitView{{Class: "x", State: UnitRunning, Since: now.Add(-mins(5))}}
-	got, ok := s.ETA(units, [][]string{{"x", "y"}}, now)
-	if !ok || got != mins(25) {
-		t.Errorf("ETA = %v, %v; want 25m (5m left plus two 10m states), not the 2.5m the work spread over 10 parallel units gives", got, ok)
-	}
-	if _, ok := (&classStats{classes: map[string]*classStat{}}).ETA(units, nil, now); ok {
-		t.Error("ETA with no history reported ok")
-	}
-}
-
-func TestETAUsesWorkOverParallelism(t *testing.T) {
-	s := statsWith(10, 2, "x")
-	now := statsT0.Add(time.Hour)
-	units := []unitView{
-		{Class: "x", State: UnitPending, Ready: true, Since: now},
-		{Class: "x", State: UnitPending, Ready: true, Since: now},
-		{Class: "x", State: UnitPending, Ready: true, Since: now},
-		{Class: "x", State: UnitPending, Ready: true, Since: now},
-	}
-	// 40m of work over 2 parallel units beats the 10m critical path.
-	if got, _ := s.ETA(units, nil, now); got != mins(20) {
-		t.Errorf("ETA = %v, want 20m", got)
-	}
-}
-
-func TestETAIncludesFutureSteps(t *testing.T) {
-	// The chain is Compute stA -> Agent stB. An Agent always carries a Retry
-	// exhausted edge, so futureSteps (single-edge states only) stops after the
-	// first agent it reaches until an earlier revision (Task 71) ignores fallback edges;
-	// stChain's three-agent path is therefore not the input here.
-	d := New("st-future")
-	a := NewCompute[stA, stOut](d, func(Ctx) (stOut, error) { return stOut{}, nil })
-	b := NewAgent[stB, stOut](d)
-	end := NewTerminal[stEnd](d, Success)
-	b.Spec(PromptText("b"), Retry[stB](Const(1), b.To(end, "gave up")))
-	ea, eb := a.To(b, "next"), b.To(end, "next")
-	a.Route(func(stOut, Ctx) Edge[stA] { return ea }, ea)
-	b.Route(func(stOut, Ctx) Edge[stB] { return eb }, eb)
-	st := statsState(d, "stA")
-	fs := (&cycle{st: st}).futureSteps()
-	if len(fs) != 1 {
-		t.Fatalf("futureSteps = %d entries, want 1", len(fs))
-	}
-	future := fs[0].classes()
-	if want := []string{"stB"}; !slices.Equal(future, want) {
-		t.Fatalf("futureSteps classes at stA = %v, want %v", future, want)
-	}
-	s := statsWith(10, 1, "stA", "stB")
-	now := statsT0.Add(time.Hour)
-	units := []unitView{{Class: "stA", State: UnitRunning, Since: now.Add(-mins(2))}}
-	if got, _ := s.ETA(units, [][]string{future}, now); got != mins(18) {
-		t.Errorf("ETA = %v, want 18m: 8m left of stA, then stB", got)
-	}
-	if got, _ := s.ETA(units, nil, now); got != mins(8) {
-		t.Errorf("ETA without the future path = %v, want 8m", got)
-	}
-	st.insts[""].Cur = "stB"
-	fs = (&cycle{st: st}).futureSteps()
-	if len(fs) != 1 || len(fs[0].classes()) != 0 {
-		t.Errorf("futureSteps at stB = %v, want one entry with no classes", fs)
-	}
-}
-
-func TestETAUnseenClassUsesMean(t *testing.T) {
-	s := statsWith(10, 1, "x")
-	now := statsT0.Add(time.Hour)
-	units := []unitView{{Class: "x", State: UnitRunning, Since: now.Add(-mins(10))}}
-	if got, _ := s.ETA(units, [][]string{{"never-seen"}}, now); got != mins(10) {
-		t.Errorf("ETA = %v, want 10m (the unseen class takes the mean estimate)", got)
-	}
-}
-
 func TestBinding(t *testing.T) {
-	s := statsWith(10, 1, "x")
+	s := statsWith(10, "x")
 	now := statsT0.Add(time.Hour)
 	ready := func(age time.Duration) unitView {
 		return unitView{Class: "x", State: UnitPending, Ready: true, Since: now.Add(-age)}
@@ -260,7 +146,7 @@ func TestBinding(t *testing.T) {
 }
 
 func TestProgressLowerBound(t *testing.T) {
-	s := statsWith(10, 1, "x")
+	s := statsWith(10, "x")
 	units := []unitView{
 		{State: UnitDone}, {State: UnitFailed}, {State: UnitRunning},
 		{State: UnitPending, Ready: true}, {State: UnitPending}, {State: UnitPending},

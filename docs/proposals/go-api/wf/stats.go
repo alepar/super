@@ -23,26 +23,22 @@ type Progress struct {
 	WaitingOnDeps     int
 }
 
-// classStats is the per-class estimate model of a run, folded from the
+// classStats is the per-class duration model of a run, folded from the
 // journal: EWMAs of attempt duration (attempt_started to the attempt's
-// accepted, refused or late_vote) and of parallelism (the running units of the
-// class at each attempt_started).
+// accepted, refused or late_vote).
 //
-// Owns: Progress, ETA (never below the remaining critical path), Binding, the
-// default stall threshold (3x the duration EWMA, else StallDefault) and each
-// unit's remaining or estimated time.
-// Hides: the smoothing constant and how the ETA is formed.
-// Does not: read the wall clock (callers pass now; the Engine samples it) or
-// the journal outside foldStats.
-// Extend by: a new estimate is a method here; callers never compute an ETA.
+// Owns: Progress, Binding, and the default stall threshold (3x the duration
+// EWMA, else StallDefault).
+// Hides: the smoothing constant.
+// Does not: read the wall clock or the journal outside foldStats.
 type classStats struct {
 	cfg     statsConfig
 	classes map[string]*classStat
 }
 
 type classStat struct {
-	dur, par float64 // EWMAs, nanoseconds and units
-	samples  int     // duration samples; par is set from the first attempt_started
+	dur     float64 // EWMA, nanoseconds
+	samples int     // duration samples
 }
 
 type statsConfig struct {
@@ -80,9 +76,9 @@ func ewma(old, x, alpha float64, first bool) float64 {
 	return alpha*x + (1-alpha)*old
 }
 
-// foldStats folds the estimates from recs. st is the folded state the records
-// produced: its name index resolves an attempt's unit name to a class (the
-// qualified state name, as Instruction.Class).
+// foldStats folds the duration stats from recs. st is the folded state the
+// records produced: its name index resolves an attempt's unit name to a class
+// (the qualified state name, as Instruction.Class).
 func foldStats(recs []JournalRecord, st *runState, cfg statsConfig) *classStats {
 	s := &classStats{cfg: cfg.withDefaults(), classes: map[string]*classStat{}}
 	type open struct {
@@ -90,7 +86,6 @@ func foldStats(recs []JournalRecord, st *runState, cfg statsConfig) *classStats 
 		at          time.Time
 	}
 	attempts := map[string]open{} // by instance; a unit has one open attempt
-	running := map[string]int{}   // open attempts by class
 	stat := func(class string) *classStat {
 		cs := s.classes[class]
 		if cs == nil {
@@ -105,7 +100,6 @@ func foldStats(recs []JournalRecord, st *runState, cfg statsConfig) *classStats 
 			return
 		}
 		delete(attempts, inst)
-		running[o.class]--
 		if sample && !o.at.IsZero() && !r.At.IsZero() && !r.At.Before(o.at) {
 			cs := stat(o.class)
 			cs.dur = ewma(cs.dur, float64(r.At.Sub(o.at)), s.cfg.Alpha, cs.samples == 0)
@@ -129,9 +123,6 @@ func foldStats(recs []JournalRecord, st *runState, cfg statsConfig) *classStats 
 			class := st.classOf(ref)
 			closeAttempt(r.Instance, r, false)
 			attempts[r.Instance] = open{name: d.Name, class: class, at: r.At}
-			running[class]++
-			cs := stat(class)
-			cs.par = ewma(cs.par, float64(running[class]), s.cfg.Alpha, cs.par == 0)
 		case JournalAccepted, JournalRefused, JournalRouteOffCandidates, JournalLateVote:
 			closeAttempt(r.Instance, r, true)
 		case JournalAttemptLost, JournalWithdrawn:
@@ -163,48 +154,6 @@ func (s *classStats) StallThreshold(class string) time.Duration {
 		return max(3*d, s.cfg.StallDefault)
 	}
 	return s.cfg.StallDefault
-}
-
-// estimate is the duration estimate of class, falling back to the mean over
-// the classes that have one; false when none has.
-func (s *classStats) estimate(class string) (time.Duration, bool) {
-	if d, ok := s.Duration(class); ok {
-		return d, true
-	}
-	var sum float64
-	n := 0
-	for _, cs := range s.classes {
-		if cs.samples > 0 {
-			sum += cs.dur
-			n++
-		}
-	}
-	if n == 0 {
-		return 0, false
-	}
-	return time.Duration(sum / float64(n)), true
-}
-
-// remaining is Remaining with the mean fallback of estimate.
-func (s *classStats) remaining(u unitView, now time.Time, est func(string) (time.Duration, bool)) (time.Duration, bool) {
-	if u.State.terminal() {
-		return 0, true
-	}
-	d, ok := est(u.Class)
-	if !ok {
-		return 0, false
-	}
-	if u.running() && !u.Since.IsZero() {
-		return d - now.Sub(u.Since), true
-	}
-	return d, true
-}
-
-// Remaining is the time a unit has left: a running unit's estimate less its
-// elapsed time (negative when it is over), a pending or handed unit's
-// estimate, zero for a settled one. False when its class has no history.
-func (s *classStats) Remaining(u unitView, now time.Time) (time.Duration, bool) {
-	return s.remaining(u, now, s.Duration)
 }
 
 // Progress counts the settled and known units; growing (a source can still
@@ -248,38 +197,4 @@ func (s *classStats) Binding(units []unitView, humanGates int) Binding {
 		return BindingGraph
 	}
 	return BindingNone
-}
-
-// ETA is the time left: the larger of the remaining work spread over the
-// observed parallelism and the remaining critical path. future[i] is the agent
-// state classes ahead of units[i]'s instance (futureSteps, futureOf.classes).
-// False when no class has history.
-func (s *classStats) ETA(units []unitView, future [][]string, now time.Time) (time.Duration, bool) {
-	var work, critical time.Duration
-	for i := 0; i < max(len(units), len(future)); i++ {
-		var path time.Duration
-		if i < len(future) {
-			for _, class := range future[i] {
-				d, _ := s.estimate(class)
-				path += d
-			}
-		}
-		var rem time.Duration
-		if i < len(units) {
-			rem, _ = s.remaining(units[i], now, s.estimate)
-			rem = max(rem, 0)
-		}
-		work += rem + path
-		critical = max(critical, rem+path)
-	}
-	par := 0.0
-	have := false
-	for _, cs := range s.classes {
-		par += cs.par
-		have = have || cs.samples > 0
-	}
-	if !have {
-		return 0, false
-	}
-	return max(time.Duration(float64(work)/max(par, 1)), critical), true
 }

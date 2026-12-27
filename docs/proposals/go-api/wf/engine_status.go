@@ -9,9 +9,9 @@ import (
 
 // statusUnits fills the unit fields of rs: every materialised subagent unit in
 // view order (stalled, running, started, handed; pending in handOutOrder;
-// waiting on dependencies; future; settled, newest first), and the estimates
-// read from classStats. Status never sorts pending units or forms an ETA on
-// its own: handOutOrder and classStats do.
+// waiting on dependencies; future; settled, newest first), and the summary
+// fields read from classStats. Status never sorts pending units on its own:
+// handOutOrder does.
 func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 	rs.PromptDelivery = c.promptDeliveryStatus()
 	stats := c.classStats()
@@ -41,9 +41,6 @@ func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 		if in.Unit != nil && in.Unit.Predecessor != "" {
 			u.Note = c.lostNote(in.Unit.Predecessor)
 		}
-		if d, ok := stats.estimate(class); ok {
-			u.Estimate = d
-		}
 		pending = append(pending, row{UnitStatus: u, in: in,
 			view: unitView{Class: class, State: UnitPending, Since: c.arrivedAt(in), Ready: true}})
 	}
@@ -61,9 +58,6 @@ func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 				for i, note := range k.waiting(c, in, n) {
 					class := c.firstAgentClass(in, k.child)
 					u := UnitStatus{Name: c.st.qualified(in) + "/waiting#" + itoa(i+1), State: UnitWaiting.String(), Class: class, Note: note}
-					if d, ok := stats.estimate(class); ok {
-						u.Estimate = d
-					}
 					waiting = append(waiting, row{UnitStatus: u,
 						view: unitView{Class: class, State: UnitPending, Since: c.arrivedAt(in), Held: note != "deps"}})
 				}
@@ -102,14 +96,9 @@ func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 			us.Elapsed = now.Sub(u.StartedAt)
 			if u.State.needsCheck() {
 				us.Quiet = now.Sub(u.liveAt())
-			} else if d, ok := stats.Duration(class); ok {
-				us.Estimate, us.Remaining = d, d-us.Elapsed
 			}
 		case UnitWaiting:
 			us.Note = "deps"
-			if d, ok := stats.estimate(class); ok {
-				us.Estimate = d
-			}
 			waiting = append(waiting, row{UnitStatus: us, view: unitView{Name: u.Name, Class: class, State: UnitPending, Since: c.arrivedAt(in)}})
 			continue
 		case UnitHeld:
@@ -128,16 +117,13 @@ func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 
 	// Future agent steps: the unconditional prefix of each leaf instance's path
 	// becomes `future` rows; every step ahead, past a branch or not, is counted
-	// in Future (and in the ETA) but not in the unit total.
+	// in Future but not in the unit total.
 	future := c.futureSteps()
 	var futureRows []row
 	for _, f := range future {
 		rs.Future += f.n
 		for _, class := range f.listed {
 			u := UnitStatus{Name: class, State: "future", Class: class}
-			if d, ok := stats.estimate(class); ok {
-				u.Estimate = d
-			}
 			futureRows = append(futureRows, row{UnitStatus: u})
 		}
 	}
@@ -149,21 +135,8 @@ func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 	ordered = append(ordered, pending...)
 	ordered = append(ordered, waiting...)
 	var views []unitView
-	var perUnit [][]string
-	byInst := map[*instance][]string{}
-	for _, f := range future {
-		byInst[f.in] = f.classes()
-	}
 	for _, r := range append(append([]row(nil), ordered...), settled...) {
 		views = append(views, r.view)
-		perUnit = append(perUnit, byInst[r.in])
-		delete(byInst, r.in)
-	}
-	for _, f := range future {
-		if all, ok := byInst[f.in]; ok {
-			perUnit = append(perUnit, all) // a leaf with no unit still has steps ahead
-			delete(byInst, f.in)
-		}
 	}
 	ordered = append(ordered, futureRows...)
 	ordered = append(ordered, settled...)
@@ -174,9 +147,6 @@ func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 	rs.Progress = stats.Progress(views, growing, rs.Future)
 	rs.Binding = stats.Binding(views, humanGates)
 	rs.UnitCounts = c.unitCounts()
-	if rs.Phase != RunEnded {
-		rs.ETA, rs.ETAKnown = stats.ETA(views, perUnit, now)
-	}
 }
 
 // lostNote names the attempt the predecessor ran, read from the name index.
@@ -215,12 +185,6 @@ type futureOf struct {
 	in     *instance
 	n      int
 	listed []string
-}
-
-// classes is the future as ETA input: the listed classes, then nothing:
-// the steps past a branch are counted in Future but not estimated.
-func (f futureOf) classes() []string {
-	return append([]string(nil), f.listed...)
 }
 
 // futureSteps computes futureOf for every leaf instance still running: one
