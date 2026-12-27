@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.41.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.41.0`. GitHub installs use `plugin-v0.41.0`.
+
+### What changed
+
+- Removed the unreliable overall ETA and per-unit time estimates from status output. Status still reports elapsed time, unit counts, progress, and any binding constraint. Historical attempt durations still inform stall detection.
+
+### Upgrading
+
+- Go and JSON status consumers should remove references to `RunStatus.ETA`, `RunStatus.ETAKnown`, `UnitStatus.Estimate`, and `UnitStatus.Remaining`.
+
 ## v0.40.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
