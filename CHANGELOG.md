@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.43.1
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.43.1`. GitHub installs use `plugin-v0.43.1`.
+
+### What changed
+
+- The authoring skill explains when to track phase progress, how to set the initial completed count, and when a scope is bounded enough for an ETA range. It also calls out the definition-hash change when adding a track to an existing workflow.
+
 ## v0.43.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
