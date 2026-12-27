@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.43.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.43.0`. GitHub installs use `plugin-v0.43.0`.
+
+### What changed
+
+- Workflows can report progress for a named phase with `Map.TrackProgress(name)` and `SpawnGraph.TrackProgress(name)`, or manage their own counters with `wf.SetProgress`, `wf.AmendProgress`, and `wf.ClearProgress`.
+- Status reports counts and a coarse time range for bounded phases once it has enough timed observations. Open phases report counts while scope grows. Paused phases suppress the range. Manual tracks use measured progress after their starting count and combine updates that share a timing interval.
+- `RunStatus.ProgressTracks` exposes the same information to Go and JSON clients. SQLite fold caches rebuild automatically at version 16.
+
+See the [phase progress reference](docs/proposals/go-api/README.md#phase-progress-and-eta-tracking) for opt-in and range behavior.
+
 ## v0.42.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
