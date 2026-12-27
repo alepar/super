@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.44.0
+
+- Status can show a provisional phase ETA for expandable spawn graphs, requery maps, and manually tracked open phases once enough timing data is available. The range uses currently known work and can change as work is added. Open phases keep the `≥` count and `(scope open)` label.
+- Paused and blocked phases continue to suppress ETA. The authoring guide explains what the provisional range covers and when to mark a phase bounded.
+
 ## v0.43.2
 
 - Antigravity headless launches accept model slugs with an embedded effort tier. The slug controls effort, the CLI receives a single model selection, and the launch journal and usage report the selected effort.
