@@ -165,3 +165,34 @@ func TestParseModelDiscoveryOutputsAndPreview(t *testing.T) {
 		t.Fatalf("FormatModelPreview = %q, want %q", preview, wantPreview)
 	}
 }
+
+func TestSplitAgyModelEffort(t *testing.T) {
+	cases := []struct {
+		slug       string
+		wantBase   string
+		wantEffort string
+		wantOK     bool
+	}{
+		{"gemini-4-carbon-high", "gemini-4-carbon", "high", true},
+		{"gemini-4-carbon-low", "gemini-4-carbon", "low", true},
+		{"gemini-4-neon-medium", "gemini-4-neon", "medium", true},
+		{"gemini-4-neon-xhigh", "gemini-4-neon", "xhigh", true},
+		{"gemini-4-neon-none", "gemini-4-neon", "none", true},
+		{"gemini-4-neon-max", "gemini-4-neon", "max", true},
+		{"claude-opus-5-5-low", "claude-opus-5-5", "low", true},
+		{"gemini-4-carbon", "gemini-4-carbon", "", false},
+		{"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-neon", "", false},
+		{"gemini-pro-orchestrator", "gemini-pro-orchestrator", "", false},
+		{"inherit", "inherit", "", false},
+		{"-high", "-high", "", false},
+		{"high", "high", "", false},
+		{"", "", "", false},
+	}
+	for _, tc := range cases {
+		base, eff, ok := form.SplitAgyModelEffort(tc.slug)
+		if base != tc.wantBase || eff != tc.wantEffort || ok != tc.wantOK {
+			t.Errorf("SplitAgyModelEffort(%q) = (%q, %q, %v), want (%q, %q, %v)",
+				tc.slug, base, eff, ok, tc.wantBase, tc.wantEffort, tc.wantOK)
+		}
+	}
+}

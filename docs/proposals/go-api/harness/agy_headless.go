@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 )
 
 type agySettings struct {
@@ -73,7 +75,9 @@ func (agyHeadless) Spec() HeadlessSpec {
 			InitToolList:    Unsupported("agy stream-json init omits observed tool inventory"),
 			EarlySettle:     Unsupported("agy CLI has no protocol driver or pre-next-turn stop hook"),
 		},
-		EffortLadder: []string{"low", "medium", "high", "xhigh"},
+		EffortLadder:        []string{"low", "medium", "high", "xhigh"},
+		ValidateModelEffort: agyHeadlessCheckModelEffort,
+		EffectiveEffort:     agyHeadlessEffectiveEffort,
 	}
 }
 
@@ -148,10 +152,11 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 	} else {
 		argv = append(argv, "--new-project")
 	}
+	_, _, hasEmbeddedEffort := form.SplitAgyModelEffort(s.Model)
 	if s.Model != "" && s.Model != agyInherit {
 		argv = append(argv, "--model", s.Model)
 	}
-	if s.Effort != "" {
+	if s.Effort != "" && !hasEmbeddedEffort {
 		argv = append(argv, "--effort", s.Effort)
 	}
 	unsandboxed := s.Sandbox == SandboxDefault || s.Sandbox == SandboxOff || s.Sandbox == SandboxDangerFullAccess
@@ -402,6 +407,40 @@ func agyHeadlessCheckModel(model string) error {
 		return fmt.Errorf("agy headless mode does not accept subagent alias %q; use a canonical model id from 'agy models' (e.g. gemini-4-hydrogen-low) or inherit", model)
 	}
 	return nil
+}
+
+// agyHeadlessCheckModelEffort rejects explicit model+effort pairs where an agy
+// model slug already embeds a different effort tier (e.g. gemini-4-carbon-high
+// with effort low), which agy CLI rejects as a conflicting model selection.
+func agyHeadlessCheckModelEffort(model, effort string) error {
+	if model == "" || model == agyInherit || effort == "" {
+		return nil
+	}
+	base, embedded, ok := form.SplitAgyModelEffort(model)
+	if !ok || embedded == effort {
+		return nil
+	}
+	return fmt.Errorf("agy model %q already embeds effort %q and conflicts with effort %q; use unsuffixed base slug %q with effort %q, %q, or omit the conflicting effort override",
+		model, embedded, effort, base, effort, base+"-"+effort)
+}
+
+// agyHeadlessEffectiveEffort resolves the effective effort for an agy headless
+// launch: when model embeds a canonical effort suffix (e.g.
+// gemini-4-carbon-high), the pinned slug's effort governs even when a step
+// default or retry escalation proposes another tier ("none" maps to "" since
+// wf's effort vocabulary omits "none"). Unsuffixed models and inherit keep
+// effort unchanged.
+func agyHeadlessEffectiveEffort(model, effort string) string {
+	if model == "" || model == agyInherit {
+		return effort
+	}
+	if _, embedded, ok := form.SplitAgyModelEffort(model); ok {
+		if embedded == "none" {
+			return ""
+		}
+		return embedded
+	}
+	return effort
 }
 
 type agyStreamUsage struct {

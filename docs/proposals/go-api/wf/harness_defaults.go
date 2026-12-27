@@ -156,8 +156,9 @@ type modelCheckOpts struct {
 }
 
 type badModelValueError struct {
-	cause string
-	hint  string
+	cause  string
+	hint   string
+	remedy string
 }
 
 func (e *badModelValueError) Error() string {
@@ -241,6 +242,39 @@ func validateTargetModel(key, model, targetHarness string, isHeadless bool, opts
 	}
 }
 
+func validateTargetModelEffort(key, model, effort, targetHarness string, isHeadless bool) error {
+	if !isHeadless || model == "" || effort == "" || effort == EffortHarnessDefault {
+		return nil
+	}
+	norm := normalizeHarness(targetHarness)
+	if norm == "" || norm == "generic" || norm == ScriptedHarness || !harness.Known(norm) {
+		return nil
+	}
+	hl := harness.HeadlessFor(norm)
+	if hl == nil {
+		return nil
+	}
+	if err := harness.ValidateHeadlessModelEffort(hl, model, effort); err != nil {
+		return &badModelValueError{
+			cause:  fmt.Sprintf("%s=%s: %v", key, model, err),
+			remedy: "use an unsuffixed base model slug with the effort override, match the model slug's effort suffix, or omit the conflicting effort override in --model-map",
+		}
+	}
+	return nil
+}
+
+func pairedMapEffort(modelMap map[string]string, key string) string {
+	if e, ok := modelMap[key+effortKeySuffix]; ok {
+		return e
+	}
+	if key == allTiersKey || isBareTierKey(key) {
+		if e, ok := modelMap[allTiersKey+effortKeySuffix]; ok {
+			return e
+		}
+	}
+	return ""
+}
+
 func checkExplicitHarnessModelValues(modelMap map[string]string, labelRules []LabelRule, cfg *HeadlessConfig, opts modelCheckOpts) error {
 	opts.cfg = cfg
 	if len(modelMap) > 0 {
@@ -260,16 +294,29 @@ func checkExplicitHarnessModelValues(modelMap map[string]string, labelRules []La
 			if err := validateTargetModel(k, modelMap[k], h, true, opts); err != nil {
 				return err
 			}
+			if err := validateTargetModelEffort(k, modelMap[k], pairedMapEffort(keysFor(modelMap, h), rest), h, true); err != nil {
+				return err
+			}
 		}
 	}
 	if len(labelRules) == 0 {
 		return nil
 	}
 	labelHarness := map[string]string{}
+	labelEffort := map[string]string{}
 	for _, r := range labelRules {
-		if r.Attr == LabelRuleHarness {
+		switch r.Attr {
+		case LabelRuleHarness:
 			if _, exists := labelHarness[r.Label]; !exists {
 				labelHarness[r.Label] = normalizeHarness(r.Value)
+			}
+		case LabelRuleEffort:
+			if _, exists := labelEffort[r.Label]; !exists {
+				if r.Value != EffortHarnessDefault {
+					labelEffort[r.Label] = r.Value
+				} else {
+					labelEffort[r.Label] = ""
+				}
 			}
 		}
 	}
@@ -288,6 +335,9 @@ func checkExplicitHarnessModelValues(modelMap map[string]string, labelRules []La
 			if err := validateTargetModel(rawKey, r.Value, lh, true, opts); err != nil {
 				return err
 			}
+			if err := validateTargetModelEffort(rawKey, r.Value, labelEffort[r.Label], lh, true); err != nil {
+				return err
+			}
 		case harness.HeadlessFor(lh) == nil:
 			if err := validateTargetModel(rawKey, r.Value, lh, false, opts); err != nil {
 				return err
@@ -296,6 +346,9 @@ func checkExplicitHarnessModelValues(modelMap map[string]string, labelRules []La
 			if errInt := validateTargetModel(rawKey, r.Value, lh, false, opts); errInt != nil {
 				if errHL := validateTargetModel(rawKey, r.Value, lh, true, opts); errHL != nil {
 					return errInt
+				}
+				if errEff := validateTargetModelEffort(rawKey, r.Value, labelEffort[r.Label], lh, true); errEff != nil {
+					return errEff
 				}
 			}
 		}
@@ -348,6 +401,11 @@ func resolveTiersWith(harness string, tiers []Tier, modelMap map[string]string, 
 			tm.Effort = e
 			if e == EffortHarnessDefault {
 				tm.Effort = ""
+			}
+		}
+		if headless && tm.Model != "" && tm.Effort != "" {
+			if err := validateTargetModelEffort(string(t), tm.Model, tm.Effort, harness, true); err != nil {
+				return nil, nil, err
 			}
 		}
 		models[string(t)] = tm
@@ -407,6 +465,11 @@ func checkModelValuesWith(h string, modelMap map[string]string, isHeadless bool,
 		}
 		if err := validateTargetModel(k, modelMap[k], h, isHeadless, opts); err != nil {
 			return err
+		}
+		if isHeadless {
+			if err := validateTargetModelEffort(k, modelMap[k], pairedMapEffort(modelMap, k), h, true); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

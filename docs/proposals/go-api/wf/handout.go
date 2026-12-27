@@ -916,6 +916,7 @@ func (c *cycle) callerDispatch(in *instance) DispatchHints {
 		if d.Model == "" {
 			d.Model = prior.Model
 		}
+		d.Effort = harness.EffectiveHeadlessEffort(harness.HeadlessFor(target), d.Model, d.Effort)
 		return d
 	}
 	d, err := c.resolveDispatch(in, hints, h, sm)

@@ -1165,7 +1165,7 @@ func TestEarlyModelDiscoveryRefusalAndHint(t *testing.T) {
 			}
 		}
 
-		// Headless agy checks col 1 slugs from `agy models` (+ inherit).
+		// Headless agy checks col 1 slugs (+ derived unsuffixed base slugs + inherit) from `agy models`.
 		_, okRules, _ := wf.ParseModelMapSpec("@roast=gemini-4-neon-high")
 		eOK := wf.NewEngine(wf.FileJournal(t.TempDir()), wf.NewAdapters(), wf.EngineOptions{
 			Defs:       []*wf.Def{def},
@@ -1174,6 +1174,55 @@ func TestEarlyModelDiscoveryRefusalAndHint(t *testing.T) {
 		})
 		if _, err := eOK.Run(def, nil, nil); err != nil {
 			t.Fatalf("supported headless agy slug failed: %v", err)
+		}
+
+		// Unsuffixed base slug derived from `agy models` passes live discovery and accepts .effort.
+		_, baseRules, _ := wf.ParseModelMapSpec("@roast=gemini-4-carbon,@roast.effort=low")
+		eBase := wf.NewEngine(wf.FileJournal(t.TempDir()), wf.NewAdapters(), wf.EngineOptions{
+			Defs:       []*wf.Def{def},
+			Headless:   &wf.HeadlessConfig{All: "agy", Bins: map[string]string{"agy": fakeAgy}},
+			LabelRules: baseRules,
+		})
+		if _, err := eBase.Run(def, nil, nil); err != nil {
+			t.Fatalf("unsuffixed base agy slug + effort failed: %v", err)
+		}
+
+		// Explicit conflicting model+effort pairs are refused at run preflight across label, all, and tier maps.
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"headless all conflict", []string{"--headless", "agy", "--model-map", "all=gemini-4-carbon-high,all.effort=low"}},
+			{"headless tier + all.effort conflict", []string{"--headless", "agy", "--model-map", "strong=gemini-4-carbon-high,all.effort=low"}},
+			{"headless label conflict", []string{"--headless", "agy", "--model-map", "@roast=gemini-4-carbon-high,@roast.effort=low"}},
+			{"cross-harness label conflict", []string{"--harness", "claude", "--model-map", "@roast.harness=agy,@roast=gemini-4-carbon-high,@roast.effort=low"}},
+			{"multi-label state conflict", []string{"--harness", "claude", "--model-map", "@roast.harness=agy,@roast=gemini-4-carbon-high,@design.effort=low"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				runArgs := append([]string{"run", "--state-dir", filepath.Join(t.TempDir(), "s"), "--workspace", ws, "--run-id", "r-conf"}, tc.args...)
+				code, _, er := singleCLI(def, runArgs...)
+				if code != 2 || !strings.Contains(er, "refused:") || !strings.Contains(er, "conflicts with effort") || !strings.Contains(er, "fix:") {
+					t.Fatalf("run(%v) = (%d, %q), want exit 2 model-effort conflict refusal", tc.args, code, er)
+				}
+			})
+		}
+
+		// Matching effort, harness default override, and unsuffixed base slug pass run preflight.
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"matching effort overrides all.effort", []string{"--headless", "agy", "--model-map", "strong=gemini-4-carbon-high,strong.effort=high,all.effort=low"}},
+			{"harness default clears all.effort", []string{"--headless", "agy", "--model-map", "strong=gemini-4-carbon-high,strong.effort=harness default,all.effort=low"}},
+			{"cross-harness matching label effort", []string{"--harness", "claude", "--model-map", "@roast.harness=agy,@roast=gemini-4-carbon-high,@roast.effort=high"}},
+			{"unsuffixed base slug with low effort", []string{"--headless", "agy", "--model-map", "@roast=gemini-4-carbon,@roast.effort=low"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				runArgs := append([]string{"run", "--state-dir", filepath.Join(t.TempDir(), "s"), "--workspace", ws, "--run-id", "r-ok"}, tc.args...)
+				if code, _, er := singleCLI(def, runArgs...); code != 0 {
+					t.Fatalf("run(%v) failed (%d): %s", tc.args, code, er)
+				}
+			})
 		}
 
 		_, badRules, _ := wf.ParseModelMapSpec("@roast=gemini-4-bogus-slug")

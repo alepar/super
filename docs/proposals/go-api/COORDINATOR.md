@@ -672,9 +672,13 @@ qualified state names taking precedence over label matches):
 
 Headless agy children
 take canonical model ids from `agy models` (e.g. `gemini-4-hydrogen-low`,
-`gemini-4-neon-medium`, `gemini-4-carbon-high`) or `inherit` (which omits
-`--model`) via `--model-map agy.<tier>=<model>` or `@<label>=<model>`, pass `--effort <effort>` when
-an effort is set (e.g. `--model-map agy.<tier>.effort=high`), and refuse
+`gemini-4-neon-medium`, `gemini-4-carbon-high`), their unsuffixed base slugs
+(e.g. `gemini-4-carbon`, `gemini-4-neon`), or `inherit` (which omits
+`--model`) via `--model-map agy.<tier>=<model>` or `@<label>=<model>`, pass `--effort <effort>`
+for `inherit` and unsuffixed base slugs while omitting `--effort` when the model
+slug already embeds an effort suffix (so step-level `StartEffort` or retry
+escalation cannot conflict with a pinned slug), refuse explicit conflicting
+`--model-map` model+effort pairs at preflight, and refuse
 interactive-only subagent aliases (`flash_lite`, `flash`, `pro`). The engine adds
 no containment beyond the flags above. `run --headless-cmd harness=JSON-argv` replaces a harness's
 launch (placeholders `{workspace} {state} {run} {unit} {model} {effort}

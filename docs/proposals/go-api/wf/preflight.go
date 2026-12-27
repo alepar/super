@@ -87,10 +87,18 @@ func modelTiersCheck(def *Def) PreflightCheck {
 		}
 		if err != nil {
 			var mvErr *badModelValueError
-			if errors.As(err, &mvErr) && mvErr.hint != "" {
-				return &Refusal{
-					Cause:  errBadModelMap.Error() + ": " + mvErr.cause,
-					Remedy: fmt.Sprintf("run %s to list supported models", mvErr.hint),
+			if errors.As(err, &mvErr) {
+				if mvErr.hint != "" {
+					return &Refusal{
+						Cause:  errBadModelMap.Error() + ": " + mvErr.cause,
+						Remedy: fmt.Sprintf("run %s to list supported models", mvErr.hint),
+					}
+				}
+				if mvErr.remedy != "" {
+					return &Refusal{
+						Cause:  errBadModelMap.Error() + ": " + mvErr.cause,
+						Remedy: mvErr.remedy,
+					}
 				}
 			}
 			return &Refusal{Cause: strings.TrimPrefix(err.Error(), errBadModelMap.Error()+": "), Remedy: "fix --model-map: keys are a tier (light, standard, strong, top), all, <tier>.effort or all.effort, @<label>[.effort|.harness], or a model the refusal lists; a value the harness takes"}

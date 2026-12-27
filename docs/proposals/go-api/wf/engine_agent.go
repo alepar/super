@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 )
 
@@ -1034,6 +1035,9 @@ func (c *cycle) resolveDispatch(in *instance, h DispatchHints, coord string, sm 
 		d.Effort = escalatePinnedEffort(m.effort, r, k, effH, isHeadless, noEscalateRun)
 	} else {
 		d = applyDefaultEffortEscalation(d, r, k, effH, isHeadless, noEscalateRun, ov.effort)
+	}
+	if isHeadless {
+		d.Effort = harness.EffectiveHeadlessEffort(harness.HeadlessFor(effH), d.Model, d.Effort)
 	}
 	return d, nil
 }

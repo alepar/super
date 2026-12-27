@@ -259,6 +259,21 @@ type AgyModelEntry struct {
 	DisplayName string
 }
 
+var agyEffortSuffixes = [...]string{"none", "low", "medium", "high", "xhigh", "max"}
+
+// SplitAgyModelEffort splits an agy model slug into its unsuffixed base slug
+// and embedded effort tier when it ends with one of agy's recognized effort
+// suffixes ("-none", "-low", "-medium", "-high", "-xhigh", "-max") preceded by
+// a non-empty base slug. Otherwise ok is false and base is slug.
+func SplitAgyModelEffort(slug string) (base, effort string, ok bool) {
+	for _, eff := range agyEffortSuffixes {
+		if b, found := strings.CutSuffix(slug, "-"+eff); found && b != "" {
+			return b, eff, true
+		}
+	}
+	return slug, "", false
+}
+
 // ParseAgyModelsOutput parses `agy models` stdout into slug/display-name rows,
 // skipping header or status lines without a tab separator.
 func ParseAgyModelsOutput(raw string) []AgyModelEntry {

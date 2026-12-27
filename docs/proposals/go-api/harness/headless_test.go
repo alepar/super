@@ -103,9 +103,16 @@ func TestHeadlessArgvDefaultUnsandboxedAndConfinedModes(t *testing.T) {
 	agyRead := s
 	agyRead.Model = "gemini-4-neon-medium"
 	got = strings.Join(buildArgv(t, harness.HeadlessFor("agy"), agyRead), " ")
-	want = `agy --no-server --new-project --model gemini-4-neon-medium --effort high --mode auto --dangerously-skip-permissions --add-dir /s --output-format stream-json`
+	want = `agy --no-server --new-project --model gemini-4-neon-medium --mode auto --dangerously-skip-permissions --add-dir /s --output-format stream-json`
 	if got != want {
 		t.Errorf("agy default argv\n got %s\nwant %s", got, want)
+	}
+	agyBase := s
+	agyBase.Model = "gemini-4-neon"
+	got = strings.Join(buildArgv(t, harness.HeadlessFor("agy"), agyBase), " ")
+	want = `agy --no-server --new-project --model gemini-4-neon --effort high --mode auto --dangerously-skip-permissions --add-dir /s --output-format stream-json`
+	if got != want {
+		t.Errorf("agy base model argv\n got %s\nwant %s", got, want)
 	}
 	w := s
 	w.Writable = true
@@ -122,7 +129,7 @@ func TestHeadlessArgvDefaultUnsandboxedAndConfinedModes(t *testing.T) {
 	agyWrite := agyRead
 	agyWrite.Writable = true
 	got = strings.Join(buildArgv(t, harness.HeadlessFor("agy"), agyWrite), " ")
-	want = `agy --no-server --new-project --model gemini-4-neon-medium --effort high --mode auto --dangerously-skip-permissions --add-dir /s --output-format stream-json`
+	want = `agy --no-server --new-project --model gemini-4-neon-medium --mode auto --dangerously-skip-permissions --add-dir /s --output-format stream-json`
 	if got != want {
 		t.Errorf("writable agy default argv\n got %s\nwant %s", got, want)
 	}
@@ -995,7 +1002,7 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 			StateDir:      "/s",
 			WF:            "/bin/workflow",
 		}), " ")
-		wantRO := `agy --no-server --resume conv-agy-1 --model gemini-4-neon-medium --effort high --sandbox --add-dir /s --settings {"agentMode":"","permissions":{"allow":["command(/bin/workflow)","read_file(/w/**)","read_file(/s/**)","write_file(/s/**)","edit_file(/s/**)"],"deny":["write_file(/w/**)","write_file(/w)","edit_file(/w/**)","edit_file(/w)"]}} --output-format stream-json`
+		wantRO := `agy --no-server --resume conv-agy-1 --model gemini-4-neon-medium --sandbox --add-dir /s --settings {"agentMode":"","permissions":{"allow":["command(/bin/workflow)","read_file(/w/**)","read_file(/s/**)","write_file(/s/**)","edit_file(/s/**)"],"deny":["write_file(/w/**)","write_file(/w)","edit_file(/w/**)","edit_file(/w)"]}} --output-format stream-json`
 		if readOnly != wantRO {
 			t.Errorf("agy read-only resume argv\n got %s\nwant %s", readOnly, wantRO)
 		}
@@ -1006,13 +1013,13 @@ func TestHeadlessResumeArgvAndProfiles(t *testing.T) {
 		writable := strings.Join(buildArgv(t, ag, harness.HeadlessSpawn{
 			Mode:          harness.LaunchResume,
 			ParentSession: "conv-agy-2",
-			Model:         "gemini-4-neon-medium",
+			Model:         "gemini-4-neon",
 			Effort:        "medium",
 			Writable:      true,
 			Workspace:     "/w",
 			StateDir:      "/s",
 		}), " ")
-		wantWR := `agy --no-server --resume conv-agy-2 --model gemini-4-neon-medium --effort medium --mode auto --dangerously-skip-permissions --add-dir /s --output-format stream-json`
+		wantWR := `agy --no-server --resume conv-agy-2 --model gemini-4-neon --effort medium --mode auto --dangerously-skip-permissions --add-dir /s --output-format stream-json`
 		if writable != wantWR {
 			t.Errorf("agy writable resume argv\n got %s\nwant %s", writable, wantWR)
 		}

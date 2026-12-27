@@ -401,7 +401,7 @@ func TestDiscoverModelsAndDiscoveryHint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiscoverModels(agy, headless): %v", err)
 	}
-	wantHL := []string{"inherit", "gemini-4-neon-high", "gemini-4-carbon-high"}
+	wantHL := []string{"inherit", "gemini-4-neon-high", "gemini-4-neon", "gemini-4-carbon-high", "gemini-4-carbon"}
 	if !reflect.DeepEqual(gotHL, wantHL) {
 		t.Fatalf("DiscoverModels(agy, headless) = %v, want %v", gotHL, wantHL)
 	}

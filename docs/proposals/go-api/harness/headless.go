@@ -132,11 +132,13 @@ type StreamAccounting struct {
 
 // HeadlessSpec groups a headless CLI's static metadata and capabilities.
 type HeadlessSpec struct {
-	Env            HeadlessEnvSpec
-	Capabilities   HeadlessCapabilities
-	Accounting     StreamAccounting
-	EffortLadder   []string
-	PromptDelivery PromptDeliverySpec
+	Env                 HeadlessEnvSpec
+	Capabilities        HeadlessCapabilities
+	Accounting          StreamAccounting
+	EffortLadder        []string
+	PromptDelivery      PromptDeliverySpec
+	ValidateModelEffort func(model, effort string) error
+	EffectiveEffort     func(model, effort string) string
 }
 
 // LaunchMode selects the session lifecycle mode of one headless child launch.
@@ -516,6 +518,30 @@ func HeadlessFor(name string) Headless {
 		a = u.Unwrap()
 	}
 	return nil
+}
+
+// ValidateHeadlessModelEffort runs hl's optional Spec().ValidateModelEffort
+// validator, returning nil when hl is nil or declares no pair validator.
+func ValidateHeadlessModelEffort(hl Headless, model, effort string) error {
+	if hl == nil {
+		return nil
+	}
+	if fn := hl.Spec().ValidateModelEffort; fn != nil {
+		return fn(model, effort)
+	}
+	return nil
+}
+
+// EffectiveHeadlessEffort runs hl's optional Spec().EffectiveEffort normalizer,
+// returning effort unchanged when hl is nil or declares none.
+func EffectiveHeadlessEffort(hl Headless, model, effort string) string {
+	if hl == nil {
+		return effort
+	}
+	if fn := hl.Spec().EffectiveEffort; fn != nil {
+		return fn(model, effort)
+	}
+	return effort
 }
 
 var canonicalEfforts = [...]string{"low", "medium", "high", "xhigh", "max"}

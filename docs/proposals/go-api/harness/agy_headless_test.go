@@ -97,9 +97,18 @@ func TestAgyHeadlessArgv(t *testing.T) {
 			t.Fatalf("canonical model without effort argv: %v", noEffortArgv)
 		}
 
-		canonArgv := agyBuildArgv(t, ag, harness.HeadlessSpawn{Model: "gemini-4-carbon-high", Effort: "xhigh"})
-		if !strings.Contains(strings.Join(canonArgv, " "), "--model gemini-4-carbon-high --effort xhigh") {
-			t.Fatalf("canonical model + effort argv: %v", canonArgv)
+		// Effort-suffixed canonical model omits --effort even when s.Effort is set (conflicting or matching).
+		for _, eff := range []string{"low", "medium", "high", "xhigh"} {
+			suffixedArgv := agyBuildArgv(t, ag, harness.HeadlessSpawn{Model: "gemini-4-carbon-high", Effort: eff})
+			if !strings.Contains(strings.Join(suffixedArgv, " "), "--model gemini-4-carbon-high") || slices.Contains(suffixedArgv, "--effort") {
+				t.Fatalf("effort-suffixed model + effort %q must omit --effort: %v", eff, suffixedArgv)
+			}
+		}
+
+		// Unsuffixed base model slug passes --effort through cleanly.
+		baseArgv := agyBuildArgv(t, ag, harness.HeadlessSpawn{Model: "gemini-4-carbon", Effort: "low"})
+		if !strings.Contains(strings.Join(baseArgv, " "), "--model gemini-4-carbon --effort low") {
+			t.Fatalf("unsuffixed base model + effort argv: %v", baseArgv)
 		}
 	})
 
@@ -381,6 +390,80 @@ func TestAgyHeadlessCheckModel(t *testing.T) {
 	}
 	if err := mc("gemini-4-neon-medium"); err == nil || !strings.Contains(err.Error(), "inherit, flash_lite, flash, pro") {
 		t.Errorf("interactive agy.CheckModel(canonical) = %v, want tier-only refusal", err)
+	}
+}
+
+func TestAgyHeadlessValidateModelEffortAndEffectiveEffort(t *testing.T) {
+	hl := harness.HeadlessFor("agy")
+	for _, tc := range []struct {
+		model  string
+		effort string
+	}{
+		{"", "low"},
+		{"inherit", "low"},
+		{"gemini-4-carbon-high", ""},
+		{"gemini-4-carbon-high", "high"},
+		{"gemini-4-neon-xhigh", "xhigh"},
+		{"gemini-4-carbon", "low"},
+		{"gemini-4-carbon", "high"},
+		{"gemini-pro-orchestrator", ""},
+	} {
+		if err := harness.ValidateHeadlessModelEffort(hl, tc.model, tc.effort); err != nil {
+			t.Errorf("ValidateHeadlessModelEffort(%q, %q) = %v, want nil", tc.model, tc.effort, err)
+		}
+	}
+	for _, tc := range []struct {
+		model    string
+		effort   string
+		wantBase string
+	}{
+		{"gemini-4-carbon-high", "low", "gemini-4-carbon"},
+		{"gemini-4-carbon-high", "xhigh", "gemini-4-carbon"},
+		{"gemini-4-neon-medium", "high", "gemini-4-neon"},
+		{"claude-opus-5-5-low", "high", "claude-opus-5-5"},
+	} {
+		err := harness.ValidateHeadlessModelEffort(hl, tc.model, tc.effort)
+		if err == nil {
+			t.Errorf("ValidateHeadlessModelEffort(%q, %q) = nil, want conflict error", tc.model, tc.effort)
+			continue
+		}
+		if !strings.Contains(err.Error(), "conflicts with effort") || !strings.Contains(err.Error(), tc.wantBase) {
+			t.Errorf("ValidateHeadlessModelEffort(%q, %q) = %v, want conflict + base slug %q", tc.model, tc.effort, err, tc.wantBase)
+		}
+	}
+
+	// EffectiveHeadlessEffort reports the slug's embedded effort for suffixed agy models,
+	// preserves effort for unsuffixed/inherit models, and leaves custom/other harnesses unchanged.
+	for _, tc := range []struct {
+		model  string
+		effort string
+		want   string
+	}{
+		{"gemini-4-carbon-high", "low", "high"},
+		{"gemini-4-carbon-high", "medium", "high"},
+		{"gemini-4-carbon-high", "xhigh", "high"},
+		{"gemini-4-carbon-high", "", "high"},
+		{"gemini-4-carbon-none", "low", ""},
+		{"gemini-4-carbon", "low", "low"},
+		{"gemini-4-carbon", "", ""},
+		{"inherit", "low", "low"},
+		{"", "low", "low"},
+	} {
+		if got := harness.EffectiveHeadlessEffort(hl, tc.model, tc.effort); got != tc.want {
+			t.Errorf("EffectiveHeadlessEffort(agy, %q, %q) = %q, want %q", tc.model, tc.effort, got, tc.want)
+		}
+	}
+	if err := harness.ValidateHeadlessModelEffort(harness.HeadlessFor("claude"), "claude-opus-5-5-high", "low"); err != nil {
+		t.Errorf("ValidateHeadlessModelEffort(claude) = %v, want nil (no optional pair validator)", err)
+	}
+	if got := harness.EffectiveHeadlessEffort(harness.HeadlessFor("claude"), "claude-opus-5-5-high", "low"); got != "low" {
+		t.Errorf("EffectiveHeadlessEffort(claude) = %q, want %q", got, "low")
+	}
+	if err := harness.ValidateHeadlessModelEffort(nil, "gemini-4-carbon-high", "low"); err != nil {
+		t.Errorf("ValidateHeadlessModelEffort(nil) = %v, want nil", err)
+	}
+	if got := harness.EffectiveHeadlessEffort(nil, "gemini-4-carbon-high", "low"); got != "low" {
+		t.Errorf("EffectiveHeadlessEffort(nil) = %q, want %q", got, "low")
 	}
 }
 

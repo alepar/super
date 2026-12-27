@@ -64,6 +64,17 @@ func drGateDef() *wf.Def {
 // claude unit (each at the top tier, as in "a fable class subagent on
 // codex"), and one on the other family.
 func familyDefs() []wf.Registration {
+	startLow := wf.New("family-agy-start-effort")
+	a := wf.NewAgent[clAsk, clAnswer](startLow)
+	done := wf.NewTerminal[clDone](startLow, wf.Success)
+	gaveUp := wf.NewTerminal[clGaveUp](startLow, wf.Stopped)
+	startLow.OnFailure(wf.Blocked, gaveUp)
+	startLow.OnFailure(wf.Unavailable, gaveUp)
+	a.Spec(wf.PromptText("Say hello."), wf.Retry[clAsk](wf.Const(2), a.To(gaveUp, "gave up")).StartEffort("low"))
+	next := a.To(done, "ok")
+	a.Route(func(clAnswer, wf.Ctx) wf.Edge[clAsk] { return next }, next)
+	a.Dispatch(wf.ModelTier(wf.TierStrong), wf.OnFamily(wf.FamilyNamed("agy")))
+
 	return []wf.Registration{
 		{Def: clFamilyDef("family-codex", wf.FamilyNamed("codex"), wf.TierTop)},
 		{Def: clFamilyDef("family-claude", wf.FamilyNamed("claude"), wf.TierTop)},
@@ -74,6 +85,7 @@ func familyDefs() []wf.Registration {
 		{Def: clFamilyDef("family-claude-writable", wf.FamilyNamed("claude"), wf.TierTop, wf.Writable())},
 		{Def: clFamilyDef("family-agy", wf.FamilyNamed("agy"), wf.TierTop)},
 		{Def: clFamilyDef("family-agy-writable", wf.FamilyNamed("agy"), wf.TierTop, wf.Writable())},
+		{Def: startLow},
 	}
 }
 
@@ -1372,10 +1384,13 @@ func TestHeadlessAgyEndToEndAndControls(t *testing.T) {
 		}
 		argv, env := e2.fake("agy")
 		gotArgv := strings.Join(argv, " ")
-		for _, want := range []string{"--no-server --new-project", "--model gemini-4-carbon-high --effort high", "--mode auto --dangerously-skip-permissions", "--output-format stream-json"} {
+		for _, want := range []string{"--no-server --new-project", "--model gemini-4-carbon-high", "--mode auto --dangerously-skip-permissions", "--output-format stream-json"} {
 			if !strings.Contains(gotArgv, want) {
 				t.Errorf("agy argv lacks %q:\n%s", want, gotArgv)
 			}
+		}
+		if strings.Contains(gotArgv, "--effort") {
+			t.Errorf("effort-suffixed agy model must omit --effort:\n%s", gotArgv)
 		}
 		if strings.Contains(gotArgv, "--sandbox") {
 			t.Errorf("agy default argv unexpectedly includes --sandbox:\n%s", gotArgv)
@@ -1389,6 +1404,136 @@ func TestHeadlessAgyEndToEndAndControls(t *testing.T) {
 			if strings.HasPrefix(kv, "=") {
 				t.Errorf("agy child env contains malformed empty-key entry %q", kv)
 			}
+		}
+	})
+
+	t.Run("effort-suffixed model omits step StartEffort and preflight refuses explicit conflicting effort", func(t *testing.T) {
+		// Explicit conflicting --model-map fails fast at run preflight.
+		eBad := newHeadlessE2E(t, "claude")
+		if code, _, er := eBad.call("run", "family-other", "--run-id", "r-conflict", "--workspace", eBad.ws,
+			"--family", "claude=agy",
+			"--model-map", "agy.strong=gemini-4-carbon-high,agy.strong.effort=low"); code != 2 || !strings.Contains(er, "conflicts with effort") || !strings.Contains(er, "gemini-4-carbon") || !strings.Contains(er, "fix:") {
+			t.Fatalf("conflicting agy model+effort = (%d, %q), want exit 2 preflight refusal", code, er)
+		}
+
+		// Step StartEffort("low") with effort-suffixed canonical slug passes preflight,
+		// omits --effort at launch, and reports effective effort "high" (not "low")
+		// in journaled dispatch/launch records and usage output.
+		eSuffixed := newHeadlessE2E(t, "claude")
+		eSuffixed.must("run", "family-agy-start-effort", "--run-id", "r1", "--workspace", eSuffixed.ws,
+			"--model-map", "agy.strong=gemini-4-carbon-high")
+		claim, _ := eSuffixed.offer("agy")
+		eSuffixed.must("spawn", "r1", "--claim", claim)
+		jSuf := eSuffixed.waitJournal(`"run_ended"`)
+		if !strings.Contains(jSuf, `"Outcome":"success"`) {
+			t.Fatalf("agy StartEffort with suffixed slug did not succeed:\n%s", jSuf)
+		}
+		argvSuf, _ := eSuffixed.fake("agy")
+		gotSuf := strings.Join(argvSuf, " ")
+		if !strings.Contains(gotSuf, "--model gemini-4-carbon-high") || strings.Contains(gotSuf, "--effort") {
+			t.Errorf("suffixed slug with StartEffort must emit --model without --effort:\n%s", gotSuf)
+		}
+		if strings.Contains(jSuf, `"Effort":"low"`) || !strings.Contains(jSuf, `"Effort":"high"`) {
+			t.Errorf("suffixed slug journal must report effective Effort=\"high\", never \"low\":\n%s", jSuf)
+		}
+		usageSuf := eSuffixed.must("usage", "r1", "--json")
+		var usageRep struct {
+			Units []struct {
+				Model  string `json:"model"`
+				Effort string `json:"effort"`
+			} `json:"units"`
+		}
+		if err := json.Unmarshal([]byte(usageSuf), &usageRep); err != nil {
+			t.Fatalf("unmarshal usage report: %v\n%s", err, usageSuf)
+		}
+		if len(usageRep.Units) != 1 || usageRep.Units[0].Model != "gemini-4-carbon-high" || usageRep.Units[0].Effort != "high" {
+			t.Errorf("suffixed slug usage units = %+v, want [{Model:gemini-4-carbon-high Effort:high}]", usageRep.Units)
+		}
+
+		// Unsuffixed base slug with StartEffort("low") passes --model <base> --effort low cleanly
+		// and reports effective effort "low".
+		eBase := newHeadlessE2E(t, "claude")
+		eBase.must("run", "family-agy-start-effort", "--run-id", "r1", "--workspace", eBase.ws,
+			"--model-map", "agy.strong=gemini-4-carbon")
+		claimBase, _ := eBase.offer("agy")
+		eBase.must("spawn", "r1", "--claim", claimBase)
+		jBase := eBase.waitJournal(`"run_ended"`)
+		if !strings.Contains(jBase, `"Outcome":"success"`) {
+			t.Fatalf("agy StartEffort with unsuffixed base slug did not succeed:\n%s", jBase)
+		}
+		argvBase, _ := eBase.fake("agy")
+		gotBase := strings.Join(argvBase, " ")
+		if !strings.Contains(gotBase, "--model gemini-4-carbon --effort low") {
+			t.Errorf("unsuffixed base slug with StartEffort must pass --effort low:\n%s", gotBase)
+		}
+		if !strings.Contains(jBase, `"Effort":"low"`) {
+			t.Errorf("unsuffixed base slug journal must report Effort=\"low\":\n%s", jBase)
+		}
+
+		// Verify across retry escalation (k=0 StartEffort("low") -> k=1 escalation "medium"):
+		// pinned suffixed slug keeps effective effort "high" on every attempt, whereas unsuffixed
+		// base slug escalates "low" -> "medium".
+		retryDef := wf.New("agy-retry-effective-effort")
+		ra := wf.NewAgent[clAsk, clAnswer](retryDef)
+		rDone := wf.NewTerminal[clDone](retryDef, wf.Success)
+		rStop := wf.NewTerminal[clGaveUp](retryDef, wf.Stopped)
+		retryDef.OnFailure(wf.Blocked, rStop)
+		retryDef.OnFailure(wf.Unavailable, rStop)
+		ra.Spec(
+			wf.PromptText("Say hello."),
+			wf.Retry[clAsk](wf.Const(2), ra.To(rStop, "exhausted")).StartEffort("low"),
+			wf.Checkf("must-be-ok", func(ans clAnswer, _ wf.Ctx) error {
+				if !ans.OK {
+					return fmt.Errorf("not ok")
+				}
+				return nil
+			}),
+		)
+		rNext := ra.To(rDone, "ok")
+		ra.Route(func(clAnswer, wf.Ctx) wf.Edge[clAsk] { return rNext }, rNext)
+		ra.Dispatch(wf.ModelTier(wf.TierStrong), wf.OnFamily(wf.FamilyNamed("agy")))
+
+		for _, tc := range []struct {
+			name        string
+			model       string
+			wantEfforts [2]string
+		}{
+			{"pinned suffixed slug stays high across retry", "gemini-4-carbon-high", [2]string{"high", "high"}},
+			{"unsuffixed base slug escalates low to medium", "gemini-4-carbon", [2]string{"low", "medium"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				eng := wf.NewEngine(wf.FileJournal(t.TempDir()), wf.NewAdapters(), wf.EngineOptions{
+					Defs:     []*wf.Def{retryDef},
+					Harness:  "claude",
+					ModelMap: map[string]string{"agy.strong": tc.model},
+				}).(*wf.Engine)
+				runID, err := eng.Run(retryDef, nil, nil)
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				ins1, err := eng.HandOut(runID, 1)
+				if err != nil || len(ins1) != 1 {
+					t.Fatalf("HandOut #1 = (%+v, %v)", ins1, err)
+				}
+				if ins1[0].Dispatch.Model != tc.model || ins1[0].Dispatch.Effort != tc.wantEfforts[0] {
+					t.Fatalf("attempt 1 dispatch = (%q, %q), want (%q, %q)",
+						ins1[0].Dispatch.Model, ins1[0].Dispatch.Effort, tc.model, tc.wantEfforts[0])
+				}
+				if _, err := eng.PromptFetch(runID, "", ins1[0].Claim); err != nil {
+					t.Fatalf("PromptFetch #1: %v", err)
+				}
+				if _, err := eng.Done(runID, ins1[0].Name, wf.Submission{Output: json.RawMessage(`{"OK":false}`)}); err != nil {
+					t.Fatalf("refusal Done #1: %v", err)
+				}
+				ins2, err := eng.HandOut(runID, 1)
+				if err != nil || len(ins2) != 1 {
+					t.Fatalf("HandOut #2 = (%+v, %v)", ins2, err)
+				}
+				if ins2[0].Dispatch.Model != tc.model || ins2[0].Dispatch.Effort != tc.wantEfforts[1] {
+					t.Fatalf("attempt 2 dispatch = (%q, %q), want (%q, %q)",
+						ins2[0].Dispatch.Model, ins2[0].Dispatch.Effort, tc.model, tc.wantEfforts[1])
+				}
+			})
 		}
 	})
 

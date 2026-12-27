@@ -322,8 +322,20 @@ func checkLabelTargetValuesWith(def *Def, coord string, cfg *HeadlessConfig, rul
 	}
 
 	labelHarness := map[string]string{}
+	labelEffort := map[string]string{}
 	for _, r := range rules {
-		if r.Attr != LabelRuleHarness {
+		switch r.Attr {
+		case LabelRuleEffort:
+			if _, exists := labelEffort[r.Label]; !exists {
+				if r.Value != EffortHarnessDefault {
+					labelEffort[r.Label] = r.Value
+				} else {
+					labelEffort[r.Label] = ""
+				}
+			}
+			continue
+		case LabelRuleHarness:
+		default:
 			continue
 		}
 		h := normalizeHarness(r.Value)
@@ -383,6 +395,12 @@ func checkLabelTargetValuesWith(def *Def, coord string, cfg *HeadlessConfig, rul
 			checkedRule[m.modelLabel] = true
 			if err := validateModel(m.modelLabel, m.model, effH, isHeadless); err != nil {
 				firstErr = err
+				return
+			}
+			if isHeadless && m.effortSet && m.effort != "" {
+				if err := validateTargetModelEffort("@"+m.modelLabel, m.model, m.effort, effH, true); err != nil {
+					firstErr = err
+				}
 			}
 		})
 	}
@@ -395,13 +413,21 @@ func checkLabelTargetValuesWith(def *Def, coord string, cfg *HeadlessConfig, rul
 			continue
 		}
 		if lh, ok := labelHarness[r.Label]; ok {
-			if err := validateModel(r.Label, r.Value, lh, all != "" || lh != normCoord); err != nil {
+			isHL := all != "" || lh != normCoord
+			if err := validateModel(r.Label, r.Value, lh, isHL); err != nil {
+				return err
+			}
+			if err := validateTargetModelEffort("@"+r.Label, r.Value, labelEffort[r.Label], lh, isHL); err != nil {
 				return err
 			}
 			continue
 		}
 		if (def == nil || labelReachesPrimary[r.Label]) && primary != "" {
-			if err := validateModel(r.Label, r.Value, primary, all != ""); err != nil {
+			isHL := all != ""
+			if err := validateModel(r.Label, r.Value, primary, isHL); err != nil {
+				return err
+			}
+			if err := validateTargetModelEffort("@"+r.Label, r.Value, labelEffort[r.Label], primary, isHL); err != nil {
 				return err
 			}
 		}

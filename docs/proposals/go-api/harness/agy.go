@@ -94,7 +94,7 @@ func isAgyDisplayModel(model string) bool {
 	return true
 }
 
-const agyModelDiscoveryHint = "agy models (column 2 display names for interactive invoke_subagent plus inherit, flash_lite, flash, pro; column 1 canonical slugs plus inherit for headless)"
+const agyModelDiscoveryHint = "agy models (column 2 display names for interactive invoke_subagent plus inherit, flash_lite, flash, pro; column 1 canonical slugs, their unsuffixed base slugs, plus inherit for headless)"
 
 func agyListModels(ctx context.Context, env Env, bin string, headless bool) ([]string, error) {
 	out, err := runDiscoveryCommand(ctx, env, cmp.Or(bin, "agy"), "models")
@@ -117,6 +117,9 @@ func agyListModels(ctx context.Context, env Env, bin string, headless bool) ([]s
 		add(agyInherit)
 		for _, e := range entries {
 			add(e.Slug)
+			if base, _, ok := form.SplitAgyModelEffort(e.Slug); ok {
+				add(base)
+			}
 		}
 		return models, nil
 	}
