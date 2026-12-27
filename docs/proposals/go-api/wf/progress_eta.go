@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// progressETAMinSamples is the minimum completed units required in a bounded
-// progress track before emitting an ETA range (cold-start abstention).
+// progressETAMinSamples is the minimum completed units required in a progress
+// track before emitting a phase ETA range (cold-start abstention).
 const progressETAMinSamples = 2
 
 // ProgressEffectData is the journaled payload of a workflow-declared progress
@@ -44,7 +44,8 @@ func (w workProgressEffect) effect() string {
 // SetProgress sets a named phase progress track's Total, Done, and Bounded
 // state when the edge is taken. Total and Done may be amended on any later
 // transition. Setting bounded=false marks Total as a lower bound (>= Total)
-// and withholds any ETA until the scope is closed.
+// and labels the track "(scope open)" so readers see any shown ETA is computed
+// from the currently known total assuming no further work is added.
 func SetProgress(track string, total, done int, bounded bool) Effect {
 	return workProgressEffect{d: ProgressEffectData{
 		Track:   track,
@@ -567,7 +568,7 @@ func (c *cycle) statusProgressTracks(rs *RunStatus, now time.Time) []ProgressTra
 		}
 		observedDone := wt.Done - wt.BaselineDone
 		rem := wt.Total - wt.Done
-		if !paused && wt.Bounded && rem > 0 {
+		if !paused && rem > 0 {
 			if observedDone < progressETAMinSamples || len(wt.Samples) < progressETAMinSamples {
 				pt.Learning = true
 			} else {
@@ -615,7 +616,7 @@ func (c *cycle) autoMapProgress(in *instance, n *node, k *mapKind, now time.Time
 		Paused:  paused,
 	}
 	rem := total - done
-	if !paused && bounded && rem > 0 {
+	if !paused && rem > 0 {
 		if done < progressETAMinSamples {
 			pt.Learning = true
 		} else if lo, hi, ok := estimateAutoProgressETA(completed, active, rem, k.parallel); ok {
@@ -683,7 +684,7 @@ func (c *cycle) autoGraphProgress(in *instance, n *node, k *spawnGraphKind, now 
 		Paused:       paused,
 	}
 	rem := total - done
-	if !paused && bounded && rem > 0 {
+	if !paused && rem > 0 {
 		if done < progressETAMinSamples {
 			pt.Learning = true
 		} else if lo, hi, ok := estimateAutoProgressETA(completed, active, rem, parCap); ok {

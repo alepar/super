@@ -1019,7 +1019,8 @@ func (m *Map[S, I, K, R]) Dispatch(opts ...DispatchOption) *Map[S, I, K, R] {
 
 // TrackProgress attaches an opt-in phase progress track to this Map state.
 // The engine times non-cancelled child executions automatically and emits a
-// phase ETA range once at least two items finish (when not Requery).
+// phase ETA range once at least two items finish (marking Requery maps
+// "(scope open)" so readers see the estimate assumes no more items are added).
 func (m *Map[S, I, K, R]) TrackProgress(name string) *Map[S, I, K, R] {
 	m.k.progressTrack = name
 	return m

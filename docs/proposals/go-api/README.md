@@ -175,11 +175,13 @@ Active tracks are surfaced in `RunStatus.ProgressTracks`
 (`[]wf.ProgressTrackStatus`) and rendered one line per track by `wf.RenderStatus`
 (hidden once the phase exits or the run ends):
 
-- Open scopes render `done/≥total (scope open)` and withhold any ETA.
-- Bounded tracks render `done/total (learning)` until at least two units finish
-  (`k_min = 2`), then a coarse, right-skew-aware `[lo, hi]` phase ETA range
-  (`phase eta 4m-9m`) that never collapses to zero when an active unit runs
-  longer than earlier completions.
+- Open scopes render `done/≥total (scope open)` (and `(+N added)` when
+  expanded) so readers see the total is a lower bound that may still grow.
+- Tracks render `(learning)` (or `(scope open, learning)`) until at least two
+  units finish (`k_min = 2`), then a coarse, right-skew-aware `[lo, hi]` phase
+  ETA range (`phase eta 4m-9m`) computed from the currently known total
+  (assuming no further work is added) that never collapses to zero when an
+  active unit runs longer than earlier completions.
 - When the run is paused, stopped on a breakpoint/budget, or blocked on a human
   gate or approval hold, tracks render `· paused` and suppress the ETA until
   resumed.

@@ -180,9 +180,10 @@ engine emits no ETA.
   already-finished work as the initial `done` baseline so pace reflects only newly
   observed progress.
 - **Hazards:** Never mark an open scope `bounded=true` while work can still be
-  discovered or added—a prematurely closed total yields a misleading ETA that jumps
-  backward when scope grows. Skip tracks on single-step or heterogeneous phases where
-  finished items do not predict remaining ones. Because `TrackProgress` affects
+  discovered or added—open scopes already show a provisional `(scope open)` ETA from
+  the currently known total, whereas a prematurely closed total hides `≥` / `(scope open)`
+  and presents a growing queue as fixed. Skip tracks on single-step or heterogeneous phases
+  where finished items do not predict remaining ones. Because `TrackProgress` affects
   `Def.Hash()`, compare renders and hashes before adopting a live journal.
 
 ## Clean Go builders and seams

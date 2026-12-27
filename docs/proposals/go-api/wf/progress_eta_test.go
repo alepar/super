@@ -327,8 +327,20 @@ func TestRenderProgressTrackFormats(t *testing.T) {
 			want: "progress tasks: 3/10 · phase eta 4m-9m",
 		},
 		{
-			pt:   ProgressTrackStatus{Name: "wave", Done: 2, Total: 6, Bounded: false, AmendedDelta: 2},
-			want: "progress wave: 2/≥6 (+2 added) (scope open)",
+			pt:   ProgressTrackStatus{Name: "wave", Done: 1, Total: 4, Bounded: false, AmendedDelta: 2, Learning: true},
+			want: "progress wave: 1/≥4 (+2 added) (scope open, learning)",
+		},
+		{
+			pt:   ProgressTrackStatus{Name: "wave", Done: 2, Total: 6, Bounded: false, AmendedDelta: 2, ETAKnown: true, ETALow: 4 * time.Minute, ETAHigh: 9 * time.Minute},
+			want: "progress wave: 2/≥6 (+2 added) (scope open) · phase eta 4m-9m",
+		},
+		{
+			pt:   ProgressTrackStatus{Name: "wave", Done: 2, Total: 6, Bounded: false, Paused: true},
+			want: "progress wave: 2/≥6 (scope open) · paused",
+		},
+		{
+			pt:   ProgressTrackStatus{Name: "wave", Done: 4, Total: 4, Bounded: false},
+			want: "progress wave: 4/≥4 (scope open)",
 		},
 		{
 			pt:   ProgressTrackStatus{Name: "review", Done: 2, Total: 4, Bounded: true, AmendedDelta: -1, ETAKnown: true, ETALow: 2 * time.Minute, ETAHigh: 4 * time.Minute},
@@ -510,7 +522,7 @@ func TestProgressETAAutoMapBoundedAndRequery(t *testing.T) {
 		t.Fatalf("ended status phase=%s tracks=%+v, want ended with no active tracks", st.Phase, st.ProgressTracks)
 	}
 
-	// 2. Requery Map: always scope open, never emits ETA even after 2+ finished.
+	// 2. Requery Map: stays scope open, shows learning before 2 finish, then provisional ETA with (scope open).
 	now = t0
 	state2 := t.TempDir()
 	dReq := makeDef("map-requery", true)
@@ -529,6 +541,17 @@ func TestProgressETAAutoMapBoundedAndRequery(t *testing.T) {
 	if err != nil || len(rins) != 2 {
 		t.Fatalf("requery Next = %d, %v", len(rins), err)
 	}
+	// 0/≥5: open + learning, no ETA yet.
+	st2Init, err := e2.Status(run2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pt := st2Init.ProgressTracks[0]; pt.Bounded || !pt.Learning || pt.ETAKnown {
+		t.Fatalf("requery initial track = %+v, want open+learning", pt)
+	}
+	if rendered := RenderStatus(st2Init); !strings.Contains(rendered, "progress tasks: 0/≥5 (scope open, learning)") {
+		t.Fatalf("requery initial RenderStatus:\n%s", rendered)
+	}
 	now = now.Add(60 * time.Second)
 	for _, in := range rins {
 		if _, err := e2.Submit(run2, Submission{Token: in.Token, Output: json.RawMessage(`"ok"`)}); err != nil {
@@ -542,11 +565,11 @@ func TestProgressETAAutoMapBoundedAndRequery(t *testing.T) {
 	if len(st2.ProgressTracks) != 1 {
 		t.Fatalf("requery tracks = %+v", st2.ProgressTracks)
 	}
-	if pt2 := st2.ProgressTracks[0]; pt2.Bounded || pt2.ETAKnown || pt2.Learning || pt2.Done != 2 {
-		t.Fatalf("requery track = %+v, want open/no-ETA with Done=2", pt2)
+	if pt2 := st2.ProgressTracks[0]; pt2.Bounded || !pt2.ETAKnown || pt2.Learning || pt2.Done != 2 {
+		t.Fatalf("requery track = %+v, want open + provisional ETA with Done=2", pt2)
 	}
-	if rendered := RenderStatus(st2); !strings.Contains(rendered, "(scope open)") {
-		t.Fatalf("requery RenderStatus missing scope open:\n%s", rendered)
+	if rendered := RenderStatus(st2); !strings.Contains(rendered, "progress tasks: 2/≥5 (scope open) · phase eta ") {
+		t.Fatalf("requery RenderStatus missing open-scope ETA:\n%s", rendered)
 	}
 }
 
@@ -576,19 +599,20 @@ func TestProgressETAAutoSpawnGraphDynamic(t *testing.T) {
 			Nodes: []NodeSpec{
 				{ID: "n1", Template: "worker", Input: "n1"},
 				{ID: "n2", Template: "worker", Input: "n2"},
+				{ID: "n3", Template: "worker", Input: "n3"},
 			},
 		}, nil
 	}).
 		Template("worker", chTyped).
 		Bounds(GraphBounds{MaxNodes: 10, MaxDepth: 4, MaxExpandRounds: 1}).
-		Parallel(2).
+		Parallel(3).
 		TrackProgress("wave").
 		OnNodeSettled(func(snap GraphSnapshot, settled SettledNode) (GraphDelta, error) {
 			if settled.ID == "n1" {
 				return GraphDelta{
 					Nodes: []NodeSpec{
-						{ID: "n3", Template: "worker", Input: "n3"},
 						{ID: "n4", Template: "worker", Input: "n4"},
+						{ID: "n5", Template: "worker", Input: "n5"},
 					},
 				}, nil
 			}
@@ -614,40 +638,36 @@ func TestProgressETAAutoSpawnGraphDynamic(t *testing.T) {
 		t.Fatal(err)
 	}
 	ins, err := e.Next(run, "")
-	if err != nil || len(ins) != 2 {
+	if err != nil || len(ins) != 3 {
 		t.Fatalf("sg initial Next = %d, %v", len(ins), err)
 	}
 
-	// Initially open because n1/n2 are at ExpandRound 0 < MaxExpandRounds 1.
+	// Initially open + learning because 0 finished and n1/n2/n3 are expandable.
 	st, err := e.Status(run)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(st.ProgressTracks) != 1 || st.ProgressTracks[0].Bounded || st.ProgressTracks[0].ETAKnown {
-		t.Fatalf("initial sg track = %+v, want open/no-ETA", st.ProgressTracks)
+	if len(st.ProgressTracks) != 1 || st.ProgressTracks[0].Bounded || !st.ProgressTracks[0].Learning || st.ProgressTracks[0].ETAKnown {
+		t.Fatalf("initial sg track = %+v, want open+learning", st.ProgressTracks)
 	}
 
-	// Settle n1 -> OnNodeSettled adds n3, n4 (ExpandRound 1); n2 still expandable so still open, with AmendedDelta=+2.
-	var n1Tok, n2Tok string
+	// Settle n1 -> OnNodeSettled adds n4, n5 (ExpandRound 1); 1 done -> still open + learning with AmendedDelta=+2.
+	toks := map[string]string{}
 	for _, in := range ins {
-		if strings.HasSuffix(in.Child, ":n1") || strings.Contains(in.Name, "n1") {
-			n1Tok = in.Token
-		} else {
-			n2Tok = in.Token
+		for _, id := range []string{"n1", "n2", "n3"} {
+			if strings.HasSuffix(in.Child, ":"+id) || strings.Contains(in.Name, id) {
+				toks[id] = in.Token
+			}
 		}
 	}
-	// Resolve exact token for n1 via child ID lookup in status/instance if names are opaque.
-	if n1Tok == "" || n2Tok == "" {
-		n1Tok, n2Tok = ins[0].Token, ins[1].Token
+	if toks["n1"] == "" || toks["n2"] == "" || toks["n3"] == "" {
+		toks["n1"], toks["n2"], toks["n3"] = ins[0].Token, ins[1].Token, ins[2].Token
 	}
-	// Ensure we submit n1 first by checking child key from status.
 	now = now.Add(60 * time.Second)
-	if _, err := e.Submit(run, Submission{Token: n1Tok, Output: json.RawMessage(`"ok"`)}); err != nil {
+	if _, err := e.Submit(run, Submission{Token: toks["n1"], Output: json.RawMessage(`"ok"`)}); err != nil {
 		t.Fatal(err)
 	}
-	// Trigger expansion by calling Next.
-	insWave2, err := e.Next(run, "")
-	if err != nil {
+	if _, err := e.Next(run, ""); err != nil {
 		t.Fatal(err)
 	}
 	st, err = e.Status(run)
@@ -658,17 +678,16 @@ func TestProgressETAAutoSpawnGraphDynamic(t *testing.T) {
 		t.Fatalf("after n1 tracks = %+v", st.ProgressTracks)
 	}
 	pt := st.ProgressTracks[0]
-	if pt.Total != 4 || pt.Done != 1 || pt.Bounded || pt.AmendedDelta != 2 {
-		t.Fatalf("after n1 expansion track = %+v, want done=1 total=4 open amended=+2", pt)
+	if pt.Total != 5 || pt.Done != 1 || pt.Bounded || !pt.Learning || pt.ETAKnown || pt.AmendedDelta != 2 {
+		t.Fatalf("after n1 expansion track = %+v, want done=1 total=5 open learning amended=+2", pt)
 	}
-	if rendered := RenderStatus(st); !strings.Contains(rendered, "progress wave: 1/≥4 (+2 added) (scope open)") {
+	if rendered := RenderStatus(st); !strings.Contains(rendered, "progress wave: 1/≥5 (+2 added) (scope open, learning)") {
 		t.Fatalf("RenderStatus after expansion:\n%s", rendered)
 	}
 
-	// Settle n2 -> no expandable nodes remain (n3, n4 are at ExpandRound 1 == MaxExpandRounds),
-	// so track becomes bounded, AmendedDelta resets to 0, and ETA appears (2 done, 4 total)!
+	// Settle n2 -> 2 done while n3 is still expandable: scope stays open AND provisional ETA appears!
 	now = now.Add(90 * time.Second)
-	if _, err := e.Submit(run, Submission{Token: n2Tok, Output: json.RawMessage(`"ok"`)}); err != nil {
+	if _, err := e.Submit(run, Submission{Token: toks["n2"], Output: json.RawMessage(`"ok"`)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.Next(run, ""); err != nil {
@@ -679,10 +698,33 @@ func TestProgressETAAutoSpawnGraphDynamic(t *testing.T) {
 		t.Fatal(err)
 	}
 	pt = st.ProgressTracks[0]
-	if pt.Done != 2 || pt.Total != 4 || !pt.Bounded || pt.AmendedDelta != 0 || !pt.ETAKnown {
-		t.Fatalf("after n2 track = %+v, want done=2 total=4 bounded amended=0 etaKnown=true", pt)
+	if pt.Done != 2 || pt.Total != 5 || pt.Bounded || pt.Learning || !pt.ETAKnown || pt.AmendedDelta != 0 {
+		t.Fatalf("after n2 track = %+v, want done=2 total=5 open etaKnown=true amended=0", pt)
 	}
-	_ = insWave2
+	if rendered := RenderStatus(st); !strings.Contains(rendered, "progress wave: 2/≥5 (scope open) · phase eta ") {
+		t.Fatalf("RenderStatus after n2 missing open-scope ETA:\n%s", rendered)
+	}
+
+	// Settle n3 -> no expandable nodes remain (n4, n5 are at ExpandRound 1 == MaxExpandRounds),
+	// so track becomes bounded and ETA continues without (scope open).
+	now = now.Add(60 * time.Second)
+	if _, err := e.Submit(run, Submission{Token: toks["n3"], Output: json.RawMessage(`"ok"`)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Next(run, ""); err != nil {
+		t.Fatal(err)
+	}
+	st, err = e.Status(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt = st.ProgressTracks[0]
+	if pt.Done != 3 || pt.Total != 5 || !pt.Bounded || !pt.ETAKnown || pt.AmendedDelta != 0 {
+		t.Fatalf("after n3 track = %+v, want done=3 total=5 bounded etaKnown=true", pt)
+	}
+	if rendered := RenderStatus(st); !strings.Contains(rendered, "progress wave: 3/5 · phase eta ") {
+		t.Fatalf("RenderStatus after n3:\n%s", rendered)
+	}
 }
 
 func TestProgressETAManualSetAmendClearAndSQLiteReload(t *testing.T) {
@@ -772,7 +814,7 @@ func TestProgressETAManualSetAmendClearAndSQLiteReload(t *testing.T) {
 		t.Fatalf("after grow track = %+v", pt)
 	}
 
-	// Pause 30m, resume, then submit "close" 90s later -> done=2, total=6, bounded, ETA known (excluding 30m pause).
+	// Submit "grow" again while still open -> done=2, total=8, open, provisional ETA known (excluding 30m pause)!
 	if err := e.Stop(run, "pause"); err != nil {
 		t.Fatal(err)
 	}
@@ -781,15 +823,35 @@ func TestProgressETAManualSetAmendClearAndSQLiteReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(90 * time.Second)
-	if _, err := e.Submit(run, Submission{Token: ins[0].Token, Output: json.RawMessage(`"close"`)}); err != nil {
+	if _, err := e.Submit(run, Submission{Token: ins[0].Token, Output: json.RawMessage(`"grow"`)}); err != nil {
 		t.Fatal(err)
 	}
 	ins, err = e.Next(run, "")
 	if err != nil || len(ins) != 1 {
 		t.Fatalf("Next 3 = %d, %v", len(ins), err)
 	}
+	stOpenETA, err := e.Status(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pt := stOpenETA.ProgressTracks[0]; pt.Done != 2 || pt.Total != 8 || pt.Bounded || pt.AmendedDelta != 2 || !pt.ETAKnown || pt.ETAHigh > 30*time.Minute {
+		t.Fatalf("open track with 2 samples = %+v, want done=2 total=8 open amended=+2 etaKnown=true", pt)
+	}
+	if rendered := RenderStatus(stOpenETA); !strings.Contains(rendered, "progress review: 2/≥8 (+2 added) (scope open) · phase eta ") {
+		t.Fatalf("open-scope ETA RenderStatus:\n%s", rendered)
+	}
 
-	// Open a fresh Engine over the same SQLite run.db to exercise state_cache v15 decode + foldcheck!
+	// Submit "close" 60s later -> done=3, total=8, bounded, ETA known.
+	now = now.Add(60 * time.Second)
+	if _, err := e.Submit(run, Submission{Token: ins[0].Token, Output: json.RawMessage(`"close"`)}); err != nil {
+		t.Fatal(err)
+	}
+	ins, err = e.Next(run, "")
+	if err != nil || len(ins) != 1 {
+		t.Fatalf("Next 4 = %d, %v", len(ins), err)
+	}
+
+	// Open a fresh Engine over the same SQLite run.db to exercise state_cache decode + foldcheck!
 	eReload := mkEngine()
 	stReload, err := eReload.Status(run)
 	if err != nil {
@@ -799,8 +861,8 @@ func TestProgressETAManualSetAmendClearAndSQLiteReload(t *testing.T) {
 		t.Fatalf("reloaded tracks = %+v", stReload.ProgressTracks)
 	}
 	pt := stReload.ProgressTracks[0]
-	if pt.Done != 2 || pt.Total != 6 || !pt.Bounded || pt.AmendedDelta != 0 || !pt.ETAKnown || pt.ETAHigh > 20*time.Minute {
-		t.Fatalf("reloaded manual track = %+v, want done=2 total=6 bounded eta<=20m", pt)
+	if pt.Done != 3 || pt.Total != 8 || !pt.Bounded || pt.AmendedDelta != 0 || !pt.ETAKnown || pt.ETAHigh > 20*time.Minute {
+		t.Fatalf("reloaded manual track = %+v, want done=3 total=8 bounded eta<=20m", pt)
 	}
 
 	// Finish with ClearProgress -> track removed and run ended.

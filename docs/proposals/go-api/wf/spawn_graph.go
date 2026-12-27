@@ -278,8 +278,9 @@ func (g *SpawnGraph[S]) OnNodeSettled(fn func(snap GraphSnapshot, settled Settle
 
 // TrackProgress attaches an opt-in phase progress track to this SpawnGraph
 // state. The engine times non-cancelled child node executions automatically
-// and emits a phase ETA range once expansion is closed and at least two nodes
-// finish.
+// and emits a phase ETA range once at least two nodes finish (marking
+// still-expandable graphs "(scope open)" so readers see the estimate assumes
+// no more nodes are added).
 func (g *SpawnGraph[S]) TrackProgress(name string) *SpawnGraph[S] {
 	g.k.progressTrack = name
 	return g

@@ -246,7 +246,15 @@ func renderProgressTrack(pt ProgressTrackStatus) string {
 	}
 	switch {
 	case pt.Paused:
+		if !pt.Bounded {
+			b.WriteString(" (scope open)")
+		}
 		b.WriteString(" · paused")
+	case !pt.Bounded && pt.Learning:
+		b.WriteString(" (scope open, learning)")
+	case !pt.Bounded && pt.ETAKnown:
+		b.WriteString(" (scope open) · phase eta ")
+		b.WriteString(fmtETARange(pt.ETALow, pt.ETAHigh))
 	case !pt.Bounded:
 		b.WriteString(" (scope open)")
 	case pt.Learning:
