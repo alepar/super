@@ -151,6 +151,39 @@ each fan-out is let out. A fan-out child the budget stops before it starts
 settles for its join and is not run again on resume. When the join then
 takes an edge, the run ends there instead of stopping.
 
+### Phase progress and ETA tracking
+
+The engine never guesses a whole-run ETA from workflow structure or subagent
+counts. Workflows that want user-facing phase progress and a phase ETA opt in
+per phase in either of two ways (track names follow `form.UsageLabel`,
+validated by `Def.Lint()` rule `wf.RuleLabel`):
+
+- **Auto-bound fan-out / sub-DAG:** Call `.TrackProgress(name)` on a `Map` or
+  `SpawnGraph`. The engine automatically times each non-cancelled child
+  execution (`child_spawned` to `child_settled`) on the active run clock
+  (excluding `paused`, `breakpoint_halted`, and root `budget_stopped` intervals)
+  and tracks `Done`/`Total` while the state is active. A `Requery` `Map` stays
+  open (`Bounded: false`); a `SpawnGraph` with `OnNodeSettled` stays open while
+  any live or pending node still has `ExpandRound < MaxExpandRounds`, surfacing
+  added nodes (`+N added`) until expansion closes.
+- **Explicit workflow-managed counter:** Attach `wf.SetProgress(track, total,
+  done, bounded)`, `wf.AmendProgress(track, deltaTotal, deltaDone, bounded)`,
+  and `wf.ClearProgress(track)` as edge effects (`Edge.With(...)`). Only set
+  `bounded=true` when the phase's remaining scope is closed.
+
+Active tracks are surfaced in `RunStatus.ProgressTracks`
+(`[]wf.ProgressTrackStatus`) and rendered one line per track by `wf.RenderStatus`
+(hidden once the phase exits or the run ends):
+
+- Open scopes render `done/≥total (scope open)` and withhold any ETA.
+- Bounded tracks render `done/total (learning)` until at least two units finish
+  (`k_min = 2`), then a coarse, right-skew-aware `[lo, hi]` phase ETA range
+  (`phase eta 4m-9m`) that never collapses to zero when an active unit runs
+  longer than earlier completions.
+- When the run is paused, stopped on a breakpoint/budget, or blocked on a human
+  gate or approval hold, tracks render `· paused` and suppress the ETA until
+  resumed.
+
 ### Labeled usage statistics
 
 Attach composable usage labels to `Agent`, `Sub`, `Map`, `SpawnGraph`, or `Def`

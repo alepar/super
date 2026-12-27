@@ -167,6 +167,7 @@ type spawnGraphKind struct {
 	byClass       map[OutcomeClass]edgeUse
 	retry         *retryData
 	dispatch      []DispatchOption
+	progressTrack string
 	ops           kindOps
 }
 
@@ -272,6 +273,15 @@ func (g *SpawnGraph[S]) Observes(os ...Reader) *SpawnGraph[S] {
 // non-cancelled node before newly unblocked pending nodes are spawned.
 func (g *SpawnGraph[S]) OnNodeSettled(fn func(snap GraphSnapshot, settled SettledNode) (GraphDelta, error)) *SpawnGraph[S] {
 	g.k.onNodeSettled = fn
+	return g
+}
+
+// TrackProgress attaches an opt-in phase progress track to this SpawnGraph
+// state. The engine times non-cancelled child node executions automatically
+// and emits a phase ETA range once expansion is closed and at least two nodes
+// finish.
+func (g *SpawnGraph[S]) TrackProgress(name string) *SpawnGraph[S] {
+	g.k.progressTrack = name
 	return g
 }
 
@@ -421,6 +431,7 @@ func (k *spawnGraphKind) view(n *node, v *StateView) {
 		v.Bounds = &b
 	}
 	v.ExpandHook = k.onNodeSettled != nil
+	v.ProgressTrack = k.progressTrack
 	v.Parallel = k.parallel
 	v.Lease = k.lease
 	switch k.sibling {

@@ -118,22 +118,23 @@ type subKind struct {
 
 type mapKind struct {
 	base
-	src        sourceData
-	key        any
-	keyType    string
-	child      *Def
-	parallel   int
-	writes     []string
-	itemWrites any
-	lease      time.Duration
-	sibling    SiblingPolicy
-	requery    bool
-	join       *JoinPolicy
-	met        *edgeUse
-	partial    *edgeUse
-	byClass    map[OutcomeClass]edgeUse
-	dispatch   []DispatchOption
-	ops        kindOps
+	src           sourceData
+	key           any
+	keyType       string
+	child         *Def
+	parallel      int
+	writes        []string
+	itemWrites    any
+	lease         time.Duration
+	sibling       SiblingPolicy
+	requery       bool
+	join          *JoinPolicy
+	met           *edgeUse
+	partial       *edgeUse
+	byClass       map[OutcomeClass]edgeUse
+	dispatch      []DispatchOption
+	progressTrack string
+	ops           kindOps
 }
 
 type terminalKind struct {
@@ -1016,6 +1017,14 @@ func (m *Map[S, I, K, R]) Dispatch(opts ...DispatchOption) *Map[S, I, K, R] {
 	return m
 }
 
+// TrackProgress attaches an opt-in phase progress track to this Map state.
+// The engine times non-cancelled child executions automatically and emits a
+// phase ETA range once at least two items finish (when not Requery).
+func (m *Map[S, I, K, R]) TrackProgress(name string) *Map[S, I, K, R] {
+	m.k.progressTrack = name
+	return m
+}
+
 // ---------------------------------------------------------------- terminal
 
 // Terminal is an end state.
@@ -1476,6 +1485,7 @@ func (k *mapKind) view(n *node, v *StateView) {
 	v.Writes = append(v.Writes, k.writes...)
 	v.ItemWrites = k.itemWrites != nil
 	v.Lease, v.Requery = k.lease, k.requery
+	v.ProgressTrack = k.progressTrack
 	switch k.sibling {
 	case ContinueSiblings:
 		v.Sibling = "continue"

@@ -147,6 +147,9 @@ func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 	rs.Progress = stats.Progress(views, growing, rs.Future)
 	rs.Binding = stats.Binding(views, humanGates)
 	rs.UnitCounts = c.unitCounts()
+	if !c.st.ended && rs.Phase != RunEnded {
+		rs.ProgressTracks = c.statusProgressTracks(rs, now)
+	}
 }
 
 // lostNote names the attempt the predecessor ran, read from the name index.

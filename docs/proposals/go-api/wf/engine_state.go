@@ -141,6 +141,13 @@ type runState struct {
 	coordSpans            []coordUsageSpan
 	activeCoordSpan       int
 	endedAt               time.Time
+
+	// Opt-in phase progress tracks and active-clock pause intervals, folded
+	// purely from journal records and round-tripped in cachedRunMeta
+	// (sqliteCacheVersion >= 16).
+	pauseSpans     []timeSpan
+	workTracks     map[string]*workTrackState
+	workTrackOrder []string
 }
 
 func (st *runState) recordRetiredNeedStop(instID, unitName string, hs HeadlessStartedData) {
@@ -202,6 +209,10 @@ type instance struct {
 	// stays out of the digest. A record kind that moves an instance to a new
 	// state sets it in apply.
 	arrived time.Time
+	// spawnedAt and settledAt record a child instance's journal lifecycle
+	// timestamps (ChildSpawnedData / ChildSettledData) for opt-in auto-bound
+	// Map/SpawnGraph progress timing. Unexported so they stay out of digest.
+	spawnedAt, settledAt time.Time
 	// Track the arrival and which arrival has already paused at a breakpoint.
 	arrivalSeq, breakpointArrival int64
 
@@ -358,15 +369,16 @@ type instance struct {
 }
 
 type graphState struct {
-	State    string
-	Entry    int
-	Admitted bool
-	Meta     json.RawMessage            `json:",omitempty"`
-	Parallel int                        `json:",omitempty"`
-	Order    []string                   `json:",omitempty"`
-	Nodes    map[string]*graphNodeState `json:",omitempty"`
-	Edges    []EdgeSpec                 `json:",omitempty"`
-	Handled  map[string]bool            `json:",omitempty"`
+	State     string
+	Entry     int
+	Admitted  bool
+	Meta      json.RawMessage            `json:",omitempty"`
+	Parallel  int                        `json:",omitempty"`
+	Order     []string                   `json:",omitempty"`
+	Nodes     map[string]*graphNodeState `json:",omitempty"`
+	Edges     []EdgeSpec                 `json:",omitempty"`
+	Handled   map[string]bool            `json:",omitempty"`
+	LastAdded int                        `json:",omitempty"`
 }
 
 type graphNodeState struct {
@@ -422,7 +434,7 @@ func (p *pendingEdge) externals() int {
 	n := 0
 	for _, s := range p.Plan.Steps {
 		for _, ef := range s.Effects {
-			if ef.Kind != "inc" {
+			if ef.Kind != "inc" && ef.Kind != "progress" {
 				n++
 			}
 		}
@@ -439,7 +451,7 @@ func (p *pendingEdge) stopped() (class OutcomeClass, why string, failed bool) {
 	var optional []bool // per external effect, in apply order
 	for _, s := range p.Plan.Steps {
 		for _, ef := range s.Effects {
-			if ef.Kind != "inc" {
+			if ef.Kind != "inc" && ef.Kind != "progress" {
 				optional = append(optional, s.Optional)
 			}
 		}
@@ -825,6 +837,9 @@ func (st *runState) apply(r JournalRecord) error {
 		for _, c := range d.Incs {
 			in.Counters[c]++
 		}
+		for _, pe := range d.Progress {
+			st.applyProgressEffect(pe, r.At)
+		}
 		in.noteReturns(in.Pending, d.To)
 		if in.ReturnedTo[d.To] != nil {
 			in.nextLaunchCause = LaunchCauseSendBack
@@ -966,6 +981,7 @@ func (st *runState) apply(r JournalRecord) error {
 		ci.Tier, ci.Family, ci.Model, ci.Effort = d.Tier, d.Family, d.Model, d.Effort
 		ci.Tools = cloneToolPolicyPtr(d.Tools)
 		ci.arrived, ci.arrivalSeq = r.At, r.Seq
+		ci.spawnedAt = r.At
 		st.insts[d.ID] = ci
 		st.order = append(st.order, d.ID)
 	case *GraphExpandedData:
@@ -1023,6 +1039,9 @@ func (st *runState) apply(r JournalRecord) error {
 				ExpandRound: nr.ExpandRound,
 			}
 		}
+		if d.Round > 0 && len(d.Nodes) > 0 {
+			g.LastAdded += len(d.Nodes)
+		}
 		if len(d.Edges) > 0 {
 			g.Edges = append(g.Edges, d.Edges...)
 		}
@@ -1048,6 +1067,12 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 		child.Terminal, child.Outcome, child.Result = d.Terminal, d.Outcome, d.Result
 		child.Settled, child.Class, child.Cancelled = true, d.Class, d.Cancelled
+		child.settledAt = r.At
+		if !d.Cancelled {
+			if g := in.Graphs[d.State]; g != nil && g.Entry == child.Entry {
+				g.LastAdded = 0
+			}
+		}
 		child.Token, child.Issued, child.Undecided = "", nil, nil
 		// A settled child is inert: no open edge, command intent or backoff
 		// survives, and its unit's name is retired so a late done is rejected.
@@ -1103,6 +1128,7 @@ func (st *runState) apply(r JournalRecord) error {
 			// The budget stopped the run itself: the run is stopped, and
 			// a resume that raises the budget carries it on.
 			st.paused, st.pausedAt, st.budgetStop = true, r.At, d.Reason
+			st.openPause(r.At)
 		}
 	case *RetriedData:
 		if in.heldUnit() != nil {
@@ -1198,18 +1224,21 @@ func (st *runState) apply(r JournalRecord) error {
 		st.turn.last = r.Seq
 	case *PausedData:
 		st.paused, st.pausedAt = true, r.At
+		st.openPause(r.At)
 	case *BreakpointHaltedData:
 		if st.paused || in.arrivalSeq != d.ArrivalSeq || in.breakpointArrival == d.ArrivalSeq || in.Phase != phaseReady {
 			return corrupt(r, "breakpoint does not match a fresh arrival")
 		}
 		in.breakpointArrival = d.ArrivalSeq
 		st.paused, st.pausedAt = true, r.At
+		st.openPause(r.At)
 		st.breakpoint = &BreakpointStatus{BreakpointHaltedData: *d, Instance: r.Instance, Seq: r.Seq}
 	case *ResumedData:
 		if st.turn != nil {
 			st.turn.generation, st.turn.stall = 0, 0
 		}
 		st.paused, st.breakpoint = false, nil
+		st.closePause(r.At)
 		if d.Budget != nil {
 			st.budget = *d.Budget
 		}

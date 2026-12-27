@@ -193,7 +193,7 @@ func TestUsageProvenanceRefusalsAndUnclaimedSpawnLoss(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		// Subsequent write rebuilds cache_schema_version to 14 under foldcheck.
+		// Subsequent write rebuilds cache_schema_version to 16 under foldcheck.
 		if err := eReload.withRun(run, func(c *cycle) error {
 			return c.emitAs("", "", 0, JournalNote, 0, NoteData{Text: "v12-rebuild"})
 		}); err != nil {
@@ -204,8 +204,8 @@ func TestUsageProvenanceRefusalsAndUnclaimedSpawnLoss(t *testing.T) {
 			if err := db.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&ver); err != nil {
 				return err
 			}
-			if ver != 15 {
-				t.Fatalf("cache_schema_version = %d, want 15", ver)
+			if ver != 16 {
+				t.Fatalf("cache_schema_version = %d, want 16", ver)
 			}
 			return nil
 		}); err != nil {

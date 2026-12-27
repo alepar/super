@@ -2905,13 +2905,19 @@ func (c *cycle) transit(in *instance) error {
 	}
 	var externals []EffectData
 	var incs []string
+	var progress []ProgressEffectData
 	var to string
 	for _, s := range p.Plan.Steps {
 		to = s.To
 		for _, ef := range s.Effects {
-			if ef.Kind == "inc" {
+			switch ef.Kind {
+			case "inc":
 				incs = append(incs, ef.Counter)
-			} else {
+			case "progress":
+				if ef.Progress != nil {
+					progress = append(progress, *ef.Progress)
+				}
+			default:
 				externals = append(externals, ef)
 			}
 		}
@@ -2952,7 +2958,7 @@ func (c *cycle) transit(in *instance) error {
 			}
 		}
 	}
-	return c.emit(in, JournalTransition, 0, TransitionData{To: to, Incs: incs})
+	return c.emit(in, JournalTransition, 0, TransitionData{To: to, Incs: incs, Progress: progress})
 }
 
 // edgeFailed stops a transition whose external effect failed (A1, fail
@@ -3078,6 +3084,10 @@ func (c *cycle) stepOf(in *instance, u edgeUse) (EdgeStep, error) {
 		switch x := ef.(type) {
 		case incEffect:
 			s.Effects = append(s.Effects, EffectData{Kind: "inc", Counter: x.c.name})
+			continue
+		case workProgressEffect:
+			d := x.d
+			s.Effects = append(s.Effects, EffectData{Kind: "progress", Progress: &d})
 			continue
 		case ExternalEffect:
 			effect = x

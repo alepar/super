@@ -85,6 +85,9 @@ func RenderStatus(rs RunStatus) string {
 		}
 	}
 	b.WriteString(StatusTotals(rs) + "\n")
+	for _, pt := range rs.ProgressTracks {
+		b.WriteString(renderProgressTrack(pt) + "\n")
+	}
 	if rs.Phase == RunEnded {
 		fmt.Fprintf(&b, "ended: terminal %s, outcome %s\n", rs.Terminal, rs.Outcome)
 		if rs.Cause != "" {
@@ -223,6 +226,36 @@ func StatusTotals(rs RunStatus) string {
 		segs = append(segs, string(rs.Binding))
 	}
 	return strings.Join(segs, " · ")
+}
+
+// renderProgressTrack renders one active workflow-declared phase progress
+// track line for RenderStatus.
+func renderProgressTrack(pt ProgressTrackStatus) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "progress %s: ", pt.Name)
+	if pt.Bounded {
+		fmt.Fprintf(&b, "%d/%d", pt.Done, pt.Total)
+	} else {
+		fmt.Fprintf(&b, "%d/≥%d", pt.Done, pt.Total)
+	}
+	switch {
+	case pt.AmendedDelta > 0:
+		fmt.Fprintf(&b, " (+%d added)", pt.AmendedDelta)
+	case pt.AmendedDelta < 0:
+		fmt.Fprintf(&b, " (-%d removed)", -pt.AmendedDelta)
+	}
+	switch {
+	case pt.Paused:
+		b.WriteString(" · paused")
+	case !pt.Bounded:
+		b.WriteString(" (scope open)")
+	case pt.Learning:
+		b.WriteString(" (learning)")
+	case pt.ETAKnown:
+		b.WriteString(" · phase eta ")
+		b.WriteString(fmtETARange(pt.ETALow, pt.ETAHigh))
+	}
+	return b.String()
 }
 
 // statCell is the unit's stats column, per the status table of API section 4.1.

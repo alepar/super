@@ -137,6 +137,7 @@ type StateView struct {
 	Templates        map[string]string `json:",omitempty"` // spawn_graph template name -> child def name
 	Bounds           *GraphBounds      `json:",omitempty"` // spawn_graph bounds
 	ExpandHook       bool              `json:",omitempty"` // spawn_graph OnNodeSettled configured
+	ProgressTrack    string            `json:",omitempty"` // opt-in Map/SpawnGraph phase progress track name
 	Dispatch         string            // canonical agent dispatch hints, DispatchHints.String()
 	MaxVisits        string            // Budget.String()
 	Measure          string            `json:",omitempty"` // Measure: the strict progress measure bounding its cycles; omitted so other definitions' hashes do not change

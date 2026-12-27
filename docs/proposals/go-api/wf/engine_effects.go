@@ -666,7 +666,7 @@ func (c *cycle) declaredOutside(in *instance, e EffectData) bool {
 	pos := in.Pending.Done
 	for _, step := range in.Pending.Plan.Steps {
 		for _, x := range step.Effects {
-			if x.Kind == "inc" {
+			if x.Kind == "inc" || x.Kind == "progress" {
 				continue
 			}
 			if pos > 0 {

@@ -25,7 +25,7 @@ const (
 
 	// sqliteCacheVersion versions the JSON layout of run_meta and instances
 	// rows. A mismatch is never an error: the cache is rebuilt from events.
-	sqliteCacheVersion = 15
+	sqliteCacheVersion = 16
 )
 
 type cachedSegment struct {
@@ -110,12 +110,17 @@ type cachedRunMeta struct {
 	CoordSpans            []coordUsageSpan
 	ActiveCoordSpan       int
 	EndedAt               time.Time
+	PauseSpans            []timeSpan                 `json:",omitempty"`
+	WorkTracks            map[string]*workTrackState `json:",omitempty"`
+	WorkTrackOrder        []string                   `json:",omitempty"`
 }
 
 type cachedInstance struct {
 	Inst              instance
 	IssuedSegment     int64
 	Arrived           time.Time
+	SpawnedAt         time.Time `json:",omitzero"`
+	SettledAt         time.Time `json:",omitzero"`
 	ArrivalSeq        int64
 	BreakpointArrival int64
 	Gen               int
@@ -175,6 +180,9 @@ func encodeRunMeta(st *runState) ([]byte, error) {
 		CoordSpans:            st.coordSpans,
 		ActiveCoordSpan:       st.activeCoordSpan,
 		EndedAt:               st.endedAt,
+		PauseSpans:            st.pauseSpans,
+		WorkTracks:            st.workTracks,
+		WorkTrackOrder:        st.workTrackOrder,
 	}
 	if st.turn != nil {
 		m.Turn = &cachedTurnState{
@@ -269,6 +277,9 @@ func decodeRunMeta(raw []byte, def *Def) (*runState, error) {
 		coordSpans:            m.CoordSpans,
 		activeCoordSpan:       m.ActiveCoordSpan,
 		endedAt:               m.EndedAt,
+		pauseSpans:            m.PauseSpans,
+		workTracks:            m.WorkTracks,
+		workTrackOrder:        m.WorkTrackOrder,
 	}
 	st.initIndex()
 	if m.Turn != nil {
@@ -327,6 +338,8 @@ func encodeInstance(in *instance) ([]byte, error) {
 		Inst:              *in,
 		IssuedSegment:     in.issuedSegment,
 		Arrived:           in.arrived,
+		SpawnedAt:         in.spawnedAt,
+		SettledAt:         in.settledAt,
 		ArrivalSeq:        in.arrivalSeq,
 		BreakpointArrival: in.breakpointArrival,
 		Gen:               in.gen,
@@ -345,6 +358,8 @@ func decodeInstance(raw []byte) (*instance, error) {
 	in := &ci.Inst
 	in.issuedSegment = ci.IssuedSegment
 	in.arrived = ci.Arrived
+	in.spawnedAt = ci.SpawnedAt
+	in.settledAt = ci.SettledAt
 	in.arrivalSeq = ci.ArrivalSeq
 	in.breakpointArrival = ci.BreakpointArrival
 	in.gen = ci.Gen

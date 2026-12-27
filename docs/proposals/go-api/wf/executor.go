@@ -471,12 +471,13 @@ type RunStatus struct {
 
 	// Units lists every subagent unit in view order (see Engine.Status); the
 	// human view renders from it and from the fields below.
-	Units    []UnitStatus `json:",omitempty"`
-	Progress Progress
-	Binding  Binding   `json:",omitempty"`
-	Future   int       `json:",omitempty"` // agent steps ahead that are not counted in Units
-	Started  time.Time `json:",omitzero"`  // run_started's stamp
-	Now      time.Time `json:",omitzero"`  // the clock sample, so the renderer is a pure function of the status
+	Units          []UnitStatus `json:",omitempty"`
+	Progress       Progress
+	ProgressTracks []ProgressTrackStatus `json:",omitempty"` // opt-in phase progress tracks and phase ETAs
+	Binding        Binding               `json:",omitempty"`
+	Future         int                   `json:",omitempty"` // agent steps ahead that are not counted in Units
+	Started        time.Time             `json:",omitzero"`  // run_started's stamp
+	Now            time.Time             `json:",omitzero"`  // the clock sample, so the renderer is a pure function of the status
 
 	// Why the run stands where it does (see Engine.Status).
 	Due                []DueTime    `json:",omitempty"` // every deadline the clock decides, earliest first
@@ -762,12 +763,13 @@ type Migration struct {
 // fold decodes through that table, so an undecodable payload or an unknown kind
 // is ErrCorruptJournal. Fields are plain JSON; nothing here carries a closure.
 
-// EffectData is one effect of a taken edge, as journaled: a counter increment
-// or an external adapter write. In an effect_intent record the Args and Key are
-// the resolved (bound) ones.
+// EffectData is one effect of a taken edge, as journaled: a counter increment,
+// a progress track update, or an external adapter write. In an effect_intent
+// record the Args and Key are the resolved (bound) ones.
 type EffectData struct {
-	Kind           string              // "inc" or "external"
+	Kind           string              // "inc", "progress", or "external"
 	Counter        string              `json:",omitempty"` // inc: the counter name
+	Progress       *ProgressEffectData `json:",omitempty"` // progress: track update payload
 	Adapter, Op    string              `json:",omitempty"`
 	Args           map[string]any      `json:",omitempty"`
 	Key            string              `json:",omitempty"`
@@ -1424,8 +1426,9 @@ type GateAnsweredData struct {
 // transition is journaled only when every effect on the edge applied, or the
 // failed one rode an Optional edge.
 type TransitionData struct {
-	To   string
-	Incs []string `json:",omitempty"`
+	To       string
+	Incs     []string             `json:",omitempty"`
+	Progress []ProgressEffectData `json:",omitempty"`
 }
 
 // LeaseClaimedData is the payload of lease_claimed: a Map child's lease.

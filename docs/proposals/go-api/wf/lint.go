@@ -318,8 +318,9 @@ func defProblem(d *Def, r RuleID, format string, args ...any) Problem {
 	return Problem{Rule: r, Path: d.name, Msg: fmt.Sprintf(format, args...)}
 }
 
-// ruleLabel is RuleLabel: every raw label declared on a definition or state
-// must match form.UsageLabel.
+// ruleLabel is RuleLabel: every raw label declared on a definition or state,
+// and every progress track name on a state or edge effect, must match
+// form.UsageLabel.
 func ruleLabel(c *lintCtx) []Problem {
 	var out []Problem
 	for _, raw := range c.d.labels {
@@ -331,6 +332,23 @@ func ruleLabel(c *lintCtx) []Problem {
 		for _, raw := range n.labels {
 			if _, err := form.Parse[form.UsageLabel](raw); err != nil {
 				out = append(out, n.problem(RuleLabel, "invalid label %q: %v", raw, err))
+			}
+		}
+	}
+	for i := range c.states {
+		sv := &c.states[i]
+		if sv.ProgressTrack != "" {
+			if _, err := form.Parse[form.UsageLabel](sv.ProgressTrack); err != nil {
+				out = append(out, sv.node.problem(RuleLabel, "invalid progress track %q: %v", sv.ProgressTrack, err))
+			}
+		}
+		for _, u := range sv.uses {
+			for _, ef := range u.effects {
+				if w, ok := ef.(workProgressEffect); ok {
+					if _, err := form.Parse[form.UsageLabel](w.d.Track); err != nil {
+						out = append(out, sv.node.problem(RuleLabel, "invalid progress track %q on edge %q: %v", w.d.Track, useLabel(u), err))
+					}
+				}
 			}
 		}
 	}
