@@ -165,6 +165,26 @@ that tree holds every declared asset; pass `--assets` to pick one.
     be compiled and registered in that binary's `wf.MainConfig.Defs` with matching
     `Def.Hash()`; pure in-process `Compute`/`Command` sub-runs require no binary registration.
 
+## Track phase progress
+
+Any phase that processes a batch of similar, bounded work (such as a multi-item
+implementation, review, or verification wave) should carry a progress track so
+`wf status` surfaces live phase counts and a coarse phase ETA range; without one, the
+engine emits no ETA.
+
+- **Fan-outs and sub-DAGs:** Attach `.TrackProgress("<name>")` to the `Map` or
+  `SpawnGraph`. The engine times child executions automatically, keeps `Requery` maps
+  and expandable graphs open until expansion closes, and clears the track on exit.
+- **Other multi-unit phases:** Drive a hand-fed counter with `wf.SetProgress` /
+  `wf.AmendProgress` on transitions and `wf.ClearProgress` when the phase ends. Pass
+  already-finished work as the initial `done` baseline so pace reflects only newly
+  observed progress.
+- **Hazards:** Never mark an open scope `bounded=true` while work can still be
+  discovered or added—a prematurely closed total yields a misleading ETA that jumps
+  backward when scope grows. Skip tracks on single-step or heterogeneous phases where
+  finished items do not predict remaining ones. Because `TrackProgress` affects
+  `Def.Hash()`, compare renders and hashes before adopting a live journal.
+
 ## Clean Go builders and seams
 
 - Default to concrete structs and generic value types; accept an interface only at a real
@@ -215,7 +235,7 @@ before adopting a live journal.
 
 | Check | What to inspect |
 | --- | --- |
-| Lint and graph render | Run `d.Lint()` (including `RuleAgentRecovery` / `"agent-recovery"` on `.GraphRecovery()` states and `RuleLabel` / `"label-format"` validating `[a-z0-9][a-z0-9_-]*` on `.Labels(...)` across root and child definitions), `d.LintExec()` for executable arguments, and `d.LintSound()` for stops, refusal loops, and cycle bounds. `examples/tour/def_test.go` and `examples/spawngraph/def_test.go` also run `LintChecks` and `LintReachability`. Inspect with `go run ./cmd/workflow graph <def>` (which renders `labels=[...]` on labeled states). |
+| Lint and graph render | Run `d.Lint()` (including `RuleAgentRecovery` / `"agent-recovery"` on `.GraphRecovery()` states and `RuleLabel` / `"label-format"` validating `[a-z0-9][a-z0-9_-]*` on `.Labels(...)` and progress track names across root and child definitions), `d.LintExec()` for executable arguments, and `d.LintSound()` for stops, refusal loops, and cycle bounds. `examples/tour/def_test.go` and `examples/spawngraph/def_test.go` also run `LintChecks` and `LintReachability`. Inspect with `go run ./cmd/workflow graph <def>` (which renders `labels=[...]` on labeled states). |
 | Journal relocation | `wftest.Check` runs `wf.CheckJournalRelocation`. Supply realistic roots and bound paths, fix any reported journal field, and re-run the consumer. |
 | Structure and hash | Compare baseline and candidate renders and hashes before adopting a live journal. |
 | Scripted paths and `SpawnGraph` | Drive representative results, adapter faults, and node outcomes (`wftest.SubmitAt`, `wftest.SubmitNode`, `wftest.FailNode`) into the real graph; assert route, terminal, dropped nodes, required evidence, and side effects. |

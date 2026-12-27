@@ -79,8 +79,8 @@ including retries, re-entry, and failed producers.
 | Discovering & validating supported harness models | `--model-map` validates mapped tier, `all`, `<harness>.<tier>`, and `@<label>` models immediately at `run` and `resume` (failing fast with exit 2 `refused:` and a `fix:` hint when a model is unsupported by the target harness's live catalog or validator). Run `workflow models <def> [--json]` to inspect a definition's tiers, `@<label>` targets, and per-harness model discovery commands: **Antigravity (`agy`)** `agy models` (column 2 display names such as `Gemini Neon (High)` plus `inherit, flash_lite, flash, pro` for interactive `invoke_subagent`; column 1 canonical slugs plus `inherit` for `--headless agy`), **Codex (`codex`)** `jq -r '.models[].slug' "${CODEX_HOME:-$HOME/.codex}/models_cache.json"`, **Claude (`claude`)** aliases (`opus`, `sonnet`, `haiku`, `opusplan`, `default`) or full `claude-*` model IDs, **pi (`pi`)** `pi --list-models`. |
 
 Read [Workflow recovery, contracts, and verification](workflow-checks.md) for `SpawnGraph`
-composition, typed contracts, single immutable assessment design, write coordination, and
-verification checks.
+composition, typed contracts, single immutable assessment design, write coordination,
+phase progress tracking, and verification checks.
 
 ### Tag logical step groups and expose settings for profiles
 
