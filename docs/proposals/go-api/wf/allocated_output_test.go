@@ -204,8 +204,11 @@ func TestDoneRejectsUnrelatedOutputBeforeRead(t *testing.T) {
 	}
 }
 
+// TestDoneReadsAllocatedOutput: done reads the unit's allocated output file
+// with --output omitted, refuses another path, and rotates the path across
+// retries after MaxRefusals exhaustion.
 func TestDoneReadsAllocatedOutput(t *testing.T) {
-	e := newCLIEnv(t)
+	e := newCLIEnvMaxRefusals(t, 1)
 	cwd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -468,7 +471,9 @@ func TestMissingOutputJournalsReplayClean(t *testing.T) {
 			switch c {
 			case "wrong type, then missing, then ok":
 				writeAllocated(t, in.Output, `{"OK":"wrong"}`)
-				done(in, 5) // refused: the attempt is spent
+				for range wf.DefaultMaxSubmissionRefusals {
+					done(in, 5) // open refusals up to cap, then the attempt is spent
+				}
 				in = begin(2)
 				done(in, 5) // no file: the attempt stays open
 			case "missing, then ok":

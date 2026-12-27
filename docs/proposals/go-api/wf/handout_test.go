@@ -114,17 +114,22 @@ func TestHandOutTakesNInOrder(t *testing.T) {
 		}
 		for _, verb := range []string{"You are subagent " + in.Name + ".", "workflow done " + string(run) + " --claim " + claimToken(t, in) + " --output <file>", "workflow failed " + string(run) + " --claim " + claimToken(t, in) + " --reason <text>",
 			"workflow failed " + string(run) + " --claim " + claimToken(t, in) + " --class blocked --reason <cause>",
-			// D1, D3: refused versus ran-and-failed, a result is validated before
-			// done (C5); a sandbox block is escalated and reported, and a refused
+			// D1, D3: refused versus ran-and-failed, open-attempt validation on
+			// done; a sandbox block is escalated and reported, and a refused
 			// escalation is blocked.
-			"workflow validate " + string(run) + " --claim " + claimToken(t, in) + " --output <file>",
-			"Check your result first (it checks exactly as done does and records nothing); fix what it names and run it again until it says ok:",
+			"Submit your written JSON result (validates the file, keeps your attempt open on exit 5 with refusal reasons to fix and re-run for up to 4 refusals before refusal 5 spends this attempt, and settles; never re-run a command that was accepted):",
+			"Finish: when your result is written, submit it:",
 			"is blocked: never work around it; finish with:", "A command that ran and failed",
 			"When the sandbox blocks a command the task needs, request escalation", "--escalated '<command>: <reason>: <outcome>' to done or failed for each one, the outcome a short phrase without \": \"",
 			"If escalation is refused, that is still blocked unless your coordinator can present the approval prompt you could not access.",
 		} {
 			if !strings.Contains(prompt, verb) {
 				t.Errorf("prompt lacks %q:\n%s", verb, prompt)
+			}
+		}
+		for _, legacy := range []string{"Check your result first", "A refused done spends your attempt"} {
+			if strings.Contains(prompt, legacy) {
+				t.Errorf("prompt keeps legacy validate/spend rule %q:\n%s", legacy, prompt)
 			}
 		}
 		if strings.Contains(prompt, "Never request sandbox escalation") {

@@ -247,7 +247,7 @@ func TestChildPromptCarriesRefusalRules(t *testing.T) {
 		"When the sandbox blocks a command the task needs, request escalation",
 		"--escalated '<command>: <reason>: <outcome>' to done or failed for each one, the outcome a short phrase without \": \"",
 		"If escalation is refused, that is still blocked unless your coordinator can present the approval prompt you could not access.",
-		"Check your result first (it checks exactly as done does and records nothing); fix what it names and run it again until it says ok:",
+		"Submit your written JSON result (validates the file, keeps your attempt open on exit 5 with refusal reasons to fix and re-run for up to 4 refusals before refusal 5 spends this attempt, and settles; never re-run a command that was accepted):",
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("prompt lacks %q:\n%s", want, p)

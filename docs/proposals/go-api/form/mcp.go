@@ -118,7 +118,27 @@ func ParseMCPToolServer(tool string, knownServers []string) (server, toolName st
 			}
 		}
 	}
-	srv, after, found := strings.Cut(rest, "__")
+	lead := 0
+	for lead < len(rest) && rest[lead] == '_' {
+		lead++
+	}
+	var srv, after string
+	var found bool
+	if lead == 0 {
+		srv, after, found = strings.Cut(rest, "__")
+	} else if subSrv, subAfter, subFound := strings.Cut(rest[lead:], "__"); subFound {
+		srv = rest[:lead] + subSrv
+		after = subAfter
+		found = true
+	} else if lead < len(rest) && lead >= 3 {
+		srv = rest[:lead-2]
+		after = rest[lead:]
+		found = true
+	} else if lead == len(rest) && lead >= 4 {
+		srv = rest[:lead-3]
+		after = rest[lead-1:]
+		found = true
+	}
 	if !found || CheckMCPServerName(srv) != nil || !validMCPToolPart(after) {
 		return "", "", false
 	}
@@ -128,6 +148,23 @@ func ParseMCPToolServer(tool string, knownServers []string) (server, toolName st
 // FormatMCPToolName formats server and toolName as "mcp__<server>__<toolName>".
 func FormatMCPToolName(server, toolName string) string {
 	return mcpToolPrefix + server + "__" + toolName
+}
+
+// MatchMCPServerRule checks whether rule has the exact form
+// "mcp__<server>__<toolName>" for the given server segment.
+func MatchMCPServerRule(rule, server string) (toolName string, ok bool) {
+	if CheckMCPServerName(server) != nil {
+		return "", false
+	}
+	rest, hasPrefix := strings.CutPrefix(rule, mcpToolPrefix)
+	if !hasPrefix {
+		return "", false
+	}
+	after, matched := strings.CutPrefix(rest, server+"__")
+	if !matched || !validMCPToolPart(after) {
+		return "", false
+	}
+	return after, true
 }
 
 // MinMCPToolFlag is the CLI flag grammar "<server>=<positive-int>".

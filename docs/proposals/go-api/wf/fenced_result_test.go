@@ -42,7 +42,7 @@ func TestFencedResultUnwrapped(t *testing.T) {
 		"indented fences":     "  ```json\n{\"OK\":true}\n  ```",
 	} {
 		t.Run(name, func(t *testing.T) {
-			e := newCLIEnv(t)
+			e := newCLIEnvMaxRefusals(t, 1)
 			run := e.start("agent-cli")
 			in := e.next(run)[0]
 			args := e.doneArgs(in, body)
@@ -86,7 +86,7 @@ func TestFenceToleranceIsNarrow(t *testing.T) {
 		"prose with object":  "The result is {\"OK\":true}",
 	} {
 		t.Run(name, func(t *testing.T) {
-			e := newCLIEnv(t)
+			e := newCLIEnvMaxRefusals(t, 1)
 			run := e.start("agent-cli")
 			in := e.next(run)[0]
 			args := e.doneArgs(in, body)
@@ -115,7 +115,7 @@ func TestFenceToleranceIsNarrow(t *testing.T) {
 // TestFencedResultWrongTypeKeepsNote: a fenced block of valid JSON that fails
 // the state's output type is refused, and its submitted record keeps the note.
 func TestFencedResultWrongTypeKeepsNote(t *testing.T) {
-	e := newCLIEnv(t)
+	e := newCLIEnvMaxRefusals(t, 1)
 	run := e.start("agent-cli")
 	in := e.next(run)[0]
 	if code, _, er := e.cli(e.doneArgs(in, "```json\n{\"OK\":\"yes\"}\n```")...); code != 5 || !strings.Contains(er, "OK") {

@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +38,7 @@ const (
 	codexMCPMaxPages         = 64
 	codexRPCUnsubTimeout     = 2 * time.Second
 	codexEarlySettlePoll     = 10 * time.Millisecond
+	codexMCPInlineLimit      = 256 << 10 // 256 KiB per raw MCP field before atomic trace spill
 )
 
 // codexEarlySettleTimeout bounds how long driveCodexAppServer waits for
@@ -137,6 +140,7 @@ type codexAppServerConfig struct {
 	SandboxMode       string              `json:"sandboxMode,omitempty"`
 	SandboxPolicy     *codexSandboxPolicy `json:"sandboxPolicy,omitempty"`
 	MCPStartupTimeout time.Duration       `json:"mcpStartupTimeout,omitempty"`
+	TraceDir          string              `json:"traceDir,omitempty"`
 	EarlySettle       bool                `json:"earlySettle,omitempty"`
 }
 
@@ -169,9 +173,11 @@ func uniqueCodexRoots(paths ...string) []string {
 
 func buildCodexAppServerConfig(req HeadlessSpawn) codexAppServerConfig {
 	cfg := codexAppServerConfig{
-		Model:       req.Model,
-		Effort:      req.Effort,
-		EarlySettle: req.Mode != LaunchBridgeSeed && req.SettledPath != "",
+		Model:             req.Model,
+		Effort:            req.Effort,
+		MCPStartupTimeout: req.MCPStartupTimeout,
+		TraceDir:          normalizeCodexDirPath(req.TraceDir),
+		EarlySettle:       req.Mode != LaunchBridgeSeed && req.SettledPath != "",
 	}
 	switch req.Mode {
 	case LaunchResume:
@@ -515,18 +521,100 @@ type codexNormalizedFileChange struct {
 	Kind string `json:"kind,omitempty"`
 }
 
+// CodexMCPSpillRef references an oversized (>256 KiB) raw MCP JSON field
+// spilled atomically to <traceDir>/<sha256>.json.
+type CodexMCPSpillRef struct {
+	SpillRef        string `json:"spillRef"`
+	SHA256          string `json:"sha256"`
+	CanonicalSHA256 string `json:"canonicalSha256,omitempty"`
+	Bytes           int64  `json:"bytes"`
+}
+
 type codexNormalizedItem struct {
-	ID       string                      `json:"id,omitempty"`
-	Type     string                      `json:"type"`
-	Text     string                      `json:"text,omitempty"`
-	Command  string                      `json:"command,omitempty"`
-	ExitCode *int                        `json:"exit_code,omitempty"`
-	Server   string                      `json:"server,omitempty"`
-	Tool     string                      `json:"tool,omitempty"`
-	Status   string                      `json:"status,omitempty"`
-	Query    string                      `json:"query,omitempty"`
-	Message  string                      `json:"message,omitempty"`
-	Changes  []codexNormalizedFileChange `json:"changes,omitempty"`
+	ID             string                      `json:"id,omitempty"`
+	Type           string                      `json:"type"`
+	Text           string                      `json:"text,omitempty"`
+	Command        string                      `json:"command,omitempty"`
+	ExitCode       *int                        `json:"exit_code,omitempty"`
+	Server         string                      `json:"server,omitempty"`
+	Tool           string                      `json:"tool,omitempty"`
+	Status         string                      `json:"status,omitempty"`
+	Arguments      json.RawMessage             `json:"arguments,omitempty"`
+	ArgumentsSpill *CodexMCPSpillRef           `json:"arguments_spill,omitempty"`
+	Result         json.RawMessage             `json:"result,omitempty"`
+	ResultSpill    *CodexMCPSpillRef           `json:"result_spill,omitempty"`
+	Error          json.RawMessage             `json:"error,omitempty"`
+	ErrorSpill     *CodexMCPSpillRef           `json:"error_spill,omitempty"`
+	Query          string                      `json:"query,omitempty"`
+	Message        string                      `json:"message,omitempty"`
+	Changes        []codexNormalizedFileChange `json:"changes,omitempty"`
+}
+
+func writeAtomicCodexSpillFile(traceDir, fileName string, data []byte) error {
+	if err := os.MkdirAll(traceDir, 0o700); err != nil {
+		return err
+	}
+	targetPath := filepath.Join(traceDir, fileName)
+	if st, err := os.Stat(targetPath); err == nil && !st.IsDir() && st.Size() == int64(len(data)) {
+		return nil
+	}
+	tmp, err := os.CreateTemp(traceDir, ".mcp-spill-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func spillOrInlineCodexMCPField(raw json.RawMessage, traceDir string, logf func(string, ...any)) (json.RawMessage, *CodexMCPSpillRef) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if len(trimmed) <= codexMCPInlineLimit || strings.TrimSpace(traceDir) == "" {
+		return slices.Clone(trimmed), nil
+	}
+	sum := sha256.Sum256(trimmed)
+	digest := hex.EncodeToString(sum[:])
+	canonDigest, _ := form.CanonicalJSONDigest(trimmed)
+	fileName := digest + ".json"
+	if err := writeAtomicCodexSpillFile(traceDir, fileName, trimmed); err != nil {
+		if logf != nil {
+			logf("codex app-server MCP trace spill failed (%v); preserving inline\n", err)
+		}
+		return slices.Clone(trimmed), nil
+	}
+	return nil, &CodexMCPSpillRef{
+		SpillRef:        fileName,
+		SHA256:          digest,
+		CanonicalSHA256: canonDigest,
+		Bytes:           int64(len(trimmed)),
+	}
 }
 
 func joinNonEmptyLines(parts []string) string {
@@ -543,22 +631,25 @@ func joinNonEmptyLines(parts []string) string {
 	return b.String()
 }
 
-func normalizeCodexThreadItem(raw json.RawMessage) (codexNormalizedItem, bool) {
+func normalizeCodexThreadItem(raw json.RawMessage, traceDir string, logf func(string, ...any)) (codexNormalizedItem, bool) {
 	var item struct {
-		ID       string   `json:"id"`
-		Type     string   `json:"type"`
-		Text     string   `json:"text"`
-		Summary  []string `json:"summary"`
-		Content  []string `json:"content"`
-		Command  string   `json:"command"`
-		ExitCode *int     `json:"exitCode"`
-		Server   string   `json:"server"`
-		Tool     string   `json:"tool"`
-		Name     string   `json:"name"`
-		Status   string   `json:"status"`
-		Query    string   `json:"query"`
-		Message  string   `json:"message"`
-		Changes  []struct {
+		ID        string          `json:"id"`
+		Type      string          `json:"type"`
+		Text      string          `json:"text"`
+		Summary   []string        `json:"summary"`
+		Content   []string        `json:"content"`
+		Command   string          `json:"command"`
+		ExitCode  *int            `json:"exitCode"`
+		Server    string          `json:"server"`
+		Tool      string          `json:"tool"`
+		Name      string          `json:"name"`
+		Status    string          `json:"status"`
+		Arguments json.RawMessage `json:"arguments"`
+		Result    json.RawMessage `json:"result"`
+		Error     json.RawMessage `json:"error"`
+		Query     string          `json:"query"`
+		Message   string          `json:"message"`
+		Changes   []struct {
 			Path string          `json:"path"`
 			Kind json.RawMessage `json:"kind"`
 		} `json:"changes"`
@@ -591,12 +682,21 @@ func normalizeCodexThreadItem(raw json.RawMessage) (codexNormalizedItem, bool) {
 			Status:   item.Status,
 		}, true
 	case "mcpToolCall", "mcp_tool_call":
+		argsInline, argsSpill := spillOrInlineCodexMCPField(item.Arguments, traceDir, logf)
+		resInline, resSpill := spillOrInlineCodexMCPField(item.Result, traceDir, logf)
+		errInline, errSpill := spillOrInlineCodexMCPField(item.Error, traceDir, logf)
 		return codexNormalizedItem{
-			ID:     item.ID,
-			Type:   "mcp_tool_call",
-			Server: item.Server,
-			Tool:   item.Tool,
-			Status: item.Status,
+			ID:             item.ID,
+			Type:           "mcp_tool_call",
+			Server:         item.Server,
+			Tool:           item.Tool,
+			Status:         item.Status,
+			Arguments:      argsInline,
+			ArgumentsSpill: argsSpill,
+			Result:         resInline,
+			ResultSpill:    resSpill,
+			Error:          errInline,
+			ErrorSpill:     errSpill,
 		}, true
 	case "fileChange", "file_change":
 		var changes []codexNormalizedFileChange
@@ -962,7 +1062,7 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			if json.Unmarshal(params, &p) != nil || !acceptTurnNotification(p.ThreadID, p.TurnID) {
 				return nil
 			}
-			norm, keep := normalizeCodexThreadItem(p.Item)
+			norm, keep := normalizeCodexThreadItem(p.Item, cfg.TraceDir, logf)
 			if !keep {
 				return nil
 			}
@@ -1296,7 +1396,8 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 		}
 	}
 
-	openResp, err := callRPC(openMethod, openParams, time.Now().Add(codexRPCThreadTimeout), true)
+	openTimeout := max(codexRPCThreadTimeout, cfg.MCPStartupTimeout)
+	openResp, err := callRPC(openMethod, openParams, time.Now().Add(openTimeout), true)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			emitErrorEvent(fmt.Sprintf("codex app-server %s failed: %v", openMethod, err), "")
@@ -1372,15 +1473,29 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	}
 	settleDeadline := time.Now().Add(settleTimeout)
 	var settledServers []codexRPCMCPServerStatus
+	hasSettledList := false
 	for {
-		servers, err := listAllMCPServers(threadID, settleDeadline)
+		callDeadline := settleDeadline
+		finalPoll := hasSettledList && !time.Now().Before(settleDeadline)
+		if finalPoll {
+			callDeadline = time.Now().Add(min(2*time.Second, codexRPCInitTimeout))
+		}
+		servers, err := listAllMCPServers(threadID, callDeadline)
 		if err != nil {
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				emitErrorEvent("codex app-server mcpServerStatus/list failed: "+err.Error(), "")
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
 			}
+			if hasSettledList {
+				break
+			}
+			emitErrorEvent("codex app-server mcpServerStatus/list failed: "+err.Error(), "")
 			return err
 		}
 		settledServers = servers
+		hasSettledList = true
+		if finalPoll {
+			break
+		}
 		curStates := startupStatesForThread(threadID)
 		anyPending := false
 		seenNames := make(map[string]bool, len(servers))

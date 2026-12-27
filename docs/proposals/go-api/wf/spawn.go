@@ -2,6 +2,7 @@ package wf
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
 
@@ -347,6 +349,8 @@ type SpawnOptions struct {
 	// bridge session. Any other child gets the brief that tells it to fetch
 	// its prompt, as without SingleShot.
 	NoUserTurn bool
+	// Ctx bounds MCP gateway control-plane requests performed during spawn.
+	Ctx context.Context
 }
 
 func bridgeSeedAllowed(o SpawnOptions, session string) bool {
@@ -377,6 +381,8 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 	}
 	var res SpawnResult
 	err := e.withRun(run, func(c *cycle) error {
+		c.runCtx = o.Ctx
+		c.requireLiveGateway = true
 		if claim == "" {
 			return fmt.Errorf("%w: spawn: --claim is required", ErrRejected)
 		}
@@ -387,6 +393,9 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			return fmt.Errorf("%w: spawn: the run has ended; no child is started", ErrRejected)
 		case c.st.paused:
 			return fmt.Errorf("%w: spawn: the run is stopped; no child is started until a person resumes it", ErrRejected)
+		}
+		if err := c.checkGatewayBinding(true); err != nil {
+			return err
 		}
 		if o.SingleShot && !headlessGroupVerified && c.e.opts.HeadlessProcess == nil {
 			// Refused before anything is claimed: the unit stays offered,
@@ -409,6 +418,9 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		case len(u.Offered) == 0 || u.Offered[len(u.Offered)-1] != claim:
 			return fmt.Errorf("%w: spawn: claim %s is not unit %s's latest offer: run next and use the command it prints", ErrRejected, claim, u.Name)
 		}
+		if c.instHasDrainingRetiredNeedStop(in.ID) {
+			return fmt.Errorf("%w: spawn: unit %s waits for a retired unstopped child on instance %q to finish exiting", ErrRejected, u.Name, in.ID)
+		}
 		p := e.headlessProcess()
 		if hs := u.Headless; hs != nil && hs.Claim == claim && c.headlessLive(u) {
 			return fmt.Errorf("%w: spawn: unit %s's child is already running (pid %d): keep running next", ErrRejected, u.Name, hs.Pid)
@@ -421,6 +433,15 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		hl := harness.HeadlessFor(target)
 		if hl == nil {
 			return fmt.Errorf("%w: spawn: harness %s has no headless launch", ErrRejected, target)
+		}
+		gwActive := c.gatewayActive()
+		if gwActive {
+			if err := c.ensureGatewayRunOpen(o.Ctx); err != nil {
+				return err
+			}
+			if err := checkGatewayHarnessCapabilities(c.headless(), target, hl); err != nil {
+				return err
+			}
 		}
 		// The environment the child starts with. A subscription-only run
 		// proves the login against it now, before anything is claimed or
@@ -473,7 +494,6 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if verified == "" {
 			verified = verifiedVer
 		}
-		toolSig := toolPolicyPrefixKey(eff, hl)
 		errLog := u.errLogOf(claim)
 		if errLog == "" {
 			errLog = c.childErrLog(claim)
@@ -502,6 +522,52 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				fork = fk
 			}
 		}
+
+		logicalEff := eff
+		forkLogicalEff := eff
+		var (
+			freshPreviewDigest  string
+			freshPreviewServers []string
+			forkPreviewDigest   string
+			forkPreviewServers  []string
+			hasForkPreview      bool
+		)
+		candEphemeral := !resuming &&
+			o.SingleShot &&
+			fork != nil &&
+			fork.Meta().EphemeralLeafForks &&
+			!c.headless().persistLeafForks() &&
+			!isForkTarget(c.st.def, in.node())
+		if gwActive && eff.MCP.Mode != MCPModeNone {
+			gw := c.e.opts.MCPGateway
+			if gw == nil {
+				return fmt.Errorf("%w: spawn: run %s has no active MCP gateway client", ErrGatewayBindingChanged, c.run)
+			}
+			gwFilter := mcpgw.ToolFilter{
+				AllowedTools:    slices.Clone(eff.AllowedTools),
+				DisallowedTools: slices.Clone(eff.DisallowedTools),
+			}
+			previewMeta := c.buildGatewayLaunchMeta(in, u, "", claim, target, d.Model, false, false, resuming, false, d.Writable, nil)
+			var err error
+			freshPreviewDigest, freshPreviewServers, err = gw.PreviewCatalog(c.gatewayCtx(o.Ctx), previewMeta, gwFilter)
+			if err != nil {
+				return fmt.Errorf("spawn: preview MCP gateway catalog: %w", err)
+			}
+			logicalEff = logicalGatewayToolPolicy(eff, freshPreviewDigest, freshPreviewServers)
+			forkLogicalEff = logicalEff
+			if !resuming && o.SingleShot && fplan.kind != forkPlanNone && fork != nil {
+				forkPreviewMeta := c.buildGatewayLaunchMeta(in, u, "", claim, target, d.Model, false, true, false, candEphemeral, d.Writable, nil)
+				forkPreviewDigest, forkPreviewServers, err = gw.PreviewCatalog(c.gatewayCtx(o.Ctx), forkPreviewMeta, gwFilter)
+				if err != nil {
+					return fmt.Errorf("spawn: preview forked MCP gateway catalog: %w", err)
+				}
+				forkLogicalEff = logicalGatewayToolPolicy(eff, forkPreviewDigest, forkPreviewServers)
+				hasForkPreview = true
+			}
+		}
+		freshToolSig := toolPolicyPrefixKey(logicalEff, hl)
+		forkToolSig := toolPolicyPrefixKey(forkLogicalEff, hl)
+		toolSig := freshToolSig
 		home := envValue(env, hl.Spec().Env.LoginHomeVar)
 		earlySettle := c.allowEarlySettle(in, target)
 		started := HeadlessStartedData{
@@ -532,6 +598,10 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		expectKind := ""
 		expectCrossModel := false
 		var initPol supervisorInitPolicy
+		var (
+			selectedParentUnit    string
+			selectedParentToolSig string
+		)
 		if resuming {
 			pendingResume := *u.PendingResume
 			session = pendingResume.Session
@@ -574,10 +644,10 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			case !c.resumeSupportedForProgram(target, resumer, program, env, dir):
 				compatErr = fmt.Errorf("%w: spawn: %s (%s) does not support headless session resume", ErrRejected, target, program)
 			}
-			if err := c.emit(in, JournalHeadlessStarted, 0, started); err != nil {
-				return err
-			}
 			if compatErr != nil {
+				if err := c.emit(in, JournalHeadlessStarted, 0, started); err != nil {
+					return err
+				}
 				return c.spawnFailed(in, o, started, compatErr)
 			}
 			brief = c.headlessResumePrompt(in, u, pendingResume.ResumeText)
@@ -605,13 +675,17 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 								return err
 							}
 						case canForkTarget && prev.matchesContext(target, c.workspace(), program, home):
-							if (d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || forkMeta.CrossModel {
+							sameModelEffort := d.Model == prev.Model && d.Effort == prev.Effort
+							gwPrefixMismatch := gwActive && forkToolSig != prev.ToolSig
+							if !gwPrefixMismatch && ((sameModelEffort && forkToolSig == prev.ToolSig) || forkMeta.CrossModel) {
 								if c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
 									forkOf = prev.Session
 									forkBaseline = prev.CumulativeUsage
-									started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort || toolSig != prev.ToolSig
+									started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort || forkToolSig != prev.ToolSig
 									forkMode = forkPriorAttempt
-									if toolSig == prev.ToolSig && prev.Init.Observed {
+									selectedParentUnit = prev.Unit
+									selectedParentToolSig = prev.ToolSig
+									if forkToolSig == prev.ToolSig && prev.Init.Observed {
 										snap := prev.Init
 										expectedInit = &snap
 										expectKind = "fork"
@@ -621,6 +695,15 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 									Unit:   u.Name,
 									Kind:   DegradedForkSessionMissing,
 									Cause:  fmt.Sprintf("retry parent %s session %s not found on disk", target, prev.Session),
+									Action: "launched fresh (FORKED=false)",
+								}); err != nil {
+									return err
+								}
+							} else if gwPrefixMismatch {
+								if err := c.emit(in, JournalDegraded, 0, DegradedData{
+									Unit:   u.Name,
+									Kind:   DegradedForkSkipped,
+									Cause:  fmt.Sprintf("retry parent %s MCP tool prefix differs from forked gateway catalog", prev.Unit),
 									Action: "launched fresh (FORKED=false)",
 								}); err != nil {
 									return err
@@ -649,12 +732,16 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 								return err
 							}
 						case canForkTarget && up.matchesContext(target, c.workspace(), program, home):
+							sameModelEffort := d.Model == up.Model && d.Effort == up.Effort
+							gwPrefixMismatch := gwActive && forkToolSig != up.ToolSig
 							switch {
-							case d.Model == up.Model && d.Effort == up.Effort && toolSig == up.ToolSig:
+							case sameModelEffort && forkToolSig == up.ToolSig:
 								if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 									forkOf = up.Session
 									forkBaseline = up.CumulativeUsage
 									forkMode = forkUpstreamSession
+									selectedParentUnit = up.Unit
+									selectedParentToolSig = up.ToolSig
 									if up.Init.Observed {
 										snap := up.Init
 										expectedInit = &snap
@@ -681,10 +768,10 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 									Workspace:       c.workspace(),
 									Program:         program,
 									Home:            home,
-									NoMCP:           eff.MCP.DisablesLoginHome(),
-									MCPConfig:       eff.MCP.ConfigPath(),
+									NoMCP:           forkLogicalEff.MCP.DisablesLoginHome(),
+									MCPConfig:       forkLogicalEff.MCP.ConfigPath(),
 									DisallowedTools: eff.Canonical().DisallowedTools,
-									ToolSig:         toolSig,
+									ToolSig:         forkToolSig,
 									Sandbox:         seedSandbox,
 								}
 								if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridgeSeedAllowed(o, bridge.Session) {
@@ -693,12 +780,14 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 										started.Seed = bridge.Session
 										forkBaseline = bridge.CumulativeUsage
 										forkMode = forkUpstreamSession
+										selectedParentUnit = up.Unit
+										selectedParentToolSig = forkToolSig
 										if bridge.Init != nil && bridge.Init.Observed {
 											snap := *bridge.Init
 											expectedInit = &snap
 											expectKind = "fork"
 										}
-									} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+									} else if !gwPrefixMismatch && c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 										if err := c.emit(in, JournalDegraded, 0, DegradedData{
 											Unit:   u.Name,
 											Kind:   DegradedForkSessionMissing,
@@ -711,16 +800,33 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 										forkBaseline = up.CumulativeUsage
 										started.ForkCrossModel = true
 										forkMode = forkUpstreamSession
-										if toolSig == up.ToolSig && up.Init.Observed {
+										selectedParentUnit = up.Unit
+										selectedParentToolSig = up.ToolSig
+										if forkToolSig == up.ToolSig && up.Init.Observed {
 											snap := up.Init
 											expectedInit = &snap
 											expectKind = "fork"
 											expectCrossModel = true
 										}
-									} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
+									} else {
+										cause := fmt.Sprintf("bridge %s session %s and upstream session %s not found on disk", target, bridge.Session, up.Session)
+										if gwPrefixMismatch {
+											cause = fmt.Sprintf("bridge %s session %s not found on disk and upstream %s MCP tool prefix differs", target, bridge.Session, up.Unit)
+										}
+										if err := c.emit(in, JournalDegraded, 0, DegradedData{
+											Unit:   u.Name,
+											Kind:   DegradedForkSessionMissing,
+											Cause:  cause,
+											Action: "launched fresh (FORKED=false)",
+										}); err != nil {
+											return err
+										}
+									}
+								} else if gwPrefixMismatch {
+									if err := c.emit(in, JournalDegraded, 0, DegradedData{
 										Unit:   u.Name,
-										Kind:   DegradedForkSessionMissing,
-										Cause:  fmt.Sprintf("bridge %s session %s and upstream session %s not found on disk", target, bridge.Session, up.Session),
+										Kind:   DegradedForkSkipped,
+										Cause:  fmt.Sprintf("upstream %s MCP tool prefix differs from forked gateway catalog", up.Unit),
 										Action: "launched fresh (FORKED=false)",
 									}); err != nil {
 										return err
@@ -730,7 +836,9 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 									forkBaseline = up.CumulativeUsage
 									started.ForkCrossModel = true
 									forkMode = forkUpstreamSession
-									if toolSig == up.ToolSig && up.Init.Observed {
+									selectedParentUnit = up.Unit
+									selectedParentToolSig = up.ToolSig
+									if forkToolSig == up.ToolSig && up.Init.Observed {
 										snap := up.Init
 										expectedInit = &snap
 										expectKind = "fork"
@@ -758,6 +866,13 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 					}
 				}
 			}
+			if forkOf != "" {
+				logicalEff = forkLogicalEff
+				toolSig = forkToolSig
+			} else {
+				toolSig = freshToolSig
+			}
+			started.ToolSig = toolSig
 			if o.NoUserTurn && forkOf == "" {
 				o.SingleShot, forkMode = false, forkNone
 			}
@@ -772,36 +887,145 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			started.ForkOf = forkOf
 			started.ForkBaseline = forkBaseline
 			started.Ephemeral = ephemeral
-			if o.SingleShot {
-				// The launch is recorded before the claim, with no process yet:
-				// its status file does not exist, which reads as an exited
-				// child. So a spawn that ends anywhere between the claim and
-				// the record of the started process (a failed write, a killed
-				// verb) leaves a claimed unit whose child is gone, and the next
-				// cycle gives the launch up and offers its recovery
-				// (loseGoneHeadless) instead of waiting out its lease. A verb
-				// killed after the child started leaves the same record, and it
-				// names the status file the child's supervisor keeps: the child
-				// is read as running, and stopped, through it, though its pid
-				// was never journaled. A failure this call still sees is
-				// offered at once (spawnFailed). The seed is recorded with the
-				// started process, while ForkOf and ForkBaseline stay on the
-				// pre-launch record so an interrupted launch still subtracts
-				// inherited fork usage.
-				pending := started
-				pending.Seed = ""
-				if err := c.emit(in, JournalHeadlessStarted, 0, pending); err != nil {
-					return err
-				}
-				var err error
-				if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, forkMode); err != nil {
-					return c.spawnFailed(in, o, started, err)
-				}
+		}
+
+		runDir := c.gatewayRunDir()
+		launchEff := eff
+		var gwLaunchID, gwDirID, gwLaunchToken string
+		revokeGWLaunch := func(reason string) {
+			if gwLaunchID != "" && c.e.opts.MCPGateway != nil {
+				_ = c.e.opts.MCPGateway.RevokeLaunch(c.gatewayCtx(o.Ctx), gwLaunchID, reason)
+				c.e.markGatewayLaunchRevoked(gwLaunchID)
+			}
+			if gwDirID != "" {
+				cleanupGatewayLaunchFiles(runDir, gwDirID, true)
 			}
 		}
-		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
-			return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write the brief: %w", err))
+		if gwActive {
+			if runDir == "" {
+				return fmt.Errorf("%w: spawn: MCP gateway requires a run directory", ErrRejected)
+			}
+			if eff.MCP.Mode != MCPModeNone {
+				gwFilter := mcpgw.ToolFilter{
+					AllowedTools:    slices.Clone(eff.AllowedTools),
+					DisallowedTools: slices.Clone(eff.DisallowedTools),
+				}
+				registerGatewayAttempt := func(wantDigest string, wantServers []string, isFork, isEphem bool) (mcpgw.LaunchRegistration, string, string, error) {
+					lid, seed, err := mcpgw.MintCommittedLaunch(wantDigest, wantServers)
+					if err != nil {
+						return mcpgw.LaunchRegistration{}, "", "", err
+					}
+					meta := c.buildGatewayLaunchMeta(in, u, lid, claim, target, d.Model, false, isFork, resuming, isEphem, d.Writable, nil)
+					meta.ProofSeed = seed
+					reg, err := c.e.opts.MCPGateway.RegisterLaunch(c.gatewayCtx(o.Ctx), meta, gwFilter)
+					if err != nil {
+						return mcpgw.LaunchRegistration{}, "", "", err
+					}
+					return reg, lid, seed, nil
+				}
+
+				expectedDigest := freshPreviewDigest
+				expectedServers := freshPreviewServers
+				if forkOf != "" && hasForkPreview {
+					expectedDigest = forkPreviewDigest
+					expectedServers = forkPreviewServers
+				}
+				reg, lid, seed, err := registerGatewayAttempt(expectedDigest, expectedServers, forkOf != "", ephemeral)
+				if err != nil {
+					return fmt.Errorf("spawn: register MCP gateway launch: %w", err)
+				}
+				regLogicalEff := logicalGatewayToolPolicy(eff, reg.CatalogDigest, reg.Servers)
+				regToolSig := toolPolicyPrefixKey(regLogicalEff, hl)
+
+				// If a dynamic resolver returned a different catalog at registration than
+				// at preview while a fork was selected, re-verify fork prefix safety and
+				// re-bind the committed LaunchID before launching.
+				needRebind := !mcpgw.MatchesCommittedLaunch(lid, seed, reg.CatalogDigest, reg.Servers)
+				if forkOf != "" && regToolSig != toolSig {
+					if started.Seed != "" || regToolSig != selectedParentToolSig || !fork.Meta().CrossModel {
+						_ = c.e.opts.MCPGateway.RevokeLaunch(c.gatewayCtx(o.Ctx), lid, "fork catalog prefix changed at registration")
+						c.e.markGatewayLaunchRevoked(lid)
+						if err := c.emit(in, JournalDegraded, 0, DegradedData{
+							Unit:   u.Name,
+							Kind:   DegradedForkSkipped,
+							Cause:  fmt.Sprintf("parent %s MCP tool prefix differs from registered gateway catalog", cmp.Or(selectedParentUnit, forkOf)),
+							Action: "launched fresh (FORKED=false)",
+						}); err != nil {
+							return err
+						}
+						forkOf = ""
+						forkBaseline = nil
+						forkMode = forkNone
+						ephemeral = false
+						expectedInit = nil
+						expectKind = ""
+						expectCrossModel = false
+						if o.NoUserTurn {
+							o.SingleShot = false
+						}
+						started.SingleShot = o.SingleShot
+						started.ForkOf = ""
+						started.Seed = ""
+						started.ForkBaseline = nil
+						started.ForkCrossModel = false
+						started.Ephemeral = false
+						reg, lid, seed, err = registerGatewayAttempt(freshPreviewDigest, freshPreviewServers, false, false)
+						if err != nil {
+							return fmt.Errorf("spawn: register fresh MCP gateway launch: %w", err)
+						}
+						regLogicalEff = logicalGatewayToolPolicy(eff, reg.CatalogDigest, reg.Servers)
+						regToolSig = toolPolicyPrefixKey(regLogicalEff, hl)
+						needRebind = !mcpgw.MatchesCommittedLaunch(lid, seed, reg.CatalogDigest, reg.Servers)
+					} else {
+						started.ForkCrossModel = true
+						expectedInit = nil
+						expectKind = ""
+						expectCrossModel = false
+					}
+				}
+				if needRebind {
+					nextDigest, nextServers := reg.CatalogDigest, slices.Clone(reg.Servers)
+					_ = c.e.opts.MCPGateway.RevokeLaunch(c.gatewayCtx(o.Ctx), lid, "rebind committed launch digest")
+					c.e.markGatewayLaunchRevoked(lid)
+					reg, lid, seed, err = registerGatewayAttempt(nextDigest, nextServers, forkOf != "", ephemeral)
+					if err != nil {
+						return fmt.Errorf("spawn: register rebound MCP gateway launch: %w", err)
+					}
+					if !mcpgw.MatchesCommittedLaunch(lid, seed, reg.CatalogDigest, reg.Servers) {
+						_ = c.e.opts.MCPGateway.RevokeLaunch(c.gatewayCtx(o.Ctx), lid, "unstable gateway catalog across registration")
+						c.e.markGatewayLaunchRevoked(lid)
+						return errors.New("spawn: MCP gateway catalog changed concurrently across launch registration")
+					}
+					regLogicalEff = logicalGatewayToolPolicy(eff, reg.CatalogDigest, reg.Servers)
+					regToolSig = toolPolicyPrefixKey(regLogicalEff, hl)
+				}
+
+				gwLaunchID = lid
+				gwDirID = gwLaunchID
+				gwLaunchToken = reg.Token
+				logicalEff = regLogicalEff
+				toolSig = regToolSig
+				started.LaunchID = gwLaunchID
+				started.GatewayCatalogDigest = reg.CatalogDigest
+				started.GatewayServers = slices.Clone(reg.Servers)
+				started.ToolSig = toolSig
+				var mcpCfgPath string
+				if len(reg.Servers) > 0 {
+					mcpCfgPath, err = writeGatewayLaunchMCPConfig(runDir, gwLaunchID, reg.Servers, reg.ServerURLs)
+					if err != nil {
+						revokeGWLaunch("failed to write launch MCP config")
+						return fmt.Errorf("spawn: write MCP gateway config: %w", err)
+					}
+				}
+				launchEff = launchGatewayToolPolicy(eff, mcpCfgPath, reg.Servers, false)
+				initPol = buildInitPolicy(c.headless(), target, hl, launchEff, expectedInit, expectKind, expectCrossModel)
+				started.MCPCheck = initPol.active()
+			} else {
+				gwDirID = "L" + c.e.opts.Nonce()
+				started.LaunchDirID = gwDirID
+			}
 		}
+
 		hsSpawn := harness.HeadlessSpawn{
 			Model:     d.Model,
 			Effort:    d.Effort,
@@ -815,13 +1039,21 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			Browser:   d.Browser,
 			Ephemeral: ephemeral,
 		}
+		if runDir != "" {
+			hsSpawn.TraceDir = mcpGatewayTraceDir(runDir)
+		}
+		if gwActive {
+			hsSpawn.LaunchDir = mcpGatewayLaunchDir(runDir, gwDirID)
+			hsSpawn.MCPToolTimeout = c.gatewayToolTimeout()
+			hsSpawn.MCPStartupTimeout = c.gatewayStartupTimeout()
+		}
 		if forkOf != "" {
 			hsSpawn.Mode = harness.LaunchFork
 			hsSpawn.ParentSession = forkOf
 		}
+		var settledFile string
 		if earlySettle {
-			settledFile := headlessSettledPath(statusFile)
-			_ = os.Remove(settledFile)
+			settledFile = headlessSettledPath(statusFile)
 			hsSpawn.SettledPath = settledFile
 		}
 		if resuming {
@@ -830,16 +1062,61 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			hsSpawn.Session = ""
 			hsSpawn.Ephemeral = false
 		}
-		hs := c.headless().applySpawnWithPolicy(target, eff, hsSpawn)
+		hs := c.headless().applySpawnWithPolicy(target, launchEff, hsSpawn)
 		hs.Sandbox = c.effectiveSandbox(in)
 		launchCtx := makeLaunchContext(c.headless(), target, hl, cmp.Or(verified, program), env, dir, c.e.opts.HeadlessProcess != nil)
 		plan, err := headlessLaunch(c.headless(), target, hl, launchCtx, hs, c.run, u.Name)
+		if err == nil && gwActive {
+			err = checkGatewayPlanUnsupported(target, plan.Unsupported)
+		}
 		if err != nil {
-			return c.spawnFailed(in, o, started, err)
+			revokeGWLaunch("launch preflight failed")
+			return err
 		}
 		if plan.NoInitEvent {
 			initPol = supervisorInitPolicy{}
 			started.MCPCheck = false
+		}
+		if settledFile != "" {
+			_ = os.Remove(settledFile)
+		}
+
+		if resuming {
+			if err := c.emit(in, JournalHeadlessStarted, 0, started); err != nil {
+				revokeGWLaunch("journal headless_started failed")
+				return err
+			}
+		} else if o.SingleShot {
+			// The launch is recorded before the claim, with no process yet:
+			// its status file does not exist, which reads as an exited
+			// child. So a spawn that ends anywhere between the claim and
+			// the record of the started process (a failed write, a killed
+			// verb) leaves a claimed unit whose child is gone, and the next
+			// cycle gives the launch up and offers its recovery
+			// (loseGoneHeadless) instead of waiting out its lease. A verb
+			// killed after the child started leaves the same record, and it
+			// names the status file the child's supervisor keeps: the child
+			// is read as running, and stopped, through it, though its pid
+			// was never journaled. A failure this call still sees is
+			// offered at once (spawnFailed). The seed is recorded with the
+			// started process, while ForkOf and ForkBaseline stay on the
+			// pre-launch record so an interrupted launch still subtracts
+			// inherited fork usage.
+			pending := started
+			pending.Seed = ""
+			if err := c.emit(in, JournalHeadlessStarted, 0, pending); err != nil {
+				revokeGWLaunch("journal pending headless_started failed")
+				return err
+			}
+			var err error
+			if brief, err = c.singleShotPrompt(u.Name, claim, harness.Caller{Harness: target, Session: parent, Agent: session, Is: harness.IsChild}, forkMode); err != nil {
+				revokeGWLaunch("single-shot prompt failed")
+				return c.spawnFailed(in, o, started, err)
+			}
+		}
+		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
+			revokeGWLaunch("write brief failed")
+			return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write the brief: %w", err))
 		}
 		argv := plan.Argv
 		if verified != "" {
@@ -849,6 +1126,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		policyPath := ""
 		if initPol.active() {
 			if err := writeInitPolicy(statusFile, initPol); err != nil {
+				revokeGWLaunch("write init policy failed")
 				return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write init policy: %w", err))
 			}
 			policyPath = headlessInitPolicyPath(statusFile)
@@ -858,6 +1136,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		driverPath := ""
 		if plan.Driver != nil {
 			if err := writeLaunchDriver(statusFile, *plan.Driver); err != nil {
+				revokeGWLaunch("write launch driver failed")
 				return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write launch driver: %w", err))
 			}
 			driverPath = headlessDriverPath(statusFile)
@@ -865,9 +1144,14 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			_ = os.Remove(headlessDriverPath(statusFile))
 		}
 		p = e.headlessProcessForLaunch(initPol.Harness, policyPath, driverPath)
-		launchEnv := mergeLaunchEnv(env, plan.Env)
+		planEnv := plan.Env
+		if gwLaunchToken != "" {
+			planEnv = form.BindMCPGatewayTokenEnv(planEnv, MCPGatewayLaunchTokenVar, gwLaunchToken)
+		}
+		launchEnv := mergeLaunchEnv(env, planEnv)
 		pid, start, err := p.Start(argv, launchEnv, dir, briefFile, outFile, errLog, statusFile)
 		if err != nil {
+			revokeGWLaunch("process start failed")
 			return c.spawnFailed(in, o, started, fmt.Errorf("%w: spawn: start %s: %v", ErrRejected, argv[0], err))
 		}
 		if len(plan.Unsupported) > 0 {
@@ -949,6 +1233,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 	}
 	var out map[string]warmKey
 	_ = e.withReadOnly(run, func(c *cycle) error {
+		c.runCtx = o.Ctx
 		if c.st.ended || c.st.paused || c.st.started.PagedPrompts {
 			return nil
 		}
@@ -1007,7 +1292,6 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 			if err != nil {
 				continue
 			}
-			toolSig := toolPolicyPrefixKey(eff, hl)
 			parent := u.HandSession
 			if parent == "" {
 				parent = "wf-" + claim
@@ -1024,6 +1308,38 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 				fork, program, home, env = tc.fork, tc.program, tc.home, tc.env
 			}
 
+			gwActivePreview := c.gatewayActive()
+			logicalEff := eff
+			forkLogicalEff := eff
+			if gwActivePreview && eff.MCP.Mode != MCPModeNone {
+				if c.e.opts.MCPGateway == nil {
+					continue
+				}
+				gwFilter := mcpgw.ToolFilter{
+					AllowedTools:    slices.Clone(eff.AllowedTools),
+					DisallowedTools: slices.Clone(eff.DisallowedTools),
+				}
+				previewMeta := c.buildGatewayLaunchMeta(in, u, "", claim, target, d.Model, false, false, false, false, d.Writable, nil)
+				previewDigest, previewServers, err := c.e.opts.MCPGateway.PreviewCatalog(c.gatewayCtx(o.Ctx), previewMeta, gwFilter)
+				if err != nil {
+					continue
+				}
+				logicalEff = logicalGatewayToolPolicy(eff, previewDigest, previewServers)
+				forkLogicalEff = logicalEff
+				if plan.kind != forkPlanNone && fork != nil {
+					candEphem := fork.Meta().EphemeralLeafForks &&
+						!c.headless().persistLeafForks() &&
+						!isForkTarget(c.st.def, in.node())
+					forkMetaReq := c.buildGatewayLaunchMeta(in, u, "", claim, target, d.Model, false, true, false, candEphem, d.Writable, nil)
+					forkDigest, forkServers, err := c.e.opts.MCPGateway.PreviewCatalog(c.gatewayCtx(o.Ctx), forkMetaReq, gwFilter)
+					if err != nil {
+						continue
+					}
+					forkLogicalEff = logicalGatewayToolPolicy(eff, forkDigest, forkServers)
+				}
+			}
+			forkToolSig := toolPolicyPrefixKey(forkLogicalEff, hl)
+
 			c.commandHarness = target
 			forkOf, seeded := "", false
 			var forkMeta harness.ForkMeta
@@ -1034,15 +1350,20 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 				switch plan.kind {
 				case forkPlanPriorAttempt:
 					if prev, ok := c.resolveForkUnitPreview(plan.priorUnit); ok &&
-						prev.matchesContext(target, c.workspace(), program, home) &&
-						((d.Model == prev.Model && d.Effort == prev.Effort && toolSig == prev.ToolSig) || forkMeta.CrossModel) &&
-						c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
-						forkOf = prev.Session
+						prev.matchesContext(target, c.workspace(), program, home) {
+						sameModelEffort := d.Model == prev.Model && d.Effort == prev.Effort
+						gwMismatch := gwActivePreview && forkToolSig != prev.ToolSig
+						if !gwMismatch && ((sameModelEffort && forkToolSig == prev.ToolSig) || forkMeta.CrossModel) &&
+							c.forkSessionExists(fork, env, c.workspace(), prev.Session) {
+							forkOf = prev.Session
+						}
 					}
 				case forkPlanUpstream:
 					if up, ok := c.resolveForkUpstreamPreview(in); ok && up.matchesContext(target, c.workspace(), program, home) {
+						sameModelEffort := d.Model == up.Model && d.Effort == up.Effort
+						gwMismatch := gwActivePreview && forkToolSig != up.ToolSig
 						switch {
-						case d.Model == up.Model && d.Effort == up.Effort && toolSig == up.ToolSig:
+						case sameModelEffort && forkToolSig == up.ToolSig:
 							if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 								forkOf = up.Session
 							}
@@ -1059,16 +1380,16 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 								Workspace:       c.workspace(),
 								Program:         program,
 								Home:            home,
-								NoMCP:           eff.MCP.DisablesLoginHome(),
-								MCPConfig:       eff.MCP.ConfigPath(),
+								NoMCP:           forkLogicalEff.MCP.DisablesLoginHome(),
+								MCPConfig:       forkLogicalEff.MCP.ConfigPath(),
 								DisallowedTools: eff.Canonical().DisallowedTools,
-								ToolSig:         toolSig,
+								ToolSig:         forkToolSig,
 								Sandbox:         seedSandbox,
 							}
 							if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridgeSeedAllowed(o, bridge.Session) && c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
 								forkOf = bridge.Session
 								seeded = true
-							} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+							} else if !gwMismatch && c.forkSessionExists(fork, env, c.workspace(), up.Session) {
 								forkOf = up.Session
 							}
 						}
@@ -1087,7 +1408,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 					Model:    d.Model,
 					Effort:   d.Effort,
 					Writable: d.Writable,
-					ToolSig:  toolSig,
+					ToolSig:  forkToolSig,
 					Kind:     warmFork,
 					ID:       forkOf,
 				}
@@ -1334,7 +1655,7 @@ func executableOn(path, name string) string {
 // the one its preflight checks: environ with every harness's identity and
 // the run's EnvDrop names scrubbed, and its configured login home set.
 func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.Headless, handle string) []string {
-	drop := harness.HeadlessScrub()
+	drop := append(harness.HeadlessScrub(), MCPGatewayControlVar, MCPGatewayLaunchTokenVar)
 	if cfg != nil {
 		drop = append(drop, cfg.EnvDrop...)
 		if cfg.HandleEnv != "" {
@@ -1544,7 +1865,7 @@ func boundHeadlessArgv(argv []string) []string {
 			out = append(out, fmt.Sprintf("...(+%d args)", len(argv)-i))
 			return out
 		}
-		elem := truncateHeadlessArg(sink.RedactTOMLMCPServerOverride(arg), maxJournalArgvElemBytes)
+		elem := truncateHeadlessArg(sink.RedactMCPGatewayURL(sink.RedactTOMLMCPServerOverride(arg)), maxJournalArgvElemBytes)
 		if totalBytes+len(elem) > maxJournalArgvTotalBytes {
 			remBudget := maxJournalArgvTotalBytes - totalBytes
 			if remBudget > 3 && len(out) == 0 {

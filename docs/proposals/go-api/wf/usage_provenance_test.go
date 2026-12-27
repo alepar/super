@@ -204,8 +204,8 @@ func TestUsageProvenanceRefusalsAndUnclaimedSpawnLoss(t *testing.T) {
 			if err := db.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&ver); err != nil {
 				return err
 			}
-			if ver != 14 {
-				t.Fatalf("cache_schema_version = %d, want 14", ver)
+			if ver != 15 {
+				t.Fatalf("cache_schema_version = %d, want 15", ver)
 			}
 			return nil
 		}); err != nil {

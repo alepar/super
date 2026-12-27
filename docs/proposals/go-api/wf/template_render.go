@@ -18,6 +18,7 @@ import (
 type templateRenderContext struct {
 	workspace, output, submit string
 	fileSubmit                bool
+	maxRefusals               int
 	artifacts                 *string
 	notes                     string
 	returned                  json.RawMessage
@@ -172,11 +173,11 @@ func templateInputsBlock(entry string, schema prompttmpl.Schema, source prompttm
 func templateSubmissionBlock(ctx templateRenderContext) string {
 	if ctx.output != "" {
 		if ctx.fileSubmit {
-			return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nWrite your result as JSON to this allocated output file: %s\n\nThen run this exact command:\n\n%s",
-				ctx.workspace, ctx.output, ctx.submit)
+			return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nWrite your result as JSON to this allocated output file: %s\n\nThen run this exact command (%s):\n\n%s",
+				ctx.workspace, ctx.output, fileValidationClause(ctx.maxRefusals, false), ctx.submit)
 		}
-		return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nSubmit your JSON result in one command via stdin (writes %s, validates without spending an attempt on error, and settles):\n\n%s <<'EOF'\n<JSON>\nEOF",
-			ctx.workspace, ctx.output, ctx.submit)
+		return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nSubmit your JSON result in one command via stdin (writes %s, %s):\n\n%s <<'EOF'\n<JSON>\nEOF",
+			ctx.workspace, ctx.output, stdinValidationClause(ctx.maxRefusals), ctx.submit)
 	}
 	return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nWhen the work is done, write your result as JSON to a file outside %s and outside any other git worktree, for example in a directory made by mktemp -d. A result file left in a worktree stops its removal.\n\nThen run this exact command, with <file> replaced by that file's absolute path:\n\n%s",
 		ctx.workspace, ctx.workspace, ctx.submit)
@@ -259,7 +260,14 @@ func (c *cycle) renderTypedTemplateBoth(in *instance, n *node, submit promptSubm
 		// in their working directory.
 		workspace = "."
 	}
-	ctx := templateRenderContext{workspace: workspace, submit: submit.canonical, artifacts: &artifacts, notes: templateNotesBlock(notesPath), target: target}
+	ctx := templateRenderContext{
+		workspace:   workspace,
+		submit:      submit.canonical,
+		maxRefusals: effectiveMaxRefusals(n, c.e.opts),
+		artifacts:   &artifacts,
+		notes:       templateNotesBlock(notesPath),
+		target:      target,
+	}
 	if in.Unit != nil && (in.Unit.State == UnitHanded || in.Unit.State.claimed()) {
 		ctx.output, err = c.outputPath(in.Unit.Name)
 		if err != nil {

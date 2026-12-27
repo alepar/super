@@ -1,16 +1,21 @@
 package wf
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 )
 
 // The drive verb is a coordinator that is a program: it runs the loop a
@@ -148,11 +153,279 @@ type RunDriver struct {
 	// prompt instead of receiving it on stdin.
 	NoUserTurn bool
 
+	// MCP gateway hosting configuration (Mode A embedded ResolverFactory or
+	// Mode B ExternalGateway).
+	ResolverFactory       mcpgw.ResolverFactory
+	RequireGateway        bool
+	GatewayBinding        json.RawMessage
+	ExternalGateway       GatewayClient
+	GatewayDrainTimeout   time.Duration
+	GatewayToolTimeout    time.Duration
+	GatewayStartupTimeout time.Duration
+
+	ownedGateway       *inProcessGatewayClient
+	explicitGatewayCfg *MCPGatewayRunConfig
+	cachedStartedRun   RunID
+	cachedStarted      *RunStartedData
+
 	warm map[warmKey]warmEntry // warm-up state by cacheable prefix / fork group
 
 	shown   string        // the status view last printed
 	locked  int           // steps in a row that found the run locked
 	pending []Instruction // units handed to this driver whose spawn found the run locked
+}
+
+func (d *RunDriver) effectiveDrainTimeout() time.Duration {
+	if d != nil && d.GatewayDrainTimeout > 0 {
+		return d.GatewayDrainTimeout
+	}
+	return 5 * time.Second
+}
+
+func (d *RunDriver) stepCtx() context.Context {
+	if d != nil && d.Ctx != nil {
+		return d.Ctx
+	}
+	return context.Background()
+}
+
+func (e *Engine) loseGatewayUnitsOnUnhealthy(ctx context.Context, run RunID) {
+	if e == nil || run == "" {
+		return
+	}
+	_ = e.withRun(run, func(c *cycle) error {
+		c.runCtx = ctx
+		c.requireLiveGateway = true
+		return c.reconcileGateway(ctx)
+	})
+}
+
+func (e *Engine) peekRunStarted(run RunID) *RunStartedData {
+	if e == nil || run == "" {
+		return nil
+	}
+	if s, ok := e.j.(stateStore); ok && s.isSQLiteRun(run) {
+		if first, err := s.firstEvent(run, false); err == nil {
+			if started, err := firstStarted([]JournalRecord{first}); err == nil {
+				return started
+			}
+		}
+	}
+	if rd := e.runDirFor(run); rd != "" {
+		if rec, ok := peekFirstRunRecord(rd); ok {
+			if started, err := firstStarted([]JournalRecord{rec}); err == nil {
+				return started
+			}
+		}
+	}
+	if cr, ok := e.j.(committedReader); ok {
+		if recs, err := cr.ReadCommitted(run); err == nil && len(recs) > 0 {
+			if started, err := firstStarted(recs); err == nil {
+				return started
+			}
+		}
+	}
+	if recs, err := e.readRecords(run); err == nil && len(recs) > 0 {
+		started, _ := firstStarted(recs)
+		return started
+	}
+	return nil
+}
+
+func checkStartedGatewayBinding(run RunID, started *RunStartedData, cfg *MCPGatewayRunConfig) error {
+	var jcfg *MCPGatewayJournalConfig
+	if started != nil {
+		jcfg = started.MCPGateway
+	}
+	if jcfg == nil {
+		if cfg != nil && (cfg.Required || cfg.explicitBindingSet) {
+			return fmt.Errorf("%w: run %s was started without MCP gateway interception", ErrGatewayBindingChanged, run)
+		}
+		return nil
+	}
+	if cfg == nil {
+		return nil
+	}
+	if cfg.ExplicitDisable {
+		return fmt.Errorf("%w: run %s recorded MCP gateway interception and cannot be reopened with gateway disabled", ErrGatewayBindingChanged, run)
+	}
+	if !cfg.inheritJournalPolicy {
+		digest, err := ComputeGatewayBindingDigest(cfg.Required, cfg.Binding)
+		if err != nil {
+			return fmt.Errorf("%w: invalid MCP gateway binding: %v", ErrRejected, err)
+		}
+		if jcfg.BindingDigest != "" && digest != jcfg.BindingDigest {
+			return fmt.Errorf("%w: run %s recorded digest %s, caller supplied %s", ErrGatewayBindingChanged, run, jcfg.BindingDigest, digest)
+		}
+		return nil
+	}
+	if cfg.explicitRequiredSet && cfg.Required != jcfg.Required {
+		return fmt.Errorf("%w: run %s recorded required=%v, caller supplied required=%v", ErrGatewayBindingChanged, run, jcfg.Required, cfg.Required)
+	}
+	if cfg.explicitBindingSet {
+		digest, err := ComputeGatewayBindingDigest(jcfg.Required, cfg.Binding)
+		if err != nil {
+			return fmt.Errorf("%w: invalid MCP gateway binding: %v", ErrRejected, err)
+		}
+		if jcfg.BindingDigest != "" && digest != jcfg.BindingDigest {
+			return fmt.Errorf("%w: run %s recorded digest %s, caller supplied %s", ErrGatewayBindingChanged, run, jcfg.BindingDigest, digest)
+		}
+	}
+	return nil
+}
+
+func (d *RunDriver) prepareStepGateway(e *Engine) (GatewayClient, error) {
+	if d == nil || e == nil || d.Run == "" {
+		return nil, nil
+	}
+	if d.ResolverFactory == nil && d.ExternalGateway == nil && d.ownedGateway == nil &&
+		!d.RequireGateway && d.explicitGatewayCfg == nil &&
+		e.opts.MCPGateway == nil && e.opts.MCPGatewayConfig == nil {
+		return nil, nil
+	}
+
+	var started *RunStartedData
+	if d.cachedStarted != nil && d.cachedStartedRun == d.Run {
+		started = d.cachedStarted
+	} else {
+		started = e.peekRunStarted(d.Run)
+		if started != nil {
+			d.cachedStartedRun = d.Run
+			d.cachedStarted = started
+		}
+	}
+
+	cfg := d.explicitGatewayCfg
+	if cfg != nil && cfg.ExplicitDisable {
+		e.opts.MCPGateway = nil
+		e.opts.MCPGatewayConfig = cfg
+		return nil, checkStartedGatewayBinding(d.Run, started, cfg)
+	}
+
+	runHasGateway := started != nil && started.MCPGateway != nil
+	wantsGateway := runHasGateway || d.RequireGateway || (cfg != nil && (cfg.Required || cfg.explicitBindingSet))
+	if !wantsGateway {
+		return nil, nil
+	}
+
+	if cfg == nil {
+		effBinding := slices.Clone(d.GatewayBinding)
+		inheritPolicy := false
+		if runHasGateway && isNullOrWhitespaceBinding(effBinding) && !d.RequireGateway {
+			effBinding = slices.Clone(started.MCPGateway.Binding)
+			inheritPolicy = true
+		}
+		cfg = &MCPGatewayRunConfig{
+			Required:             d.RequireGateway || (runHasGateway && started.MCPGateway.Required),
+			Binding:              effBinding,
+			ToolTimeout:          d.GatewayToolTimeout,
+			StartupTimeout:       d.GatewayStartupTimeout,
+			inheritJournalPolicy: inheritPolicy,
+			explicitRequiredSet:  d.RequireGateway,
+			explicitBindingSet:   !isNullOrWhitespaceBinding(d.GatewayBinding) && (!runHasGateway || d.RequireGateway || len(started.MCPGateway.Binding) == 0 || !slices.Equal(d.GatewayBinding, started.MCPGateway.Binding)),
+		}
+		if runHasGateway && !d.RequireGateway && !isNullOrWhitespaceBinding(d.GatewayBinding) {
+			cfg.inheritJournalPolicy = true
+			cfg.explicitBindingSet = true
+		}
+	} else {
+		cfgCopy := *cfg
+		if cfgCopy.ToolTimeout == 0 {
+			cfgCopy.ToolTimeout = d.GatewayToolTimeout
+		}
+		if cfgCopy.StartupTimeout == 0 {
+			cfgCopy.StartupTimeout = d.GatewayStartupTimeout
+		}
+		cfg = &cfgCopy
+	}
+	e.opts.MCPGatewayConfig = cfg
+
+	// Fail closed immediately on policy/binding mismatch without acquiring the run lock.
+	if err := checkStartedGatewayBinding(d.Run, started, cfg); err != nil {
+		return nil, err
+	}
+
+	gw := d.ExternalGateway
+	if gw == nil && e.opts.MCPGateway != nil {
+		gw = e.opts.MCPGateway
+	}
+	if gw == nil && d.ownedGateway != nil {
+		gw = d.ownedGateway
+	}
+	if gw == nil && d.ResolverFactory != nil {
+		defaultBinding := slices.Clone(d.GatewayBinding)
+		if runHasGateway && (cfg == nil || !cfg.explicitBindingSet) {
+			defaultBinding = slices.Clone(started.MCPGateway.Binding)
+		}
+		var srvOpts []mcpgw.ServerOption
+		if cfg.ToolTimeout > 0 {
+			srvOpts = append(srvOpts, mcpgw.WithCallTimeout(cfg.ToolTimeout))
+		}
+		inproc, err := newInProcessGatewayClient(d.ResolverFactory, defaultBinding, srvOpts...)
+		if err != nil {
+			return nil, err
+		}
+		d.ownedGateway = inproc
+		gw = inproc
+	}
+
+	e.opts.MCPGateway = gw
+	if gw == nil {
+		if cfg.Required || (runHasGateway && started.MCPGateway.Required) {
+			return nil, fmt.Errorf("%w: run %s requires an active MCP gateway", ErrGatewayBindingChanged, d.Run)
+		}
+		return nil, nil
+	}
+
+	gctx := withGatewayRunID(d.stepCtx(), string(d.Run))
+	if _, herr := gw.Healthy(gctx); herr != nil {
+		e.loseGatewayUnitsOnUnhealthy(gctx, d.Run)
+		if cfg.Required || (runHasGateway && started.MCPGateway.Required) {
+			return nil, fmt.Errorf("MCP gateway unhealthy: %w", herr)
+		}
+	}
+	return gw, nil
+}
+
+// Close stops and drains any non-terminal gateway launches on run d.Run when d
+// owns an embedded Mode A gateway, closes the run on that owned gateway, and
+// shuts down the embedded listener. In Mode B (ExternalGateway without an
+// owned embedded gateway), Close is a no-op so live children and externally
+// hosted routes continue running undisturbed. Close is idempotent.
+func (d *RunDriver) Close(ctx context.Context, e *Engine) error {
+	if d == nil || d.ownedGateway == nil {
+		return nil
+	}
+	timeout := d.effectiveDrainTimeout()
+	var drainCtx context.Context
+	var cancel context.CancelFunc
+	if ctx == nil || ctx.Err() != nil {
+		drainCtx, cancel = context.WithTimeout(context.Background(), timeout)
+	} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		drainCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		drainCtx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+
+	owned := d.ownedGateway
+	d.ownedGateway = nil
+
+	var firstErr error
+	if e != nil && d.Run != "" {
+		prevGW := e.opts.MCPGateway
+		e.opts.MCPGateway = owned
+		if err := e.stopGatewayLaunches(drainCtx, d.Run, "driver closed"); err != nil {
+			firstErr = err
+		}
+		if prevGW != owned {
+			e.opts.MCPGateway = prevGW
+		}
+	}
+	if err := owned.Close(drainCtx); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }
 
 // Step is one round. A held run lock, on the hand-out or on any action,
@@ -166,7 +439,11 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 			return DriveGoing, err
 		}
 	}
-	out := d.Out
+	out := cmp.Or(d.Out, io.Discard)
+	gw, gwErr := d.prepareStepGateway(e)
+	if gwErr != nil {
+		return DriveGoing, gwErr
+	}
 	co := d.Coordinator
 	co.Program = true
 	d.Paused = nil
@@ -213,6 +490,7 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 			SingleShot:    d.SingleShot,
 			NoBridgeSeeds: d.ForkMin <= 0,
 			NoUserTurn:    d.NoUserTurn,
+			Ctx:           d.Ctx,
 		}
 	}
 	warmKeysFor := func(list []Instruction) map[string]warmKey {
@@ -289,7 +567,7 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 	if d.SingleShot && d.ForkMin > 0 {
 		// A seed that cannot be started or recorded costs its units nothing:
 		// each still gets its whole prompt.
-		seeds, err := e.SeedShared(d.Run, claims, d.ForkMin, co, d.Environ)
+		seeds, err := e.seedShared(d.Ctx, d.Run, claims, d.ForkMin, co, d.Environ)
 		switch {
 		case errors.Is(err, ErrRunLocked):
 			locked = true
@@ -354,6 +632,9 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 			// A timer or a backoff: a later step finds it due.
 		case InstructionEnded:
 			e.DrainEndedHeadless(d.Run, headlessExitDrainBound)
+			if gw != nil {
+				_ = gw.CloseRun(withGatewayRunID(d.stepCtx(), string(d.Run)), string(d.Run))
+			}
 			rep, uerr := e.Usage(d.Run)
 			if d.JSON {
 				_ = json.NewEncoder(out).Encode(DriveEndedReport{Ended: true, Outcome: in.Outcome, Terminal: in.Terminal})
@@ -608,18 +889,68 @@ func (c *cli) driveRun(row Subcommand, stateDir string, run RunID, f *flags) int
 	if f.children < 0 || f.poll < 0 || f.stagger < 0 || f.forkMin < 0 {
 		return c.failf(exitUsage, "%s: --children, --poll, --stagger and --fork-min must be 0 or more", row.Name)
 	}
-	d := &RunDriver{Run: run, Coordinator: envCoordinator(c.env), Environ: os.Environ(), SingleShot: headlessGroupVerified, Out: c.stdout, JSON: f.json, Stagger: f.stagger, ForkMin: f.forkMin, NoUserTurn: !f.driveSingleShot}
+	gwSetup, code := c.resolveDriveGateway(row.Name, stateDir, run, f)
+	if code != exitOK {
+		return code
+	}
+	if f.once && gwSetup.usesEmbedded {
+		return c.failf(exitUsage, "%s: --once cannot be used with an embedded MCP gateway (the gateway stops when drive exits); run without --once or start '%s gateway serve %s' and pass --mcp-gateway-control", row.Name, c.binaryName(), gwSetup.started.Def)
+	}
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
+	d := &RunDriver{
+		Run:                run,
+		Coordinator:        envCoordinator(c.env),
+		Environ:            os.Environ(),
+		SingleShot:         headlessGroupVerified,
+		Out:                c.stdout,
+		JSON:               f.json,
+		Ctx:                sigCtx,
+		Stagger:            f.stagger,
+		ForkMin:            f.forkMin,
+		NoUserTurn:         !f.driveSingleShot,
+		ExternalGateway:    gwSetup.external,
+		explicitGatewayCfg: gwSetup.cfg,
+	}
+	if gwSetup.usesEmbedded && gwSetup.reg != nil {
+		d.ResolverFactory = gwSetup.reg.ResolverFactory
+		d.RequireGateway = gwSetup.cfg != nil && gwSetup.cfg.Required
+		if gwSetup.cfg != nil && gwSetup.cfg.explicitBindingSet {
+			d.GatewayBinding = gwSetup.cfg.Binding
+		} else if gwSetup.started != nil && gwSetup.started.MCPGateway != nil {
+			d.GatewayBinding = slices.Clone(gwSetup.started.MCPGateway.Binding)
+		}
+	}
 	if !f.seedFork {
 		d.ForkMin = 0
 	}
 	d.Coordinator.Children = f.children
 	d.Coordinator.Program = true
 	d.Coordinator.OutBytes, d.Coordinator.OutLines = 0, 0 // a program's hand-out: no tool output limit
+
+	if gwSetup.usesEmbedded {
+		defer func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), d.effectiveDrainTimeout())
+			defer cancel()
+			c.budgetFrom, c.lockBy = time.Time{}, time.Time{}
+			var freshEng *Engine
+			if x, err := c.engine(stateDir, EngineOptions{}); err == nil {
+				freshEng, _ = x.(*Engine)
+			}
+			_ = d.Close(cleanupCtx, freshEng)
+		}()
+	}
+
 	poll := f.poll
 	if poll == 0 {
 		poll = DefaultDrivePoll
 	}
 	for {
+		if sigCtx.Err() != nil {
+			return exitInfra
+		}
 		c.budgetFrom, c.lockBy = time.Time{}, time.Time{}
 		x, err := c.engine(stateDir, EngineOptions{})
 		if err != nil {
@@ -628,6 +959,9 @@ func (c *cli) driveRun(row Subcommand, stateDir string, run RunID, f *flags) int
 		state, err := d.Step(x.(*Engine))
 		switch {
 		case err != nil:
+			if sigCtx.Err() != nil {
+				return exitInfra
+			}
 			return c.fromError(row.Name, err)
 		case state == DriveSucceeded:
 			return exitOK
@@ -638,7 +972,13 @@ func (c *cli) driveRun(row Subcommand, stateDir string, run RunID, f *flags) int
 		case f.once:
 			return exitOK
 		}
-		time.Sleep(poll)
+		t := time.NewTimer(poll)
+		select {
+		case <-t.C:
+		case <-sigCtx.Done():
+			t.Stop()
+			return exitInfra
+		}
 	}
 }
 

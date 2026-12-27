@@ -200,7 +200,12 @@ opens):
   `first_turn_cache_write_tokens`, `cache_drop_count`,
   `cache_drop_lost_tokens`, `fork_cache_status`, `fork_parent_context`,
   `cost_usd`, `cost_reported`, `partial`, `usage_unavailable`, `outcome`,
-  `submission_refusals`, `launch_cause`, and `ended_at`. (`outcome` is a closed
+  `submission_refusals`, `launch_cause`, `ended_at`, and, for MCP gateway or
+  linked sub-runs, `launch_id`, `launch_ids`, `parent_link`, `tags`,
+  `mcp_call_count`, `mcp_timeout_count`, and interval-unioned `mcp_wait_ms`
+  (`wf.ComputeMCPWaitMS`, counting overlapping concurrent tool calls once on
+  `UnitUsageRow`; `UsageReport` also surfaces run-level `ParentLink` and
+  `Tags` from `RunStartedData`). (`outcome` is a closed
   `wf.UnitOutcome` enum: `accepted`, `refused`, `failed`, `lost`, `withdrawn`,
   `backoff`, `held`, `late_vote`, `seed`, `coordinator`; `submission_refusals`
   counts open `JournalSubmissionRefused` records on the attempt; `launch_cause`
@@ -273,6 +278,106 @@ without modifying cached full-run SQLite usage tables.
 `--run-id <id>`) prints accepted state outputs (`state:<def>/<state>`),
 artifacts from accepted submissions (`artifact:<name>`), and non-empty settled
 child yields (`yield:<def>/<state>`) ordered by journal sequence number.
+
+`workflow mcp-report <run> [--json]` (also `--run-id <id>` or
+`./super wf mcp-report [--run-id <id>] [--json]`, backed by
+`Engine.MCPTelemetry` and `wf.RenderMCPTelemetry`) derives a pure read-only
+two-state MCP delivery report correlating `<run-dir>/mcpgw/receipts.jsonl`
+inventory and call receipts against each headless launch's recorded stdout
+stream (`received`, `errored`, `timed_out` with `recoveredByCallId` when a
+later retry of the same `(server, tool, argsDigest)` succeeds within the
+launch, `missing_before_commit`, or `unobservable`, with `telemetryComplete:
+false` only when streams, launch metadata, or receipts are missing, unreadable,
+corrupt, or truncated).
+
+### MCP gateway (`mcpgw`), dual hosting, and `wf.RunIsolated`
+
+The standalone `mcpgw` layer (`mcpgw`, `mcpgw/fsstore`, `cmd/mcpgw`; zero
+`wf`/`harness` imports and zero additional external `go.mod` dependencies)
+serves loopback-only MCP Streamable HTTP JSON-RPC 2.0 (`127.0.0.1` / `::1` /
+`localhost`, DNS-rebinding `Host`/`Origin` `403` guard, 128-bit constant-time
+token auth via `/mcp/{token}/{server}` or `Authorization: Bearer`, per-launch
+`Mcp-Session-Id` isolation, paginated `tools/list` inventory state machine, and
+fail-closed `tools/call` error masking). Workflows opt into engine gateway
+interception by setting `Registration.ResolverFactory` (and optional
+`Registration.RequireGateway`; `cmd/workflow` ships a ready-to-run
+`mcpgw-demo` registration):
+
+- **Standalone trial CLI (`cmd/mcpgw`):** Pass `--print-launch-json` to emit the
+  startup `LaunchRegistration` JSON (including authenticated `serverUrls`) on
+  stdout without logging credentials by default:
+  ```sh
+  go run ./cmd/mcpgw --store-dir ./trial-store --receipts ./receipts.jsonl --print-launch-json > launch.json &
+  URL=$(jq -r '.serverUrls.trial' launch.json)
+  SID=$(curl -sD - -o /dev/null -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' "$URL" \
+    | awk 'tolower($1)=="mcp-session-id:" {gsub(/\r/,"",$2); print $2}')
+  curl -s -H 'Content-Type: application/json' -H "Mcp-Session-Id: $SID" \
+    -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' "$URL"
+  curl -s -H 'Content-Type: application/json' -H "Mcp-Session-Id: $SID" \
+    -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"msg":"hello"}}}' "$URL"
+  ```
+- **Scoped CLI flags:**
+  - Owning run/driver verbs (`run`, `resume`, `drive`) accept
+    `--mcp-gateway=off|auto|required` (default `auto`),
+    `--mcp-gateway-binding <json|@file>` (canonicalized into the run's journaled
+    binding digest; mismatched reopen returns `wf.ErrGatewayBindingChanged`),
+    and `--mcp-gateway-control <file>` (falling back to
+    `SUPER_WF_MCP_GATEWAY_CONTROL`).
+  - Attaching coordinator/operator verbs (`spawn`, `next`, `stop`) accept
+    `--mcp-gateway-control <file>` only.
+  - Child settlement verbs (`prompt`, `validate`, `done`, `failed`) and
+    read-only inspection verbs (`status`, `usage`, `outputs`, `journal`,
+    `explain`, `lock`, `mcp-report`) take no `--mcp-gateway*` flags. `wf done`
+    enforces the pre-commit `InventoryVerified` gate offline from
+    `<run-dir>/mcpgw/receipts.jsonl`, and `wf resume` verifies the recorded
+    binding digest offline when clearing a stop without requiring a live
+    gateway unless `--mcp-gateway-control` is supplied.
+- **Mode A (embedded in-process inside `wf.RunDriver` / `workflow drive`):**
+  `RunDriver` hosts the loopback `mcpgw.Server` across `Step` calls (preserving
+  the embedded listener across programmatic `DrivePaused` steps until
+  `RunDriver.Close`), minting per-launch `0600`
+  `<run-dir>/mcpgw/launch-<id>.mcp.json` files (carrying bearer header env
+  references without persisting route tokens on disk) while computing `ToolSig`
+  from `"mcpgw:" + catalogDigest` so `SeedShared` bridges and warm siblings
+  share identical prompt-prefix cache keys (`wf.MCPNone()` states skip gateway
+  registration). `workflow drive --once` is refused (exit 2) for Mode A runs
+  because the embedded listener stops when `drive` exits. On CLI exit,
+  `SIGINT`/`SIGTERM`, or `RunDriver.Close`, the driver stops/drains active
+  gateway-bound launches, revokes tokens, closes the resolver, and shuts down
+  its owned embedded listener cleanly; running `drive` again opens a fresh
+  embedded listener verified against the run's journaled binding digest.
+- **Mode B (`<bin> gateway serve <def>`):** Hosts an out-of-process loopback
+  control + MCP daemon (`--listen 127.0.0.1:0`, `--control-file <path>` written
+  `0600` and removed on `SIGINT`/`SIGTERM` — defaulting to a unique `0600` file
+  inside a `0700` runtime/temp directory outside `<state-dir>` and `<workspace>`
+  (`<XDG_RUNTIME_DIR>/super-workflow-mcpgw/<hash>-<pid>-<nonce>.control.json` or
+  `<tmp>/super-workflow-mcpgw-<uid>/...`), reported in the startup JSON's
+  `controlFile` field when `--control-file` is omitted — plus `--page-size N`,
+  `--call-timeout D`, and fallback-only `--binding <json|@file>` and
+  `--state-dir <dir>` used only when an `OpenRun` request omits per-run
+  `Binding` or `StateDir`; conflicting per-run bindings return `409 Conflict` /
+  `wf.ErrGatewayBindingChanged`). Short-lived CLI calls (`drive --once`,
+  `next`/`spawn` loops) attach via `--mcp-gateway-control <path>` (or
+  `SUPER_WF_MCP_GATEWAY_CONTROL`), and `RunDriver.Close` leaves externally
+  hosted Mode B runs untouched:
+  ```sh
+  go run ./cmd/workflow gateway serve mcpgw-demo --state-dir ./.wf-demo > gw-info.json &
+  CTRL=$(jq -r '.controlFile' gw-info.json)
+  RUN=$(go run ./cmd/workflow run mcpgw-demo --state-dir ./.wf-demo --mcp-gateway-control "$CTRL")
+  go run ./cmd/workflow drive "$RUN" --once --state-dir ./.wf-demo --mcp-gateway-control "$CTRL"
+  ```
+- **Programmatic isolated sub-runs (`wf.RunIsolated[Out]`):** Executes a typed
+  `*wf.Def` in an isolated `StateRoot` disjoint from `ParentStateRoot` and
+  ambient `SUPER_WF_STATE_DIR`, scrubbing parent workflow/harness identity and
+  `SUPER_WF_MCP_GATEWAY_CONTROL` env vars (no recursive gateway inheritance
+  unless `IsolatedRunConfig.ResolverFactory` is set), handling pauses via
+  `OnPause` (`wf.ErrIsolatedPaused` when nil), decoding terminal yields via
+  `wf.DecodeRunValue`, and recording `ParentLink` and `Tags` on `UsageReport`.
+  When an isolated `Def` dispatches headless agent children (which invoke
+  `cfg.Binary` / `os.Executable()` for `prompt`, `done`, or `failed`), that
+  `Def` must be registered in the compiled binary's `wf.MainConfig.Defs` at the
+  matching definition hash (`Compute`-only sub-runs run wholly in-process).
 
 For snapshot rewind and checkpoint A/B replay, `workflow dev checkpoints <run> [--json]`
 lists recorded world checkpoints (`seq`, `state`, `instance`, `attempt`, `before`,
@@ -1028,8 +1133,14 @@ level, so they mean the same from any directory.
 
 Agent instructions allocate an absolute `output` JSON file under
 `<state-dir>/runs/<run>/out/`. The brief and prompt name that same file; write
-it, then run `done <run> <unit>` without `--output`. An optional `--output`
-must normalize to the allocated path; stdin and unrelated files are rejected.
+it, then run `done <run> <unit>` without `--output` (or pipe JSON via
+`done <run> --claim <token> --stdin`). Both `--stdin` and file-delivered `done`
+keep the current attempt open on schema, artifact, or `wf.Check`/`wf.Checkf`
+refusals (exit 5, `JournalSubmissionRefused`) so the child can fix and re-run up
+to `RetryPolicy.MaxRefusals(n)` (`wf.DefaultMaxSubmissionRefusals` = 5 by
+default; `MaxRefusals(1)` spends the attempt on the first refusal). An optional
+`--output` must normalize to the allocated path; stdin without `--stdin` and
+unrelated files are rejected.
 A result file that is not JSON is refused, with one tolerance: a file that is
 exactly one fenced code block (a ```` ``` ```` or ```` ```json ```` first line, a
 ```` ``` ```` last line, only whitespace outside) around valid JSON is parsed from

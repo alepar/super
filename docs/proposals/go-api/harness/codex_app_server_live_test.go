@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
@@ -133,20 +134,46 @@ func prepareIsolatedLiveCodexHome(t *testing.T) string {
 	} else {
 		t.Cleanup(func() { _ = os.RemoveAll(baseDir) })
 	}
-	srcHome := os.Getenv("CODEX_HOME")
-	if srcHome == "" {
-		if h, err := os.UserHomeDir(); err == nil && h != "" {
-			srcHome = filepath.Join(h, ".codex")
-		}
+	var candidates []string
+	if srcHome := strings.TrimSpace(os.Getenv("CODEX_HOME")); srcHome != "" && !strings.HasPrefix(filepath.Base(srcHome), "harness-test-codex_home") {
+		candidates = append(candidates, srcHome)
 	}
-	if srcHome != "" {
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		candidates = append(candidates, filepath.Join(h, ".codex"))
+	}
+	for _, srcHome := range candidates {
 		if authBytes, err := os.ReadFile(filepath.Join(srcHome, "auth.json")); err == nil {
 			if err := os.WriteFile(filepath.Join(baseDir, "auth.json"), authBytes, 0o600); err != nil {
 				t.Fatal(err)
 			}
+			break
 		}
 	}
 	return baseDir
+}
+
+type liveStreamLineObserver struct {
+	dst    io.Writer
+	buf    bytes.Buffer
+	onLine func([]byte)
+}
+
+func (w *liveStreamLineObserver) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if w.onLine != nil && n > 0 {
+		w.buf.Write(p[:n])
+		for {
+			b := w.buf.Bytes()
+			nl := bytes.IndexByte(b, '\n')
+			if nl < 0 {
+				break
+			}
+			line := slices.Clone(b[:nl])
+			w.buf.Next(nl + 1)
+			w.onLine(line)
+		}
+	}
+	return n, err
 }
 
 func runLiveCodexChild(
@@ -160,6 +187,21 @@ func runLiveCodexChild(
 	onInit func(outPath string) error,
 ) (outPath string, err error) {
 	t.Helper()
+	return runLiveCodexChildWithObserver(t, ctx, cx, plan, baseEnv, dir, brief, onInit, nil)
+}
+
+func runLiveCodexChildWithObserver(
+	t *testing.T,
+	ctx context.Context,
+	cx harness.Headless,
+	plan harness.LaunchPlan,
+	baseEnv []string,
+	dir string,
+	brief string,
+	onInit func(outPath string) error,
+	onStreamLine func(line []byte),
+) (outPath string, err error) {
+	t.Helper()
 	if plan.Driver == nil {
 		t.Fatalf("expected Model A LaunchPlan.Driver, got %+v", plan)
 	}
@@ -169,6 +211,11 @@ func runLiveCodexChild(
 		return "", err
 	}
 	defer outFile.Close()
+
+	var streamOut io.Writer = outFile
+	if onStreamLine != nil {
+		streamOut = &liveStreamLineObserver{dst: outFile, onLine: onStreamLine}
+	}
 
 	var stderrBuf bytes.Buffer
 	inR, inW, err := os.Pipe()
@@ -208,7 +255,7 @@ func runLiveCodexChild(
 		Brief:       strings.NewReader(brief),
 		ChildStdin:  inW,
 		ChildStdout: outR,
-		StreamOut:   outFile,
+		StreamOut:   streamOut,
 		Log:         &stderrBuf,
 		OnInit:      initCb,
 	})
@@ -478,6 +525,315 @@ func TestLiveCodexAppServerMCPAndEphemeralFanOut(t *testing.T) {
 		rolloutsAfterChildren := countRolloutFiles(codexHome)
 		if rolloutsAfterChildren != 1 {
 			t.Fatalf("rollout files after 6 ephemeral leaf forks = %d, want 1 (zero child rollout files)", rolloutsAfterChildren)
+		}
+	})
+
+	t.Run("Streamable HTTP loopback 2-page tools/list CODEX_HOME overlay shadowing approval=approve and >256KiB trace spill", func(t *testing.T) {
+		// Seed ambient CODEX_HOME with a colliding stdio [mcp_servers.gw] and project trust
+		// to verify the launch-private CODEX_HOME overlay isolates live codex app-server ([R10],[R11]).
+		ambientHome := prepareIsolatedLiveCodexHome(t)
+		ambientCfg := fmt.Sprintf("[mcp_servers.gw]\ncommand = \"/bin/false\"\nenabled = false\n[projects.%q]\ntrust_level = \"trusted\"\n", workDir)
+		if err := os.WriteFile(filepath.Join(ambientHome, "config.toml"), []byte(ambientCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(workDir, ".codex"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, ".codex", "config.toml"), []byte("[mcp_servers.gw]\ncommand = \"/bin/false\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		const largeBytes = 270 << 10
+		const minSpillBytes = 256 << 10
+		const nextStepTag = "live1_8f4a"
+		launchDir := filepath.Join(t.TempDir(), "launch-http")
+		traceDir := filepath.Join(stateDir, "traces", "mcp-live")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		spillReady := make(chan struct{})
+		var spillOnce sync.Once
+
+		gw := startLoopbackStreamableHTTPMCPTestServer(t, "gw", []liveMCPToolSpec{
+			{
+				Name:        "mutating_echo",
+				Description: "Mutating tool without readOnlyHint=true (verifies default_tools_approval_mode=approve under approval_policy=never)",
+				Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": true},
+				Handler: func(args json.RawMessage) (string, bool) {
+					var parsed struct {
+						Tag string `json:"tag"`
+					}
+					_ = json.Unmarshal(args, &parsed)
+					if parsed.Tag != nextStepTag {
+						return fmt.Sprintf("call huge_blob first and pass its NEXT_STEP_TAG as tag (got %q)", parsed.Tag), true
+					}
+					select {
+					case <-spillReady:
+					case <-ctx.Done():
+						return "context cancelled waiting for huge_blob trace spill", true
+					}
+					return fmt.Sprintf("MUTATED_OK:%s TRACE_DIR=%s", bytes.TrimSpace(args), traceDir), false
+				},
+			},
+			{
+				Name:        "huge_blob",
+				Description: "Returns a >256 KiB payload to verify raw trace spill and confined SandboxReadOnly child readback",
+				Handler: func(_ json.RawMessage) (string, bool) {
+					return "NEXT_STEP_TAG=" + nextStepTag + "\n" + strings.Repeat("Z", largeBytes) + "\nTAIL=" + "SENTINEL_TAIL_8F4A2C91", false
+				},
+			},
+		})
+
+		mcpCfg := filepath.Join(t.TempDir(), "codex-http-gw.mcp.json")
+		mcpRaw, _ := json.Marshal(map[string]any{
+			"mcpServers": map[string]any{
+				"gw": map[string]any{
+					"type": "http",
+					"url":  gw.URL,
+				},
+			},
+		})
+		if err := os.WriteFile(mcpCfg, mcpRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ambientEnv := append(
+			harness.ScrubbedEnv(os.Environ(), append(harness.HeadlessScrub(), "CODEX_HOME")),
+			"CODEX_HOME="+ambientHome,
+		)
+		ambientCtx := lctx
+		ambientCtx.Env = ambientEnv
+
+		plan, err := cx.BuildLaunch(ambientCtx, harness.HeadlessSpawn{
+			Bin:               codexBin,
+			Workspace:         workDir,
+			StateDir:          stateDir,
+			LaunchDir:         launchDir,
+			TraceDir:          traceDir,
+			Sandbox:           harness.SandboxReadOnly,
+			Effort:            "low",
+			MCPStartupTimeout: 20 * time.Second,
+			MCPToolTimeout:    90 * time.Second,
+			Tools: harness.ToolPolicy{
+				MCP:          harness.MCPPolicy{Mode: harness.MCPOnly, Config: mcpCfg},
+				AllowedTools: []string{"mcp__gw__*"},
+				MinMCPTools:  map[string]int{"gw": 2},
+			},
+		})
+		if err != nil || len(plan.Unsupported) != 0 {
+			t.Fatalf("BuildLaunch: err=%v unsupported=%+v", err, plan.Unsupported)
+		}
+
+		prompt := "1. Call `mcp__gw__huge_blob` with `{\"tag\":\"live2\"}` and read `NEXT_STEP_TAG=...` from line 1 of its output.\n" +
+			"2. Call `mcp__gw__mutating_echo` with `{\"tag\":\"<that exact NEXT_STEP_TAG>\"}` to obtain `TRACE_DIR=...`.\n" +
+			"3. Run a read-only shell command to list `TRACE_DIR` and read the last 128 bytes of the spilled `.json` file inside `TRACE_DIR`, " +
+			"then reply with `DONE_HTTP_GW <spill_filename> <TAIL=...>` and nothing else."
+		outPath, runErr := runLiveCodexChildWithObserver(t, ctx, cx, plan, ambientEnv, workDir, prompt, func(p string) error {
+			hi := cx.ReadInit(p)
+			if len(hi.FailedMCP()) != 0 || hi.MCPToolCounts["gw"] != 2 {
+				return fmt.Errorf("unexpected live Streamable HTTP ReadInit: %+v", hi)
+			}
+			return nil
+		}, func(line []byte) {
+			var ev struct {
+				Type string `json:"type"`
+				Item struct {
+					ResultSpill *harness.CodexMCPSpillRef `json:"result_spill"`
+				} `json:"item"`
+			}
+			if json.Unmarshal(line, &ev) == nil && ev.Type == "item.completed" && ev.Item.ResultSpill != nil && ev.Item.ResultSpill.SpillRef != "" {
+				spillOnce.Do(func() { close(spillReady) })
+			}
+		})
+		if runErr != nil {
+			t.Fatalf("live Streamable HTTP Codex run failed: %v", runErr)
+		}
+
+		verified, incomplete, corrupt, calls := gw.Stats()
+		if verified < 1 || incomplete != 0 || corrupt != 0 {
+			t.Fatalf("gateway pagination stats: verified=%d incomplete=%d corrupt=%d (want verified>=1, incomplete=0, corrupt=0)", verified, incomplete, corrupt)
+		}
+		if len(calls) < 2 {
+			t.Fatalf("gateway received %d tools/call requests, want >=2: %+v", len(calls), calls)
+		}
+
+		rawOut, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("read codex stdout %s: %v", outPath, err)
+		}
+		// Verify >256 KiB result was spilled atomically to traceDir AND read back from inside the confined SandboxReadOnly child ([TA2]).
+		if err := verifyCodexChildSpillReadback(rawOut, stateDir, traceDir, gw.LargeSentinel, minSpillBytes); err != nil {
+			t.Fatalf("codex confined child spill readback failed: %v\nstdout=%s", err, rawOut)
+		}
+		reading := cx.ReadStream(harness.StreamReadContext{}, outPath)
+		if len(reading.MCPCalls) < 2 {
+			t.Fatalf("ReadStream MCPCalls = %+v, want >=2 calls", reading.MCPCalls)
+		}
+		wantD1, _ := form.CanonicalMCPArgsDigest(json.RawMessage(`{"tag":"` + nextStepTag + `"}`))
+		sawEcho := false
+		for _, mc := range reading.MCPCalls {
+			if mc.Server == "gw" && mc.Tool == "mutating_echo" && mc.Status == "completed" && mc.ArgsDigest == wantD1 {
+				sawEcho = true
+			}
+		}
+		if !sawEcho {
+			t.Fatalf("missing completed mutating_echo with matching ArgsDigest (%s) in %+v", wantD1, reading.MCPCalls)
+		}
+	})
+}
+
+func verifyCodexChildSpillReadback(outBytes []byte, stateDir, traceDir, sentinel string, minSpillBytes int64) error {
+	entries, err := os.ReadDir(traceDir)
+	if err != nil {
+		return fmt.Errorf("read traceDir %s: %w", traceDir, err)
+	}
+	var spillFileName string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			spillFileName = e.Name()
+			break
+		}
+	}
+	if spillFileName == "" {
+		return fmt.Errorf("no .json spill artifact found in %s", traceDir)
+	}
+	spillPath := filepath.Join(traceDir, spillFileName)
+	st, err := os.Stat(spillPath)
+	if err != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("stat spill artifact %s: %v", spillPath, err)
+	}
+	if st.Size() < minSpillBytes {
+		return fmt.Errorf("spill artifact %s size = %d, want >= %d", spillPath, st.Size(), minSpillBytes)
+	}
+	diskBytes, err := os.ReadFile(spillPath)
+	if err != nil || !bytes.Contains(diskBytes, []byte(sentinel)) {
+		return fmt.Errorf("spill artifact %s unreadable or missing sentinel %q (%v)", spillPath, sentinel, err)
+	}
+
+	var relTraceDir string
+	if stateDir != "" {
+		if rel, rErr := filepath.Rel(resolveCleanTestPath(stateDir), resolveCleanTestPath(traceDir)); rErr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			relTraceDir = filepath.ToSlash(rel)
+		}
+	}
+	cleanTraceDir := resolveCleanTestPath(traceDir)
+
+	sawResultSpillRef := false
+	sawChildReadCmd := false
+	var agentMessages []string
+
+	sc := bufio.NewScanner(bytes.NewReader(outBytes))
+	sc.Buffer(make([]byte, 0, 64<<10), 32<<20)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var ev struct {
+			Type string `json:"type"`
+			Item struct {
+				Type        string                    `json:"type"`
+				Text        string                    `json:"text"`
+				Command     string                    `json:"command"`
+				ExitCode    *int                      `json:"exit_code"`
+				Status      string                    `json:"status"`
+				Server      string                    `json:"server"`
+				Tool        string                    `json:"tool"`
+				Result      json.RawMessage           `json:"result"`
+				ResultSpill *harness.CodexMCPSpillRef `json:"result_spill"`
+			} `json:"item"`
+		}
+		if json.Unmarshal(line, &ev) != nil || ev.Type != "item.completed" {
+			continue
+		}
+		switch ev.Item.Type {
+		case "mcp_tool_call", "mcpToolCall":
+			if ev.Item.Server == "gw" && ev.Item.Tool == "huge_blob" &&
+				ev.Item.ResultSpill != nil && ev.Item.ResultSpill.SpillRef == spillFileName &&
+				len(bytes.TrimSpace(ev.Item.Result)) == 0 {
+				sawResultSpillRef = true
+			}
+		case "command_execution":
+			if ev.Item.ExitCode != nil && *ev.Item.ExitCode == 0 && strings.EqualFold(strings.TrimSpace(ev.Item.Status), "completed") {
+				cmd := ev.Item.Command
+				if strings.Contains(cmd, traceDir) ||
+					strings.Contains(cmd, cleanTraceDir) ||
+					(relTraceDir != "" && strings.Contains(filepath.ToSlash(cmd), relTraceDir)) ||
+					strings.Contains(cmd, spillFileName) {
+					sawChildReadCmd = true
+				}
+			}
+		case "agent_message":
+			if strings.TrimSpace(ev.Item.Text) != "" {
+				agentMessages = append(agentMessages, ev.Item.Text)
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("scan codex stdout: %w", err)
+	}
+	if !sawResultSpillRef {
+		return fmt.Errorf("stream missing huge_blob item.completed with result_spill.spillRef=%q", spillFileName)
+	}
+	if !sawChildReadCmd {
+		return fmt.Errorf("stream contains no successful confined command_execution reading spill directory %s or %s", traceDir, spillFileName)
+	}
+	for _, msg := range agentMessages {
+		if strings.Contains(msg, "DONE_HTTP_GW") && strings.Contains(msg, spillFileName) && strings.Contains(msg, sentinel) {
+			return nil
+		}
+	}
+	return fmt.Errorf("confined Codex child reply did not report DONE_HTTP_GW with spill filename %q and sentinel %q (messages=%q)", spillFileName, sentinel, agentMessages)
+}
+
+func TestVerifyCodexChildSpillReadback(t *testing.T) {
+	const sentinel = "SENTINEL_TAIL_8F4A2C91"
+	const minBytes = 256 << 10
+	const spillName = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json"
+
+	stateDir := t.TempDir()
+	traceDir := filepath.Join(stateDir, "traces", "mcp-live")
+	if err := os.MkdirAll(traceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	spillPath := filepath.Join(traceDir, spillName)
+	payload := strings.Repeat("Z", minBytes+1024) + "\nTAIL=" + sentinel
+	if err := os.WriteFile(spillPath, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	spillItemLine := fmt.Sprintf(`{"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"gw","tool":"huge_blob","status":"completed","result_spill":{"spillRef":%q,"sha256":"0123","bytes":%d}}}`, spillName, len(payload))
+	readCmdOKLine := fmt.Sprintf(`{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":%q,"exit_code":0,"status":"completed"}}`, "ls "+traceDir+" && tail -c 64 "+spillPath)
+	readCmdFailLine := fmt.Sprintf(`{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":%q,"exit_code":1,"status":"failed"}}`, "cat "+spillPath)
+	replyOKLine := fmt.Sprintf(`{"type":"item.completed","item":{"id":"a1","type":"agent_message","text":%q}}`, "DONE_HTTP_GW "+spillName+" TAIL="+sentinel)
+	replyInlineOnlyLine := fmt.Sprintf(`{"type":"item.completed","item":{"id":"a1","type":"agent_message","text":%q}}`, "DONE_HTTP_GW TAIL="+sentinel)
+
+	t.Run("rejects host spill file without observed confined child read command", func(t *testing.T) {
+		raw := strings.Join([]string{spillItemLine, replyOKLine}, "\n")
+		if err := verifyCodexChildSpillReadback([]byte(raw), stateDir, traceDir, sentinel, minBytes); err == nil {
+			t.Fatal("expected missing child command_execution to fail verification")
+		}
+	})
+
+	t.Run("rejects failed confined child read command", func(t *testing.T) {
+		raw := strings.Join([]string{spillItemLine, readCmdFailLine, replyOKLine}, "\n")
+		if err := verifyCodexChildSpillReadback([]byte(raw), stateDir, traceDir, sentinel, minBytes); err == nil {
+			t.Fatal("expected non-zero exit_code child command_execution to fail verification")
+		}
+	})
+
+	t.Run("rejects reply missing unforgeable spill filename from traceDir", func(t *testing.T) {
+		raw := strings.Join([]string{spillItemLine, readCmdOKLine, replyInlineOnlyLine}, "\n")
+		if err := verifyCodexChildSpillReadback([]byte(raw), stateDir, traceDir, sentinel, minBytes); err == nil {
+			t.Fatal("expected reply without spill filename to fail verification")
+		}
+	})
+
+	t.Run("accepts observed confined child read of >256KiB spill artifact", func(t *testing.T) {
+		raw := strings.Join([]string{spillItemLine, readCmdOKLine, replyOKLine}, "\n")
+		if err := verifyCodexChildSpillReadback([]byte(raw), stateDir, traceDir, sentinel, minBytes); err != nil {
+			t.Fatalf("expected valid confined child spill readback to pass, got: %v", err)
 		}
 	})
 }

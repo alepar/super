@@ -1,0 +1,453 @@
+package mcpgw
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+type faultInjectFile struct {
+	*os.File
+	mu           sync.Mutex
+	failWrite    bool
+	partialBytes int
+	failSync     bool
+}
+
+func (f *faultInjectFile) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	failW := f.failWrite
+	partial := f.partialBytes
+	f.mu.Unlock()
+
+	if failW {
+		if partial > 0 && partial < len(p) {
+			n, _ := f.File.Write(p[:partial])
+			return n, errors.New("simulated ENOSPC partial write")
+		}
+		return 0, errors.New("simulated write failure")
+	}
+	return f.File.Write(p)
+}
+
+func (f *faultInjectFile) Sync() error {
+	f.mu.Lock()
+	failS := f.failSync
+	f.mu.Unlock()
+	if failS {
+		return errors.New("simulated fsync failure")
+	}
+	return f.File.Sync()
+}
+
+func TestReceiptLogMissingEmptyAndNormalRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mcpgw", "receipts.jsonl")
+
+	recs, existed, truncated, err := ReadReceiptLog(path)
+	if err != nil || existed || truncated || len(recs) != 0 {
+		t.Fatalf("missing ReadReceiptLog = (%d, existed=%v, trunc=%v, err=%v)", len(recs), existed, truncated, err)
+	}
+
+	log, err := OpenReceiptLog(path)
+	if err != nil {
+		t.Fatalf("OpenReceiptLog = %v", err)
+	}
+	if log.TruncatedOnOpen() {
+		t.Fatal("fresh log reported TruncatedOnOpen")
+	}
+
+	// Empty existing file.
+	recs, existed, truncated, err = ReadReceiptLog(path)
+	if err != nil || !existed || truncated || len(recs) != 0 {
+		t.Fatalf("empty ReadReceiptLog = (%d, existed=%v, trunc=%v, err=%v)", len(recs), existed, truncated, err)
+	}
+
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	hooks := log.Hooks()
+	if err := hooks.OnInventory(InventoryReceipt{
+		RunID:         "run-1",
+		LaunchID:      "L1",
+		Server:        "github",
+		CatalogDigest: "abcd",
+		ToolCount:     2,
+		PagesServed:   1,
+		Status:        InventoryVerified,
+		CompletedAt:   now,
+	}); err != nil {
+		t.Fatalf("OnInventory = %v", err)
+	}
+	if err := hooks.OnCallComplete(CallReceipt{
+		CallID:      "C1",
+		RunID:       "run-1",
+		LaunchID:    "L1",
+		Server:      "github",
+		Tool:        "get_issue",
+		ArgsDigest:  "1234",
+		Status:      CallStatusOK,
+		StartedAt:   now,
+		CompletedAt: now.Add(25 * time.Millisecond),
+		DurationMS:  25,
+	}); err != nil {
+		t.Fatalf("OnCallComplete = %v", err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+
+	recs, existed, truncated, err = ReadReceiptLog(path)
+	if err != nil || !existed || truncated || len(recs) != 2 {
+		t.Fatalf("ReadReceiptLog = (%d, existed=%v, trunc=%v, err=%v)", len(recs), existed, truncated, err)
+	}
+	if recs[0].Kind != ReceiptKindInventory || recs[0].Inventory == nil || recs[0].Inventory.Server != "github" {
+		t.Fatalf("recs[0] = %+v", recs[0])
+	}
+	if recs[1].Kind != ReceiptKindCall || recs[1].Call == nil || recs[1].Call.CallID != "C1" {
+		t.Fatalf("recs[1] = %+v", recs[1])
+	}
+}
+
+func TestReceiptLogTornTailReadAndStartupTruncation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "receipts.jsonl")
+
+	// Case 1: file contains only a torn first line with no newline.
+	if err := os.WriteFile(path, []byte(`{"kind":"call","call":{"callId":"C0"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recs, existed, truncated, err := ReadReceiptLog(path)
+	if err != nil || !existed || !truncated || len(recs) != 0 {
+		t.Fatalf("single torn line ReadReceiptLog = (%d, existed=%v, trunc=%v, err=%v)", len(recs), existed, truncated, err)
+	}
+
+	log, err := OpenReceiptLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !log.TruncatedOnOpen() {
+		t.Fatal("expected TruncatedOnOpen on torn first line")
+	}
+	if err := log.AppendCall(CallReceipt{CallID: "C1", LaunchID: "L1", Server: "gw", Tool: "ping", Status: CallStatusOK}); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 2: append torn trailing bytes after a valid committed line.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte(`{"kind":"inventory","inventory":{"launchId":"L2"`)); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	// ReadReceiptLog must not modify disk, must return C1, and must report truncated=true.
+	recs, existed, truncated, err = ReadReceiptLog(path)
+	if err != nil || !existed || !truncated || len(recs) != 1 || recs[0].Call.CallID != "C1" {
+		t.Fatalf("ReadReceiptLog with torn tail = (%+v, existed=%v, trunc=%v, err=%v)", recs, existed, truncated, err)
+	}
+
+	// Reopening via OpenReceiptLog must truncate the torn tail so C2 lands cleanly on line 2.
+	log2, err := OpenReceiptLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !log2.TruncatedOnOpen() {
+		t.Fatal("expected TruncatedOnOpen on torn second line")
+	}
+	if err := log2.AppendCall(CallReceipt{CallID: "C2", LaunchID: "L2", Server: "gw", Tool: "pong", Status: CallStatusOK}); err != nil {
+		t.Fatal(err)
+	}
+	if err := log2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	recs, existed, truncated, err = ReadReceiptLog(path)
+	if err != nil || !existed || truncated || len(recs) != 2 {
+		t.Fatalf("post-recovery ReadReceiptLog = (%d, existed=%v, trunc=%v, err=%v)", len(recs), existed, truncated, err)
+	}
+	if recs[0].Call.CallID != "C1" || recs[1].Call.CallID != "C2" {
+		t.Fatalf("recovered records = %+v", recs)
+	}
+}
+
+func TestReceiptLogRollbackOnPartialWriteAndSyncError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "receipts.jsonl")
+	rawFile, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ff := &faultInjectFile{File: rawFile}
+	log, err := newReceiptLogFromFile(path, ff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+
+	if err := log.AppendCall(CallReceipt{CallID: "C1", LaunchID: "L1", Server: "gw", Tool: "t1", Status: CallStatusOK}); err != nil {
+		t.Fatal(err)
+	}
+	committedSize := log.offset
+
+	// Inject a mid-line partial write failure (19 bytes written then ENOSPC).
+	ff.mu.Lock()
+	ff.failWrite = true
+	ff.partialBytes = 19
+	ff.mu.Unlock()
+
+	if err := log.AppendCall(CallReceipt{CallID: "C2", LaunchID: "L1", Server: "gw", Tool: "t2", Status: CallStatusOK}); err == nil {
+		t.Fatal("expected partial write error")
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != committedSize {
+		t.Fatalf("file size after partial-write rollback = %d, want %d", info.Size(), committedSize)
+	}
+
+	// Inject a Sync failure after full write: must also roll back to committedSize.
+	ff.mu.Lock()
+	ff.failWrite = false
+	ff.failSync = true
+	ff.mu.Unlock()
+
+	if err := log.AppendCall(CallReceipt{CallID: "C2", LaunchID: "L1", Server: "gw", Tool: "t2", Status: CallStatusOK}); err == nil {
+		t.Fatal("expected sync failure")
+	}
+
+	ff.mu.Lock()
+	ff.failSync = false
+	ff.mu.Unlock()
+
+	info, err = os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != committedSize {
+		t.Fatalf("file size after sync-failure rollback = %d, want %d", info.Size(), committedSize)
+	}
+
+	// Subsequent healthy append must write valid JSONL cleanly at committedSize.
+	if err := log.AppendCall(CallReceipt{CallID: "C3", LaunchID: "L1", Server: "gw", Tool: "t3", Status: CallStatusOK}); err != nil {
+		t.Fatalf("healthy append after rollback = %v", err)
+	}
+
+	recs, existed, truncated, err := ReadReceiptLog(path)
+	if err != nil || !existed || truncated || len(recs) != 2 {
+		t.Fatalf("ReadReceiptLog after rollback = (%d, existed=%v, trunc=%v, err=%v)", len(recs), existed, truncated, err)
+	}
+	if recs[0].Call.CallID != "C1" || recs[1].Call.CallID != "C3" {
+		t.Fatalf("records = %+v, want [C1, C3]", recs)
+	}
+}
+
+func TestReceiptLogCorruptCommittedLineFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "corrupt.jsonl")
+
+	for _, badContent := range []string{
+		"not-json\n",
+		`{"kind":"unknown"}` + "\n",
+		`{"kind":"call"}` + "\n",
+		`{"kind":"call","at":"2026-12-26T00:00:00Z","call":{"callId":"C1","launchId":"L1","server":"s","tool":"t","status":"ok"}}{"extra":1}` + "\n",
+	} {
+		if err := os.WriteFile(path, []byte(badContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := ReadReceiptLog(path); err == nil {
+			t.Errorf("ReadReceiptLog accepted corrupt committed line: %q", badContent)
+		}
+	}
+}
+
+func TestReceiptLogConcurrentAppends(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "concurrent.jsonl")
+	log, err := OpenReceiptLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 8
+	const perWorker = 10
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*perWorker)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				if err := log.AppendCall(CallReceipt{
+					CallID:   "C",
+					LaunchID: "L1",
+					Server:   "gw",
+					Tool:     "ping",
+					Status:   CallStatusOK,
+				}); err != nil {
+					errCh <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent AppendCall = %v", err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	recs, existed, truncated, err := ReadReceiptLog(path)
+	if err != nil || !existed || truncated || len(recs) != workers*perWorker {
+		t.Fatalf("concurrent ReadReceiptLog = (%d, existed=%v, trunc=%v, err=%v), want %d", len(recs), existed, truncated, err, workers*perWorker)
+	}
+}
+
+func TestLookupLaunchInventoryPerLaunchIndexO1WithoutScanningHistory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mcpgw", "receipts.jsonl")
+	log, err := OpenReceiptLog(path)
+	if err != nil {
+		t.Fatalf("OpenReceiptLog: %v", err)
+	}
+
+	// Append historical inventory and call lines before L-target.
+	for i := 0; i < 40; i++ {
+		lid := "L-hist-" + string(rune('a'+(i%26)))
+		if err := log.AppendInventory(InventoryReceipt{
+			RunID:         "r-o1",
+			LaunchID:      lid,
+			Server:        "alpha",
+			CatalogDigest: "d-hist",
+			ToolCount:     3,
+			PagesServed:   1,
+			Status:        InventoryVerified,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := log.AppendCall(CallReceipt{
+			CallID:   "C-hist",
+			RunID:    "r-o1",
+			LaunchID: lid,
+			Server:   "alpha",
+			Tool:     "echo",
+			Status:   CallStatusOK,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Record status transition (Incomplete -> Verified) and a second server on L-target.
+	if err := log.AppendInventory(InventoryReceipt{
+		RunID:         "r-o1",
+		LaunchID:      "L-target",
+		Server:        "alpha",
+		CatalogDigest: "d-target",
+		ToolCount:     4,
+		PagesServed:   1,
+		Status:        InventoryIncomplete,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.AppendInventory(InventoryReceipt{
+		RunID:          "r-o1",
+		LaunchID:       "L-target",
+		Server:         "alpha",
+		CatalogDigest:  "d-target",
+		ToolCount:      4,
+		PagesServed:    2,
+		Status:         InventoryVerified,
+		InventoryProof: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.AppendInventory(InventoryReceipt{
+		RunID:          "r-o1",
+		LaunchID:       "L-target",
+		Server:         "beta",
+		CatalogDigest:  "d-target",
+		ToolCount:      1,
+		PagesServed:    1,
+		Status:         InventoryVerified,
+		InventoryProof: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Append trailing CallReceipts after L-target's inventory lines.
+	for i := 0; i < 20; i++ {
+		if err := log.AppendCall(CallReceipt{
+			CallID:   "C-tail",
+			RunID:    "r-o1",
+			LaunchID: "L-target",
+			Server:   "alpha",
+			Tool:     "echo",
+			Status:   CallStatusOK,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	idxPath, ok := launchInventoryIndexPath(path, "L-target")
+	if !ok {
+		t.Fatal("launchInventoryIndexPath returned false for L-target")
+	}
+	idxStat, err := os.Stat(idxPath)
+	if err != nil || idxStat.Mode().Perm() != 0o600 {
+		t.Fatalf("per-launch index %s stat = (%v, %v), want 0600", idxPath, idxStat, err)
+	}
+
+	// Save clean receipts.jsonl copy, then corrupt byte 4..12 of line 1 (historical L-hist-a)
+	// while keeping file size and L-target's committed anchor line intact.
+	cleanBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptHead := make([]byte, len(cleanBytes))
+	copy(corruptHead, cleanBytes)
+	copy(corruptHead[2:10], []byte("CORRUPT!"))
+	if err := os.WriteFile(path, corruptHead, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A brand-new ReceiptInventoryCache (simulating a short-lived `wf done` subprocess)
+	// must read L-target.inventory.json in O(1) without scanning line 1 of receipts.jsonl!
+	freshSubprocCache := NewReceiptInventoryCache()
+	got, existed, trunc, err := freshSubprocCache.LookupLaunchInventory(path, "r-o1", "L-target", []string{"alpha", "beta"})
+	if err != nil || !existed || trunc {
+		t.Fatalf("fresh LookupLaunchInventory scanned historical lines instead of O(1) index: got=(%+v, existed=%v, trunc=%v, err=%v)", got, existed, trunc, err)
+	}
+	if got["alpha"].Status != InventoryVerified || got["alpha"].PagesServed != 2 || got["beta"].Status != InventoryVerified {
+		t.Fatalf("unexpected indexed inventory for L-target: %+v", got)
+	}
+
+	// Removing L-target.inventory.json forces fallback to scanning receipts.jsonl:
+	// - fails closed on corruptHead (proving corruptHead really would have failed any full scan!),
+	// - succeeds cleanly once cleanBytes is restored.
+	if err := os.Remove(idxPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, scanErr := NewReceiptInventoryCache().LookupLaunchInventory(path, "r-o1", "L-target", []string{"alpha", "beta"}); scanErr == nil {
+		t.Fatal("expected fallback scan without index file to detect corrupted line 1")
+	}
+	if err := os.WriteFile(path, cleanBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotFallback, existedFB, truncFB, errFB := NewReceiptInventoryCache().LookupLaunchInventory(path, "r-o1", "L-target", []string{"alpha", "beta"})
+	if errFB != nil || !existedFB || truncFB || gotFallback["alpha"].Status != InventoryVerified || gotFallback["beta"].Status != InventoryVerified {
+		t.Fatalf("fallback LookupLaunchInventory without index = (%+v, existed=%v, trunc=%v, err=%v)", gotFallback, existedFB, truncFB, errFB)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
@@ -29,12 +31,15 @@ type codexListedMCPServer struct {
 }
 
 type codexMCPCacheKey struct {
-	bin              string
-	codexHome        string
-	dir              string
-	profile          string
-	configMtime      int64
-	profileConfMtime int64
+	bin                string
+	codexHome          string
+	dir                string
+	workspace          string
+	profile            string
+	configMtime        int64
+	profileConfMtime   int64
+	dirConfMtime       int64
+	workspaceConfMtime int64
 }
 
 type codexMCPCacheEntry struct {
@@ -123,26 +128,35 @@ func normalizeCodexListedServers(in []codexListedMCPServer) []codexListedMCPServ
 	return out
 }
 
-func discoverCodexMCPServers(ctx LaunchContext, profile string, fallbackBin string) ([]codexListedMCPServer, bool) {
+func discoverCodexMCPServers(ctx LaunchContext, workspace string, profile string, fallbackBin string) ([]codexListedMCPServer, bool) {
 	if ctx.RunCheck == nil {
 		return nil, false
 	}
 	bin := cmp.Or(ctx.Bin, fallbackBin, "codex")
 	cHome := codexHomeFromEnvSlice(ctx.Env)
-	var cfgMtime, profMtime int64
+	var cfgMtime, profMtime, dirCfgMtime, wsCfgMtime int64
 	if cHome != "" {
 		cfgMtime = fileMtimeNano(filepath.Join(cHome, "config.toml"))
 		if profile != "" {
 			profMtime = fileMtimeNano(filepath.Join(cHome, profile+".config.toml"))
 		}
 	}
+	if ctx.Dir != "" {
+		dirCfgMtime = fileMtimeNano(filepath.Join(ctx.Dir, ".codex", "config.toml"))
+	}
+	if workspace != "" {
+		wsCfgMtime = fileMtimeNano(filepath.Join(workspace, ".codex", "config.toml"))
+	}
 	key := codexMCPCacheKey{
-		bin:              bin,
-		codexHome:        cHome,
-		dir:              ctx.Dir,
-		profile:          profile,
-		configMtime:      cfgMtime,
-		profileConfMtime: profMtime,
+		bin:                bin,
+		codexHome:          cHome,
+		dir:                ctx.Dir,
+		workspace:          workspace,
+		profile:            profile,
+		configMtime:        cfgMtime,
+		profileConfMtime:   profMtime,
+		dirConfMtime:       dirCfgMtime,
+		workspaceConfMtime: wsCfgMtime,
 	}
 	now := time.Now()
 	codexMCPCacheMu.Lock()
@@ -159,7 +173,7 @@ func discoverCodexMCPServers(ctx LaunchContext, profile string, fallbackBin stri
 	} else {
 		argv = []string{bin, "mcp", "list", "--json"}
 	}
-	out, exit := ctx.RunCheck(argv, ctx.Env, ctx.Dir)
+	out, exit := ctx.RunCheck(argv, ctx.Env, cmp.Or(ctx.Dir, workspace))
 	if exit != 0 {
 		return nil, false
 	}
@@ -419,6 +433,133 @@ func canonicalSortedNonEmpty(in []string) []string {
 	return slices.Clip(slices.Compact(out))
 }
 
+func ceilSeconds(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	sec := int64(d / time.Second)
+	if d%time.Second != 0 {
+		sec++
+	}
+	if sec < 1 {
+		sec = 1
+	}
+	return sec
+}
+
+func sanitizeCodexConfigTOML(raw []byte) ([]byte, error) {
+	doc := map[string]any{}
+	if err := toml.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	delete(doc, "mcp_servers")
+	delete(doc, "projects")
+	if profiles, ok := doc["profiles"].(map[string]any); ok {
+		for _, profVal := range profiles {
+			if profMap, ok := profVal.(map[string]any); ok {
+				delete(profMap, "mcp_servers")
+				delete(profMap, "projects")
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(doc); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func materializeCodexHomeOverlay(origHome, launchDir, profile string) (string, error) {
+	if strings.TrimSpace(launchDir) == "" {
+		return "", errors.New("empty launchDir")
+	}
+	var profileCfgName string
+	if profile != "" {
+		profileCfgName = profile + ".config.toml"
+		if filepath.Base(profileCfgName) != profileCfgName || profile == "." || profile == ".." {
+			return "", fmt.Errorf("invalid codex profile %q for CODEX_HOME overlay", profile)
+		}
+	}
+
+	overlayDir := filepath.Join(launchDir, "codex-home")
+	absOverlay, err := filepath.Abs(overlayDir)
+	if err != nil {
+		return "", err
+	}
+
+	var absOrig string
+	if strings.TrimSpace(origHome) != "" {
+		absOrig, err = filepath.Abs(origHome)
+		if err != nil {
+			return "", err
+		}
+		if filepath.Clean(absOrig) == filepath.Clean(absOverlay) {
+			return "", errors.New("CODEX_HOME equals launch overlay directory")
+		}
+	}
+
+	// Validate and read original config files before creating overlayDir so an
+	// unreadable or malformed config fails cleanly without leaving half-written state.
+	var entries []os.DirEntry
+	var sanitizedMainCfg []byte
+	var sanitizedProfCfg []byte
+	hasProfCfg := false
+	if absOrig != "" {
+		entries, err = os.ReadDir(absOrig)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if err == nil {
+			origCfgPath := filepath.Join(absOrig, "config.toml")
+			if rawCfg, rErr := os.ReadFile(origCfgPath); rErr == nil {
+				sanitizedMainCfg, err = sanitizeCodexConfigTOML(rawCfg)
+				if err != nil {
+					return "", fmt.Errorf("decode %s: %w", origCfgPath, err)
+				}
+			} else if !errors.Is(rErr, os.ErrNotExist) {
+				return "", rErr
+			}
+			if profileCfgName != "" {
+				origProfPath := filepath.Join(absOrig, profileCfgName)
+				if rawProf, rErr := os.ReadFile(origProfPath); rErr == nil {
+					sanitizedProfCfg, err = sanitizeCodexConfigTOML(rawProf)
+					if err != nil {
+						return "", fmt.Errorf("decode %s: %w", origProfPath, err)
+					}
+					hasProfCfg = true
+				} else if !errors.Is(rErr, os.ErrNotExist) {
+					return "", rErr
+				}
+			}
+		}
+	}
+
+	if err := os.RemoveAll(overlayDir); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(overlayDir, 0o700); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(overlayDir, "config.toml"), sanitizedMainCfg, 0o600); err != nil {
+		return "", err
+	}
+	if hasProfCfg {
+		if err := os.WriteFile(filepath.Join(overlayDir, profileCfgName), sanitizedProfCfg, 0o600); err != nil {
+			return "", err
+		}
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if name == "config.toml" || (profileCfgName != "" && name == profileCfgName) {
+			continue
+		}
+		if err := os.Symlink(filepath.Join(absOrig, name), filepath.Join(overlayDir, name)); err != nil {
+			return "", err
+		}
+	}
+	return overlayDir, nil
+}
+
 // buildCodexMCPAndSkillArgs translates HeadlessSpawn's MCP, tool, min-tool, and
 // skill controls into Codex `-c` TOML overrides plus secret-carrying child
 // environment bindings (`env_vars` / `env_http_headers` indirection), reporting
@@ -434,6 +575,24 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 		unsupported = append(unsupported, parsed.unsup...)
 	}
 
+	overlayActive := false
+	overlayFailed := false
+	var overlayDir string
+	if noMCP && strings.TrimSpace(req.LaunchDir) != "" {
+		var overlayErr error
+		overlayDir, overlayErr = materializeCodexHomeOverlay(codexHomeFromEnvSlice(ctx.Env), req.LaunchDir, req.Profile)
+		if overlayErr != nil {
+			overlayFailed = true
+			unsupported = append(unsupported, UnsupportedOption{
+				Feature: "no-mcp",
+				Reason:  fmt.Sprintf("cannot materialize launch-private CODEX_HOME overlay: %v", overlayErr),
+			})
+		} else {
+			overlayActive = true
+			extraEnv = append(extraEnv, form.FormatParamKV("CODEX_HOME", overlayDir))
+		}
+	}
+
 	needDiscovery := noMCP ||
 		mcpCfg != "" ||
 		len(req.Tools.MinMCPTools) > 0 ||
@@ -442,13 +601,17 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 
 	var listed []codexListedMCPServer
 	discoveryOK := false
-	if needDiscovery {
-		listed, discoveryOK = discoverCodexMCPServers(ctx, req.Profile, bin)
+	if overlayActive {
+		discoveryOK = true
+	} else if needDiscovery {
+		listed, discoveryOK = discoverCodexMCPServers(ctx, req.Workspace, req.Profile, bin)
 	}
 
+	configuredAny := map[string]bool{}
 	configuredEnabled := map[string]bool{}
 	knownServerSet := map[string]bool{}
 	for _, s := range listed {
+		configuredAny[s.Name] = true
 		knownServerSet[s.Name] = true
 		if s.Enabled {
 			configuredEnabled[s.Name] = true
@@ -471,7 +634,7 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 					toDisable[name] = true
 				}
 			}
-		} else {
+		} else if !overlayFailed {
 			unsupported = append(unsupported, UnsupportedOption{
 				Feature: "no-mcp",
 				Reason:  "codex mcp list --json unavailable; -c mcp_servers={} fallback may not disable config.toml servers",
@@ -548,6 +711,9 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 			takenNames[k] = true
 		}
 	}
+	if overlayActive {
+		takenNames["CODEX_HOME"] = true
+	}
 	protectedPatterns := codexProtectedLaunchEnvPatterns()
 	for _, srv := range slices.Sorted(maps.Keys(parsed.servers)) {
 		if !activeServers[srv] {
@@ -607,7 +773,14 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 			continue
 		}
 
-		// Streamable-HTTP entry
+		// Streamable-HTTP entry: on non-overlay paths, fail closed if any
+		// ambient Codex server (enabled or disabled) shares the same name,
+		// because Codex deep-merges -c mcp_servers.<name> onto config.toml /
+		// trusted .codex/config.toml tables.
+		if !overlayActive && configuredAny[srv] {
+			rejectServer(fmt.Sprintf("HTTP MCP server %q in %s collides with ambient Codex MCP server %q without an isolated CODEX_HOME overlay", srv, mcpCfg, srv))
+			continue
+		}
 		var mergedHeaders map[string]string
 		if len(entry.Headers) > 0 || len(entry.HTTPHeaders) > 0 {
 			mergedHeaders = map[string]string{}
@@ -655,6 +828,7 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 	}
 
 	enabledToolsByServer := map[string][]string{}
+	wildcardAllowedServers := map[string]bool{}
 	for _, rule := range req.Tools.AllowedTools {
 		srv, tool, ok := form.ParseMCPToolServer(rule, knownServers)
 		if !ok {
@@ -675,7 +849,9 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 			}
 			continue
 		}
-		if tool != "*" {
+		if tool == "*" {
+			wildcardAllowedServers[srv] = true
+		} else {
 			enabledToolsByServer[srv] = append(enabledToolsByServer[srv], tool)
 		}
 	}
@@ -693,7 +869,9 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 		args = append(args, "-c", "mcp_servers={}")
 	}
 
-	// 2. Inject MCPConfig server definitions.
+	// 2. Inject MCPConfig server definitions (plus approval mode on non-seed
+	// active HTTP servers pre-approved via mcp__<server>__*).
+	approveVal, _ := sink.TOMLString("approve")
 	for _, srv := range slices.Sorted(maps.Keys(overrides)) {
 		if !activeServers[srv] {
 			continue
@@ -703,6 +881,32 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 			continue
 		}
 		args = append(args, "-c", "mcp_servers."+key+"="+overrides[srv])
+		if !isSeed && wildcardAllowedServers[srv] {
+			if entry, ok := parsed.servers[srv]; ok && entry.URL != "" && entry.Command == "" {
+				args = append(args, "-c", "mcp_servers."+key+".default_tools_approval_mode="+approveVal.String())
+			}
+		}
+	}
+
+	// 2b. Per-server MCP startup and tool timeouts across active servers.
+	startupSec := ceilSeconds(req.MCPStartupTimeout)
+	toolSec := ceilSeconds(req.MCPToolTimeout)
+	if startupSec > 0 || toolSec > 0 {
+		for _, srv := range slices.Sorted(maps.Keys(activeServers)) {
+			if !activeServers[srv] {
+				continue
+			}
+			key, err := sink.TOMLKey(srv)
+			if err != nil {
+				continue
+			}
+			if startupSec > 0 {
+				args = append(args, "-c", "mcp_servers."+key+".startup_timeout_sec="+sink.TOMLInt(startupSec).String())
+			}
+			if toolSec > 0 {
+				args = append(args, "-c", "mcp_servers."+key+".tool_timeout_sec="+sink.TOMLInt(toolSec).String())
+			}
+		}
 	}
 
 	// 3. Per-server enabled_tools.

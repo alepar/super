@@ -9,6 +9,7 @@ import (
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 )
 
@@ -915,6 +916,21 @@ type RunStartedData struct {
 	// Build is the source identity of the binary that created the run
 	// (BuildStamp). nil on a journal from before stamps. A fork keeps it.
 	Build *BuildStamp `json:",omitempty"`
+	// MCPGateway pins the run's MCP gateway interception policy and canonical
+	// binding recorded at run creation.
+	MCPGateway *MCPGatewayJournalConfig `json:"mcpGateway,omitempty"`
+	// ParentLink records opaque linkage to an upstream run, launch, or tool call.
+	ParentLink *mcpgw.RunLink `json:"parentLink,omitempty"`
+	// Tags records opaque caller-supplied key-value metadata for usage/audit reports.
+	Tags map[string]string `json:"tags,omitempty"`
+}
+
+// MCPGatewayJournalConfig records the MCP gateway policy and binding pinned in
+// RunStartedData.
+type MCPGatewayJournalConfig struct {
+	Required      bool            `json:"required,omitempty"`
+	Binding       json.RawMessage `json:"binding,omitempty"`
+	BindingDigest string          `json:"bindingDigest,omitempty"`
 }
 
 // InstructionIssuedData is the payload of instruction_issued: the whole
@@ -1814,7 +1830,18 @@ type HeadlessStartedData struct {
 	LeaseExpires time.Time `json:",omitzero"`
 	// EarlySettle records whether the engine armed clean early-settle
 	// (<status>.settled) for this headless launch.
-	EarlySettle bool `json:",omitempty"`
+	EarlySettle          bool     `json:",omitempty"`
+	LaunchID             string   `json:",omitempty"`
+	LaunchDirID          string   `json:",omitempty"`
+	GatewayCatalogDigest string   `json:",omitempty"`
+	GatewayServers       []string `json:",omitempty"`
+}
+
+func (hs HeadlessStartedData) gatewayLaunchDirID() string {
+	if hs.LaunchDirID != "" {
+		return hs.LaunchDirID
+	}
+	return hs.LaunchID
 }
 
 // HeadlessSeedData is one 1-turn cross-model/cross-effort bridge seed session
@@ -1858,14 +1885,25 @@ type HeadlessSeedData struct {
 	// ToolSig is the canonical harness-aware prompt-prefix signature, Tools
 	// captures the full resolved ToolPolicy passed to the seed, and Sandbox
 	// records the seed's sandbox policy override (e.g. SandboxInherit).
-	NoMCP           bool                    `json:",omitempty"`
-	MCPConfig       string                  `json:",omitempty"`
-	DisallowedTools []string                `json:",omitempty"`
-	MinMCPTools     map[string]int          `json:",omitempty"`
-	ToolSig         string                  `json:",omitempty"`
-	Tools           *ToolPolicy             `json:",omitempty"`
-	Sandbox         harness.HeadlessSandbox `json:",omitempty"`
-	Init            *harness.InitSnapshot   `json:"init,omitempty"`
+	NoMCP                bool                    `json:",omitempty"`
+	MCPConfig            string                  `json:",omitempty"`
+	DisallowedTools      []string                `json:",omitempty"`
+	MinMCPTools          map[string]int          `json:",omitempty"`
+	ToolSig              string                  `json:",omitempty"`
+	Tools                *ToolPolicy             `json:",omitempty"`
+	Sandbox              harness.HeadlessSandbox `json:",omitempty"`
+	Init                 *harness.InitSnapshot   `json:"init,omitempty"`
+	LaunchID             string                  `json:",omitempty"`
+	LaunchDirID          string                  `json:",omitempty"`
+	GatewayCatalogDigest string                  `json:",omitempty"`
+	GatewayServers       []string                `json:",omitempty"`
+}
+
+func (s HeadlessSeedData) gatewayLaunchDirID() string {
+	if s.LaunchDirID != "" {
+		return s.LaunchDirID
+	}
+	return s.LaunchID
 }
 
 // HandOutSpawn is the model and effort a hand-out spawned its child with.
@@ -1981,8 +2019,9 @@ type AttemptLostData struct {
 	// Reason is LostCauseCap's exhaustion reason: the refused record that
 	// follows carries it, and a drive after a crash between the two
 	// journals that refusal (the fold keeps it pending).
-	Reason    string             `json:",omitempty"`
-	UnitUsage *UnitUsageSnapshot `json:",omitempty"`
+	Reason         string             `json:",omitempty"`
+	ChildUnstopped bool               `json:",omitempty"`
+	UnitUsage      *UnitUsageSnapshot `json:",omitempty"`
 }
 
 // Attempt-lost causes.
@@ -2010,6 +2049,13 @@ const (
 	// observed MCP servers or tools. It spends no retry budget, counts toward
 	// the lost cap, and causes the re-offered attempt to fall back to a fresh launch.
 	LostCauseForkMCPMismatch = "fork mcp mismatch"
+	// LostCauseGatewayInventory is a gateway-bound headless child whose MCP
+	// tool inventory was missing, incomplete, corrupt, or digest-mismatched
+	// before output acceptance.
+	LostCauseGatewayInventory = "gateway mcp inventory unverified"
+	// LostCauseGatewayLost is a gateway-bound headless child lost because its
+	// attached MCP gateway became unhealthy or lost its open run state.
+	LostCauseGatewayLost = "gateway lost"
 )
 
 // WithdrawnData is the payload of withdrawn: a pending or handed unit that left

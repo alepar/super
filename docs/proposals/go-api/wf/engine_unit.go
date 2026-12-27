@@ -818,10 +818,15 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		wasClaimed := u.State.claimed()
 		if d.Cause != LostCauseFork { // a fork's orphan is not this run's loss
 			st.recordRetiredHeadless(u)
+			if d.ChildUnstopped {
+				if hs := effectiveHeadlessOf(u); hs != nil {
+					st.recordRetiredNeedStop(in.ID, u.Name, *hs)
+				}
+			}
 			if d.UnitUsage != nil && wasClaimed && u.Claim != nil && !u.waveClaim() {
 				st.recordUnitUsageWith(in, u, *d.UnitUsage, UnitOutcomeLost, openRefusals, r.At, false)
 			}
-			if d.Cause != LostCauseStopped {
+			if d.Cause != LostCauseStopped && d.Cause != LostCauseGatewayLost {
 				if in.Lost == nil {
 					in.Lost = map[string]int{}
 				}
@@ -879,6 +884,11 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			st.turns-- // a unit withdrawn before its start costs no turn
 		} else if !st.forkOrphans[d.Name] {
 			st.recordRetiredHeadless(u)
+			if d.Reason == LostCauseGatewayInventory {
+				if hs := effectiveHeadlessOf(u); hs != nil {
+					st.recordRetiredNeedStop(in.ID, u.Name, *hs)
+				}
+			}
 			if d.UnitUsage != nil && u.Claim != nil && !u.waveClaim() {
 				st.recordUnitUsageWith(in, u, *d.UnitUsage, UnitOutcomeWithdrawn, openRefusals, r.At, false)
 			}

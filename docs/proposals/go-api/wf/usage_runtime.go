@@ -10,7 +10,182 @@ import (
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 )
+
+type mcpInterval struct {
+	start time.Time
+	end   time.Time
+}
+
+// ComputeMCPWaitMS returns the duration in milliseconds of the union of
+// [StartedAt, CompletedAt] intervals across receipts (overlapping concurrent
+// calls are counted once). Intervals with CompletedAt <= StartedAt are skipped.
+func ComputeMCPWaitMS(receipts []mcpgw.CallReceipt) int64 {
+	if len(receipts) == 0 {
+		return 0
+	}
+	intervals := make([]mcpInterval, 0, len(receipts))
+	for _, r := range receipts {
+		if r.StartedAt.IsZero() || r.CompletedAt.IsZero() || !r.CompletedAt.After(r.StartedAt) {
+			continue
+		}
+		intervals = append(intervals, mcpInterval{start: r.StartedAt, end: r.CompletedAt})
+	}
+	if len(intervals) == 0 {
+		return 0
+	}
+	slices.SortFunc(intervals, func(a, b mcpInterval) int {
+		if c := a.start.Compare(b.start); c != 0 {
+			return c
+		}
+		return a.end.Compare(b.end)
+	})
+	curStart, curEnd := intervals[0].start, intervals[0].end
+	var totalMS int64
+	for _, iv := range intervals[1:] {
+		if !iv.start.After(curEnd) {
+			if iv.end.After(curEnd) {
+				curEnd = iv.end
+			}
+			continue
+		}
+		totalMS += curEnd.Sub(curStart).Milliseconds()
+		curStart, curEnd = iv.start, iv.end
+	}
+	totalMS += curEnd.Sub(curStart).Milliseconds()
+	return totalMS
+}
+
+func appendUniqueLaunchID(dst []string, id string) []string {
+	if id == "" || slices.Contains(dst, id) {
+		return dst
+	}
+	return append(dst, id)
+}
+
+func mergeLaunchIDLists(lists ...[]string) []string {
+	var out []string
+	for _, list := range lists {
+		for _, id := range list {
+			out = appendUniqueLaunchID(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func summarizeMCPReceipts(receipts []mcpgw.CallReceipt) (calls, timeouts int, waitMS int64) {
+	if len(receipts) == 0 {
+		return 0, 0, 0
+	}
+	for _, r := range receipts {
+		if r.Status == mcpgw.CallStatusTimedOut {
+			timeouts++
+		}
+	}
+	return len(receipts), timeouts, ComputeMCPWaitMS(receipts)
+}
+
+func (e *Engine) readMCPCallReceiptsByLaunch(run RunID) map[string][]mcpgw.CallReceipt {
+	if e == nil || e.recordedReplay {
+		return nil
+	}
+	runDir := e.resolveRunDir(run)
+	if runDir == "" {
+		return nil
+	}
+	recs, existed, _, err := mcpgw.ReadReceiptLog(mcpGatewayReceiptsPath(runDir))
+	if err != nil || !existed || len(recs) == 0 {
+		return nil
+	}
+	var byLaunch map[string][]mcpgw.CallReceipt
+	for _, rec := range recs {
+		if rec.Kind != mcpgw.ReceiptKindCall || rec.Call == nil || rec.Call.LaunchID == "" {
+			continue
+		}
+		if byLaunch == nil {
+			byLaunch = map[string][]mcpgw.CallReceipt{}
+		}
+		byLaunch[rec.Call.LaunchID] = append(byLaunch[rec.Call.LaunchID], *rec.Call)
+	}
+	return byLaunch
+}
+
+func collectReceiptsForLaunches(byLaunch map[string][]mcpgw.CallReceipt, launchIDs []string) []mcpgw.CallReceipt {
+	if len(byLaunch) == 0 || len(launchIDs) == 0 {
+		return nil
+	}
+	var out []mcpgw.CallReceipt
+	for _, lid := range launchIDs {
+		if list := byLaunch[lid]; len(list) > 0 {
+			out = append(out, list...)
+		}
+	}
+	return out
+}
+
+func (c *cycle) allUnitLaunchIDs() map[string][]string {
+	if c == nil {
+		return nil
+	}
+	var byUnit map[string][]string
+	for _, r := range c.queryEventsByKinds(JournalHeadlessStarted) {
+		var d HeadlessStartedData
+		if len(r.Data) == 0 || json.Unmarshal(r.Data, &d) != nil {
+			continue
+		}
+		if d.Name == "" || d.LaunchID == "" {
+			continue
+		}
+		if byUnit == nil {
+			byUnit = map[string][]string{}
+		}
+		byUnit[d.Name] = appendUniqueLaunchID(byUnit[d.Name], d.LaunchID)
+	}
+	if c.st != nil {
+		for _, sd := range c.st.seeds {
+			if sd.Reserved || sd.Session == "" || sd.LaunchID == "" {
+				continue
+			}
+			if byUnit == nil {
+				byUnit = map[string][]string{}
+			}
+			key := "seed:" + sd.Session
+			byUnit[key] = appendUniqueLaunchID(byUnit[key], sd.LaunchID)
+		}
+	}
+	return byUnit
+}
+
+func (c *cycle) unitLaunchIDs(unitName, currentLaunchID string) []string {
+	var ids []string
+	if c != nil && unitName != "" {
+		for _, r := range c.queryEventsByKinds(JournalHeadlessStarted) {
+			var d HeadlessStartedData
+			if len(r.Data) == 0 || json.Unmarshal(r.Data, &d) != nil {
+				continue
+			}
+			if d.Name == unitName && d.LaunchID != "" {
+				ids = appendUniqueLaunchID(ids, d.LaunchID)
+			}
+		}
+	}
+	ids = appendUniqueLaunchID(ids, currentLaunchID)
+	if len(ids) == 0 {
+		return nil
+	}
+	return ids
+}
+
+func cloneUsageTags(tags map[string]string) map[string]string {
+	if len(tags) == 0 {
+		return nil
+	}
+	return maps.Clone(tags)
+}
 
 // foldedUnitUsage is the pure journal-folded usage state of one retired/held
 // agent attempt or completed prompt-cache seed session.
@@ -33,6 +208,11 @@ type foldedUnitUsage struct {
 	ForkCacheStatus    ForkCacheStatus       `json:",omitempty"`
 	ForkParentContext  int64                 `json:",omitempty"`
 	Init               *harness.InitSnapshot `json:",omitempty"`
+	LaunchID           string                `json:",omitempty"`
+	LaunchIDs          []string              `json:",omitempty"`
+	MCPCallCount       int                   `json:",omitempty"`
+	MCPTimeoutCount    int                   `json:",omitempty"`
+	MCPWaitMS          int64                 `json:",omitempty"`
 	EndedAt            time.Time
 }
 
@@ -688,8 +868,23 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 	var forkStatus ForkCacheStatus
 	var forkParentCtx int64
 	var initSnap *harness.InitSnapshot
+	var launchID string
+	var launchIDs []string
+	var mcpCallCount, mcpTimeoutCount int
+	var mcpWaitMS int64
 
 	if hs := effectiveHeadlessOf(u); hs != nil {
+		if hs.ResumeOf != "" {
+			launchIDs = c.unitLaunchIDs(u.Name, hs.LaunchID)
+		} else if hs.LaunchID != "" {
+			launchIDs = []string{hs.LaunchID}
+		}
+		if len(launchIDs) > 0 {
+			launchID = cmp.Or(hs.LaunchID, launchIDs[len(launchIDs)-1])
+			if byLaunch := c.e.readMCPCallReceiptsByLaunch(c.run); len(byLaunch) > 0 {
+				mcpCallCount, mcpTimeoutCount, mcpWaitMS = summarizeMCPReceipts(collectReceiptsForLaunches(byLaunch, launchIDs))
+			}
+		}
 		unitHarness = cmp.Or(normalizeHarness(hs.Harness), unitHarness)
 		fallbackModel = cmp.Or(fallbackModel, hs.Model)
 		effort = cmp.Or(effort, hs.Effort)
@@ -769,6 +964,11 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
 		Init:              initSnap,
+		LaunchID:          launchID,
+		LaunchIDs:         launchIDs,
+		MCPCallCount:      mcpCallCount,
+		MCPTimeoutCount:   mcpTimeoutCount,
+		MCPWaitMS:         mcpWaitMS,
 	}
 }
 
@@ -899,6 +1099,25 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 			}
 		}
 	}
+	var prevLaunches []string
+	if hs.ResumeOf != "" {
+		prevLaunches = c.unitLaunchIDs(name, hs.LaunchID)
+	} else if hs.LaunchID != "" {
+		prevLaunches = []string{hs.LaunchID}
+	}
+	launchIDs := mergeLaunchIDLists(existing.LaunchIDs, []string{existing.LaunchID}, prevLaunches)
+	launchID := cmp.Or(hs.LaunchID, existing.LaunchID)
+	if launchID == "" && len(launchIDs) > 0 {
+		launchID = launchIDs[len(launchIDs)-1]
+	}
+	mcpCallCount, mcpTimeoutCount, mcpWaitMS := existing.MCPCallCount, existing.MCPTimeoutCount, existing.MCPWaitMS
+	if len(launchIDs) > 0 {
+		if byLaunch := c.e.readMCPCallReceiptsByLaunch(c.run); len(byLaunch) > 0 {
+			if recs := collectReceiptsForLaunches(byLaunch, launchIDs); len(recs) > 0 {
+				mcpCallCount, mcpTimeoutCount, mcpWaitMS = summarizeMCPReceipts(recs)
+			}
+		}
+	}
 	return UnitUsageSnapshot{
 		Unit:              name,
 		Instance:          instID,
@@ -915,6 +1134,11 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
 		Init:              initSnap,
+		LaunchID:          launchID,
+		LaunchIDs:         launchIDs,
+		MCPCallCount:      mcpCallCount,
+		MCPTimeoutCount:   mcpTimeoutCount,
+		MCPWaitMS:         mcpWaitMS,
 	}
 }
 
@@ -1083,6 +1307,9 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 			st.retiredHeadless = nil
 		}
 	}
+	if headlessFinal && st.retiredNeedStop != nil {
+		st.pruneRetiredNeedStop(snap.Unit)
+	}
 	usage := snap.Usage
 	cum := snap.CumulativeUsage
 	if exists {
@@ -1142,6 +1369,23 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 	if exists && launchCause == "" {
 		launchCause = prev.LaunchCause
 	}
+	var launchIDs []string
+	if exists {
+		launchIDs = mergeLaunchIDLists(prev.LaunchIDs, []string{prev.LaunchID}, snap.LaunchIDs, []string{snap.LaunchID})
+	} else {
+		launchIDs = mergeLaunchIDLists(snap.LaunchIDs, []string{snap.LaunchID})
+	}
+	launchID := snap.LaunchID
+	if launchID == "" && exists {
+		launchID = prev.LaunchID
+	}
+	if launchID == "" && len(launchIDs) > 0 {
+		launchID = launchIDs[len(launchIDs)-1]
+	}
+	mcpCallCount, mcpTimeoutCount, mcpWaitMS := snap.MCPCallCount, snap.MCPTimeoutCount, snap.MCPWaitMS
+	if exists && mcpCallCount == 0 && prev.MCPCallCount > 0 {
+		mcpCallCount, mcpTimeoutCount, mcpWaitMS = prev.MCPCallCount, prev.MCPTimeoutCount, prev.MCPWaitMS
+	}
 	st.usageUnits[snap.Unit] = foldedUnitUsage{
 		Unit:               snap.Unit,
 		Instance:           instID,
@@ -1161,6 +1405,11 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 		ForkCacheStatus:    forkStatus,
 		ForkParentContext:  forkParentCtx,
 		Init:               initSnap,
+		LaunchID:           launchID,
+		LaunchIDs:          launchIDs,
+		MCPCallCount:       mcpCallCount,
+		MCPTimeoutCount:    mcpTimeoutCount,
+		MCPWaitMS:          mcpWaitMS,
 		EndedAt:            endedAt,
 	}
 }
@@ -1195,6 +1444,12 @@ func (st *runState) recordUnitUsageWith(in *instance, u *unit, snap UnitUsageSna
 		if snap.LaunchCause == "" {
 			snap.LaunchCause = cmp.Or(u.launchCause, LaunchCauseInitial)
 		}
+		if hs := effectiveHeadlessOf(u); hs != nil && hs.LaunchID != "" {
+			if snap.LaunchID == "" {
+				snap.LaunchID = hs.LaunchID
+			}
+			snap.LaunchIDs = mergeLaunchIDLists(snap.LaunchIDs, []string{hs.LaunchID})
+		}
 	}
 	st.recordUnitUsage(snap, at, preserveEndedAt)
 }
@@ -1213,9 +1468,15 @@ func (st *runState) recordLegacyUnitUsage(in *instance, u *unit, fallbackState s
 	}
 	effort := st.unitSpawnEffort(in, u)
 	sessionID := u.Claim.Agent
+	var launchID string
+	var launchIDs []string
 	if hs := effectiveHeadlessOf(u); hs != nil {
 		effort = cmp.Or(effort, hs.Effort)
 		sessionID = cmp.Or(hs.Session, sessionID)
+		if hs.LaunchID != "" {
+			launchID = hs.LaunchID
+			launchIDs = []string{hs.LaunchID}
+		}
 	}
 	st.recordUnitUsage(UnitUsageSnapshot{
 		Unit:               u.Name,
@@ -1234,7 +1495,9 @@ func (st *runState) recordLegacyUnitUsage(in *instance, u *unit, fallbackState s
 			Harness:       st.usageUnitHarness(u),
 			Model:         st.unitSpawnModel(in, u),
 		},
-		HasUsage: tokens > 0,
+		HasUsage:  tokens > 0,
+		LaunchID:  launchID,
+		LaunchIDs: launchIDs,
 	}, at, false)
 }
 
@@ -1288,6 +1551,10 @@ func (st *runState) foldHeadlessSeedUsage(d HeadlessSeedData, at time.Time) {
 		uCopy := u
 		cum = &uCopy
 	}
+	var seedLaunchIDs []string
+	if d.LaunchID != "" {
+		seedLaunchIDs = []string{d.LaunchID}
+	}
 	st.recordUnitUsage(UnitUsageSnapshot{
 		Unit:            "seed:" + d.Session,
 		Instance:        "",
@@ -1300,6 +1567,8 @@ func (st *runState) foldHeadlessSeedUsage(d HeadlessSeedData, at time.Time) {
 		CumulativeUsage: cum,
 		HasUsage:        true,
 		Init:            d.Init,
+		LaunchID:        d.LaunchID,
+		LaunchIDs:       seedLaunchIDs,
 	}, at, false)
 }
 
@@ -1701,12 +1970,20 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			phase = RunRunning
 		}
 	}
+	var runParentLink *mcpgw.RunLink
+	var runTags map[string]string
+	if st != nil && st.started != nil {
+		runParentLink = st.started.ParentLink.Clone()
+		runTags = cloneUsageTags(st.started.Tags)
+	}
 	rep := UsageReport{
-		Run:     run,
-		Phase:   phase,
-		ByLabel: []LabelUsage{},
-		Total:   LabelUsage{Label: "TOTAL", IsTotal: true},
-		Units:   []UnitUsageRow{},
+		Run:        run,
+		Phase:      phase,
+		ByLabel:    []LabelUsage{},
+		Total:      LabelUsage{Label: "TOTAL", IsTotal: true},
+		Units:      []UnitUsageRow{},
+		ParentLink: runParentLink,
+		Tags:       runTags,
 	}
 
 	for _, name := range st.usageOrder {
@@ -1775,6 +2052,13 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			Partial:                   u.Partial,
 			UsageUnavailable:          !hasUsage,
 			EndedAt:                   endedAt,
+			LaunchID:                  u.LaunchID,
+			LaunchIDs:                 slices.Clone(u.LaunchIDs),
+			ParentLink:                runParentLink.Clone(),
+			Tags:                      cloneUsageTags(runTags),
+			MCPCallCount:              u.MCPCallCount,
+			MCPTimeoutCount:           u.MCPTimeoutCount,
+			MCPWaitMS:                 u.MCPWaitMS,
 		})
 	}
 
@@ -1897,6 +2181,8 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			CostReported:        coordAgg.CostReported,
 			Partial:             anyClamped || anyUnknownBaseline,
 			EndedAt:             endedAt,
+			ParentLink:          runParentLink.Clone(),
+			Tags:                cloneUsageTags(runTags),
 		})
 	}
 
@@ -2253,13 +2539,16 @@ func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, 
 			activeLabelRules = slices.Clone(sm.LabelRules)
 		}
 	}
+	mcpCtx := c.prepareUsageMCPEnrichment(run)
 	rep = c.st.usageReport(run, phase, liveCoord, liveHeadless)
 	rep.LabelRules = slices.Clone(activeLabelRules)
+	applyUsageMCPEnrichment(&rep, mcpCtx)
 	ended = c.st.ended
 	lastSeq = c.lastSeq
 	if !ended {
 		committedRep = c.st.usageReport(run, phase, nil, nil)
 		committedRep.LabelRules = slices.Clone(activeLabelRules)
+		applyUsageMCPEnrichment(&committedRep, mcpCtx)
 		complete = true
 		resolvedAnyLive = false
 		resolvedNewNative = false
@@ -2269,4 +2558,63 @@ func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, 
 		resolvedAnyLive = complete || len(liveCoord) > 0 || resolvedNewHeadless || resolvedNewNative || len(exitedHeadless) > 0
 	}
 	return rep, committedRep, ended, lastSeq, complete, resolvedAnyLive, resolvedNewNative
+}
+
+type usageMCPEnrichment struct {
+	launchesByUnit   map[string][]string
+	receiptsByLaunch map[string][]mcpgw.CallReceipt
+}
+
+func (c *cycle) prepareUsageMCPEnrichment(run RunID) usageMCPEnrichment {
+	if c == nil || c.st == nil || len(c.st.usageOrder) == 0 {
+		return usageMCPEnrichment{}
+	}
+	var receiptsByLaunch map[string][]mcpgw.CallReceipt
+	if c.e != nil && !c.e.recordedReplay {
+		receiptsByLaunch = c.e.readMCPCallReceiptsByLaunch(run)
+	}
+	needJournalScan := len(receiptsByLaunch) > 0 || (c.st.started != nil && c.st.started.MCPGateway != nil)
+	if !needJournalScan {
+		for _, u := range c.st.usageUnits {
+			if u.LaunchID != "" || len(u.LaunchIDs) > 0 {
+				needJournalScan = true
+				break
+			}
+		}
+	}
+	if !needJournalScan {
+		for _, hs := range c.st.retiredHeadless {
+			if hs.LaunchID != "" {
+				needJournalScan = true
+				break
+			}
+		}
+	}
+	if !needJournalScan {
+		return usageMCPEnrichment{}
+	}
+	return usageMCPEnrichment{
+		launchesByUnit:   c.allUnitLaunchIDs(),
+		receiptsByLaunch: receiptsByLaunch,
+	}
+}
+
+func applyUsageMCPEnrichment(rep *UsageReport, ctx usageMCPEnrichment) {
+	if rep == nil || len(rep.Units) == 0 || (len(ctx.launchesByUnit) == 0 && len(ctx.receiptsByLaunch) == 0) {
+		return
+	}
+	for i := range rep.Units {
+		row := &rep.Units[i]
+		merged := mergeLaunchIDLists(ctx.launchesByUnit[row.UnitName], row.LaunchIDs, []string{row.LaunchID})
+		if len(merged) == 0 {
+			continue
+		}
+		row.LaunchIDs = merged
+		row.LaunchID = merged[len(merged)-1]
+		if len(ctx.receiptsByLaunch) > 0 {
+			if recs := collectReceiptsForLaunches(ctx.receiptsByLaunch, row.LaunchIDs); len(recs) > 0 {
+				row.MCPCallCount, row.MCPTimeoutCount, row.MCPWaitMS = summarizeMCPReceipts(recs)
+			}
+		}
+	}
 }

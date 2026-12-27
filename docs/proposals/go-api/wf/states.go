@@ -1061,6 +1061,7 @@ func (v *StateView) retry(n *node, r *retryData) {
 		Escalate:        slices.Clone(r.escalate),
 		NoEscalate:      r.noEscalate,
 		NoForkRetry:     r.noForkRetry,
+		MaxRefusals:     r.maxRefusals,
 	}
 	v.budgets = append(v.budgets, r.max)
 	if r.hasExhaustedRoute {

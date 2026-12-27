@@ -77,6 +77,8 @@ type retryData struct {
 	escalateSet       bool
 	noEscalate        bool
 	noForkRetry       bool
+	maxRefusals       int
+	maxRefusalsSet    bool
 }
 
 func (r *retryData) exhaustedUses() []edgeUse {
@@ -245,18 +247,32 @@ func (r RetryPolicy[S]) NoForkRetry() RetryPolicy[S] {
 	return RetryPolicy[S]{&d}
 }
 
+// MaxRefusals bounds the open validation refusals allowed within a single
+// agent attempt before the refusal commits and spends the attempt. A value of
+// 0 uses DefaultMaxSubmissionRefusals; 1 spends the attempt on the first
+// refusal.
+func (r RetryPolicy[S]) MaxRefusals(n int) RetryPolicy[S] {
+	d := *r.d
+	d.maxRefusals = n
+	d.maxRefusalsSet = true
+	return RetryPolicy[S]{&d}
+}
+
 func lintRetryEscalation(n *node, r *retryData, isAgent bool) []Problem {
 	if r == nil {
 		return nil
 	}
-	hasOpts := r.startEffortSet || r.escalateSet || len(r.escalate) > 0 || r.noEscalate || r.noForkRetry
+	hasOpts := r.startEffortSet || r.escalateSet || len(r.escalate) > 0 || r.noEscalate || r.noForkRetry || r.maxRefusalsSet
 	if !isAgent {
 		if hasOpts {
-			return []Problem{n.problem(RuleAgentRetry, "%s retry policy does not support StartEffort, Escalate, NoEscalate, or NoForkRetry", n.kind.kindName())}
+			return []Problem{n.problem(RuleAgentRetry, "%s retry policy does not support StartEffort, Escalate, NoEscalate, NoForkRetry, or MaxRefusals", n.kind.kindName())}
 		}
 		return nil
 	}
 	var out []Problem
+	if r.maxRefusalsSet && r.maxRefusals < 0 {
+		out = append(out, n.problem(RuleAgentRetry, "MaxRefusals(%d) must be >= 0", r.maxRefusals))
+	}
 	if r.startEffortSet && !slices.Contains(dispatchEfforts, r.startEffort) {
 		out = append(out, n.problem(RuleDispatchHint, "start effort %q is not one of low, medium, high, xhigh, max", r.startEffort))
 	}

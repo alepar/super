@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -16,7 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 )
 
 type fakeRPCFrame struct {
@@ -1117,4 +1121,413 @@ func strconvFormatInt(n int) string {
 		n /= 10
 	}
 	return string(buf[i:])
+}
+
+func TestCodexAppServerRawMCPTraceSpillAndStartupTimeout(t *testing.T) {
+	cx := harness.HeadlessFor("codex")
+	ctx := appServerProbeCtx(t)
+
+	t.Run("MCPStartupTimeout and TraceDir wire into Driver.Config across normal, ephemeral fork, and seed launches", func(t *testing.T) {
+		traceDir := filepath.Join(t.TempDir(), "traces", "mcp")
+		for _, mode := range []harness.LaunchMode{harness.LaunchFresh, harness.LaunchFork, harness.LaunchBridgeSeed} {
+			parent := ""
+			eph := false
+			if mode == harness.LaunchFork {
+				parent = "parent-tid"
+				eph = true
+			}
+			plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+				Mode:              mode,
+				ParentSession:     parent,
+				Ephemeral:         eph,
+				Workspace:         "/w",
+				StateDir:          "/s",
+				TraceDir:          traceDir,
+				MCPStartupTimeout: 90 * time.Second, // > 30s codexMCPSettleDefault cap
+			})
+			if err != nil || plan.Driver == nil {
+				t.Fatalf("BuildLaunch(mode=%q): plan=%+v err=%v", mode, plan, err)
+			}
+			var decoded struct {
+				MCPStartupTimeout time.Duration `json:"mcpStartupTimeout"`
+				TraceDir          string        `json:"traceDir"`
+			}
+			if err := json.Unmarshal(plan.Driver.Config, &decoded); err != nil {
+				t.Fatalf("decode Driver.Config: %v", err)
+			}
+			if decoded.MCPStartupTimeout != 90*time.Second {
+				t.Errorf("mode=%q mcpStartupTimeout = %v, want 90s", mode, decoded.MCPStartupTimeout)
+			}
+			if decoded.TraceDir != traceDir {
+				t.Errorf("mode=%q traceDir = %q, want %q", mode, decoded.TraceDir, traceDir)
+			}
+		}
+
+		// Custom short MCPStartupTimeout deterministically bounds the mcpServerStatus/list settle loop
+		// well below the 30-second production default (F23).
+		shortPlan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace:         "/w",
+			StateDir:          "/s",
+			MCPStartupTimeout: 30 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopAtInitErr := errors.New("stop-at-init")
+		peerCtx, peerCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer peerCancel()
+		var sawInit harness.HeadlessInit
+		_, _, _, driveErr := runFakeCodexPeer(t, peerCtx, shortPlan, "hi",
+			func(_ string, hi harness.HeadlessInit) error {
+				sawInit = hi
+				return stopAtInitErr
+			},
+			func(t *testing.T, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-slow-mcp"}}})
+					case "mcpServerStatus/list":
+						// Keep reporting starting so the driver stops once MCPStartupTimeout elapses.
+						writeFrame(map[string]any{
+							"id": f.ID,
+							"result": map[string]any{
+								"data": []any{map[string]any{"name": "slow_srv", "runtimeStatus": "starting", "tools": map[string]any{}}},
+							},
+						})
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+		if !errors.Is(driveErr, stopAtInitErr) || peerCtx.Err() != nil || !sawInit.Observed || len(sawInit.FailedMCP()) != 1 || sawInit.FailedMCP()[0].Name != "slow_srv" {
+			t.Fatalf("expected 30ms settle timeout surfacing starting server in OnInit before 3s deadline, got err=%v ctxErr=%v init=%+v", driveErr, peerCtx.Err(), sawInit)
+		}
+	})
+
+	t.Run("ephemeral leaf fork preserves inline <=256KiB and spills >256KiB atomically (0600) with canonical digests", func(t *testing.T) {
+		traceDir := filepath.Join(t.TempDir(), "traces", "mcp")
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Mode:          harness.LaunchFork,
+			ParentSession: "parent-tid-1",
+			Ephemeral:     true,
+			Workspace:     "/w",
+			StateDir:      "/s",
+			TraceDir:      traceDir,
+		})
+		if err != nil {
+			t.Fatalf("BuildLaunch: %v", err)
+		}
+
+		bigBlob := strings.Repeat("x", (256<<10)+4096)
+		bigArgsObj := map[string]any{"z_blob": bigBlob, "a_index": 7}
+		bigResultObj := map[string]any{"content": []any{map[string]any{"type": "text", "text": bigBlob + "_TAIL"}}}
+		bigErrObj := map[string]any{"message": "ERR_" + bigBlob}
+
+		outPath, _, _, driveErr := runFakeCodexPeer(t, context.Background(), plan, "Run MCP tools", nil,
+			func(t *testing.T, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/fork":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "eph-tid-1"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+					case "turn/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-mcp"}}})
+						// 1. Small inline MCP call (<= 256 KiB)
+						writeFrame(map[string]any{
+							"method": "item/started",
+							"params": map[string]any{
+								"threadId": "eph-tid-1",
+								"turnId":   "turn-mcp",
+								"item": map[string]any{
+									"id":        "call-small",
+									"type":      "mcpToolCall",
+									"server":    "gw",
+									"tool":      "small_echo",
+									"status":    "inProgress",
+									"arguments": map[string]any{"b": 2, "a": 1},
+									"result":    nil,
+									"error":     nil,
+								},
+							},
+						})
+						writeFrame(map[string]any{
+							"method": "item/completed",
+							"params": map[string]any{
+								"threadId": "eph-tid-1",
+								"turnId":   "turn-mcp",
+								"item": map[string]any{
+									"id":        "call-small",
+									"type":      "mcpToolCall",
+									"server":    "gw",
+									"tool":      "small_echo",
+									"status":    "completed",
+									"arguments": map[string]any{"b": 2, "a": 1},
+									"result":    map[string]any{"content": []any{map[string]any{"type": "text", "text": "ok"}}},
+									"error":     nil,
+								},
+							},
+						})
+						// 2. Huge (> 256 KiB) arguments + result across item/started and item/completed (tests idempotent spill)
+						writeFrame(map[string]any{
+							"method": "item/started",
+							"params": map[string]any{
+								"threadId": "eph-tid-1",
+								"turnId":   "turn-mcp",
+								"item": map[string]any{
+									"id":        "call-huge",
+									"type":      "mcpToolCall",
+									"server":    "gw",
+									"tool":      "huge_fetch",
+									"status":    "inProgress",
+									"arguments": bigArgsObj,
+								},
+							},
+						})
+						writeFrame(map[string]any{
+							"method": "item/completed",
+							"params": map[string]any{
+								"threadId": "eph-tid-1",
+								"turnId":   "turn-mcp",
+								"item": map[string]any{
+									"id":        "call-huge",
+									"type":      "mcpToolCall",
+									"server":    "gw",
+									"tool":      "huge_fetch",
+									"status":    "completed",
+									"arguments": bigArgsObj,
+									"result":    bigResultObj,
+								},
+							},
+						})
+						// 3. Huge (> 256 KiB) error
+						writeFrame(map[string]any{
+							"method": "item/completed",
+							"params": map[string]any{
+								"threadId": "eph-tid-1",
+								"turnId":   "turn-mcp",
+								"item": map[string]any{
+									"id":        "call-huge-err",
+									"type":      "mcpToolCall",
+									"server":    "gw",
+									"tool":      "huge_fail",
+									"status":    "failed",
+									"arguments": map[string]any{},
+									"error":     bigErrObj,
+								},
+							},
+						})
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "eph-tid-1", "turn": map[string]any{"id": "turn-mcp", "status": "completed"}},
+						})
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+		if driveErr != nil {
+			t.Fatalf("DriveLaunch: %v", driveErr)
+		}
+
+		// Inspect normalized stdout lines directly: spilled lines must stay compact and omit inline payloads.
+		rawStdout, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawSmallInline, sawHugeArgsSpill, sawHugeResSpill, sawHugeErrSpill bool
+		for _, line := range bytes.Split(bytes.TrimSpace(rawStdout), []byte("\n")) {
+			var ev struct {
+				Type string `json:"type"`
+				Item struct {
+					ID             string                    `json:"id"`
+					Arguments      json.RawMessage           `json:"arguments"`
+					ArgumentsSpill *harness.CodexMCPSpillRef `json:"arguments_spill"`
+					Result         json.RawMessage           `json:"result"`
+					ResultSpill    *harness.CodexMCPSpillRef `json:"result_spill"`
+					Error          json.RawMessage           `json:"error"`
+					ErrorSpill     *harness.CodexMCPSpillRef `json:"error_spill"`
+				} `json:"item"`
+			}
+			if json.Unmarshal(line, &ev) != nil {
+				continue
+			}
+			switch ev.Item.ID {
+			case "call-small":
+				if ev.Type == "item.completed" {
+					if len(ev.Item.Arguments) == 0 || len(ev.Item.Result) == 0 || ev.Item.ArgumentsSpill != nil || ev.Item.ResultSpill != nil {
+						t.Fatalf("small call must stay inline without spill: %+v", ev.Item)
+					}
+					sawSmallInline = true
+				}
+			case "call-huge":
+				if len(line) > codexTestMaxCompactLine {
+					t.Fatalf("spilled stdout line was not kept compact (%d bytes)", len(line))
+				}
+				if len(ev.Item.Arguments) != 0 || len(ev.Item.Result) != 0 {
+					t.Fatalf("spilled call must omit inline arguments/result: %s", line)
+				}
+				if ev.Item.ArgumentsSpill != nil {
+					verifySpillBlobOnDisk(t, traceDir, *ev.Item.ArgumentsSpill)
+					sawHugeArgsSpill = true
+				}
+				if ev.Type == "item.completed" && ev.Item.ResultSpill != nil {
+					verifySpillBlobOnDisk(t, traceDir, *ev.Item.ResultSpill)
+					sawHugeResSpill = true
+				}
+			case "call-huge-err":
+				if len(ev.Item.Error) != 0 || ev.Item.ErrorSpill == nil {
+					t.Fatalf("huge error must spill: %+v", ev.Item)
+				}
+				verifySpillBlobOnDisk(t, traceDir, *ev.Item.ErrorSpill)
+				sawHugeErrSpill = true
+			}
+		}
+		if !sawSmallInline || !sawHugeArgsSpill || !sawHugeResSpill || !sawHugeErrSpill {
+			t.Fatalf("missing expected trace events: small=%v argsSpill=%v resSpill=%v errSpill=%v",
+				sawSmallInline, sawHugeArgsSpill, sawHugeResSpill, sawHugeErrSpill)
+		}
+
+		// Verify ReadStream recovers MCPCalls with exact canonical digests even after deleting traceDir!
+		if err := os.RemoveAll(traceDir); err != nil {
+			t.Fatal(err)
+		}
+		reading := cx.ReadStream(harness.StreamReadContext{Ephemeral: true}, outPath)
+		if len(reading.MCPCalls) != 3 {
+			t.Fatalf("ReadStream MCPCalls = %+v, want 3 calls", reading.MCPCalls)
+		}
+		rawBigArgs, _ := json.Marshal(bigArgsObj)
+		wantBigArgsDigest, _ := mcpgw.CanonicalMCPArgsDigest(rawBigArgs)
+		rawBigRes, _ := json.Marshal(bigResultObj)
+		wantBigResDigest, _ := mcpgw.CanonicalJSONDigest(rawBigRes)
+		if reading.MCPCalls[1].StreamCallID != "call-huge" ||
+			reading.MCPCalls[1].ArgsDigest != wantBigArgsDigest ||
+			reading.MCPCalls[1].ResultDigest != wantBigResDigest ||
+			reading.MCPCalls[1].Status != "completed" ||
+			reading.MCPCalls[1].SeqIndex != 1 {
+			t.Fatalf("ReadStream huge spilled call mismatch: got %+v wantArgs=%s wantRes=%s",
+				reading.MCPCalls[1], wantBigArgsDigest, wantBigResDigest)
+		}
+		if reading.MCPCalls[2].StreamCallID != "call-huge-err" || reading.MCPCalls[2].Status != "error" || reading.MCPCalls[2].SeqIndex != 2 {
+			t.Fatalf("ReadStream huge error call = %+v", reading.MCPCalls[2])
+		}
+	})
+
+	t.Run("oversized >256KiB payload without TraceDir stays inline with zero data loss", func(t *testing.T) {
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			TraceDir:  "", // no spill directory configured
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bigText := strings.Repeat("y", (256<<10)+2048)
+		bigRes := map[string]any{"content": []any{map[string]any{"type": "text", "text": bigText}}}
+		outPath, _, _, driveErr := runFakeCodexPeer(t, context.Background(), plan, "Run inline", nil,
+			func(t *testing.T, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-inline"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+					case "turn/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-inline"}}})
+						writeFrame(map[string]any{
+							"method": "item/completed",
+							"params": map[string]any{
+								"threadId": "tid-inline",
+								"turnId":   "turn-inline",
+								"item": map[string]any{
+									"id":        "call-inline-huge",
+									"type":      "mcpToolCall",
+									"server":    "gw",
+									"tool":      "huge_inline",
+									"status":    "completed",
+									"arguments": map[string]any{},
+									"result":    bigRes,
+								},
+							},
+						})
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "tid-inline", "turn": map[string]any{"id": "turn-inline", "status": "completed"}},
+						})
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+		if driveErr != nil {
+			t.Fatalf("DriveLaunch: %v", driveErr)
+		}
+		rawStdout, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(rawStdout, []byte(bigText)) {
+			t.Fatal("expected >256KiB payload preserved inline when TraceDir is empty")
+		}
+		reading := cx.ReadStream(harness.StreamReadContext{}, outPath)
+		rawBigRes, _ := json.Marshal(bigRes)
+		wantResDigest, _ := form.CanonicalJSONDigest(rawBigRes)
+		if len(reading.MCPCalls) != 1 || reading.MCPCalls[0].ResultDigest != wantResDigest {
+			t.Fatalf("ReadStream inline >256KiB = %+v, want ResultDigest=%s", reading.MCPCalls, wantResDigest)
+		}
+	})
+}
+
+const codexTestMaxCompactLine = 4096
+
+func verifySpillBlobOnDisk(t *testing.T, traceDir string, ref harness.CodexMCPSpillRef) {
+	t.Helper()
+	if ref.SHA256 == "" || ref.SpillRef != ref.SHA256+".json" || ref.CanonicalSHA256 == "" || ref.Bytes <= 256<<10 {
+		t.Fatalf("invalid CodexMCPSpillRef: %+v", ref)
+	}
+	blobPath := filepath.Join(traceDir, ref.SpillRef)
+	st, err := os.Stat(blobPath)
+	if err != nil {
+		t.Fatalf("stat spill blob %s: %v", blobPath, err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Errorf("spill blob %s perm = %#o, want 0600", blobPath, st.Mode().Perm())
+	}
+	data, err := os.ReadFile(blobPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(data)) != ref.Bytes {
+		t.Errorf("spill blob len = %d, ref.Bytes = %d", len(data), ref.Bytes)
+	}
+	sum := sha256.Sum256(data)
+	if gotHex := hex.EncodeToString(sum[:]); gotHex != ref.SHA256 {
+		t.Errorf("spill blob sha256 = %s, want %s", gotHex, ref.SHA256)
+	}
+	canonDigest, err := mcpgw.CanonicalJSONDigest(data)
+	if err != nil || canonDigest != ref.CanonicalSHA256 {
+		t.Errorf("spill blob canonicalSha256 = (%s, %v), want %s", canonDigest, err, ref.CanonicalSHA256)
+	}
 }

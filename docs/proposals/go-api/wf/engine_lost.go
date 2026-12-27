@@ -31,10 +31,40 @@ func (c *cycle) resolveForLoss(in *instance) error {
 	return c.resolveChildren()
 }
 
+func isGatewayLoss(cause string) bool {
+	return cause == LostCauseGatewayLost || cause == LostCauseGatewayInventory
+}
+
+func isLostCapExempt(cause string) bool {
+	return cause == LostCauseOrphan || cause == LostCauseGatewayLost
+}
+
 // loseUnit is lose; noted is true when the caller journaled the degraded
 // record already (loseNoted, a recovery's restart), else lose journals one of
 // kind lost (B4) naming what follows.
 func (c *cycle) loseUnit(in *instance, cause string, noted bool) error {
+	return c.loseUnitOpts(in, cause, noted, false)
+}
+
+// loseUnitNoKill records a unit loss without sending Stop to the child's
+// headless process group (used by offline Engine.Done inventory refusals,
+// which execute inside the child's own process group), marking ChildUnstopped
+// so the next coordinator cycle stops and drains the child before replacement.
+func (c *cycle) loseUnitNoKill(in *instance, cause string) error {
+	return c.loseUnitOpts(in, cause, false, true)
+}
+
+func (c *cycle) loseNotedNoKill(in *instance, kind DegradedKind, cause, lostCause string) error {
+	if err := c.resolveForLoss(in); err != nil {
+		return err
+	}
+	if err := c.emit(in, JournalDegraded, 0, DegradedData{Unit: in.Unit.Name, Kind: kind, Cause: cause, Action: c.lostAction(in, lostCause)}); err != nil {
+		return err
+	}
+	return c.loseUnitOpts(in, lostCause, true, true)
+}
+
+func (c *cycle) loseUnitOpts(in *instance, cause string, noted, noKill bool) error {
 	u := in.Unit
 	if u == nil || !u.State.live() {
 		return nil
@@ -43,34 +73,42 @@ func (c *cycle) loseUnit(in *instance, cause string, noted bool) error {
 		return err
 	}
 	u = in.Unit
-	killed := c.killHeadless(u) // a lost attempt's headless child must not work on
+	killed := false
+	childUnstopped := false
+	if noKill {
+		childUnstopped = effectiveHeadlessOf(u) != nil
+	} else {
+		killed = c.killHeadless(u) // a lost attempt's headless child must not work on
+	}
 	if !noted {
 		if err := c.emit(in, JournalDegraded, 0, DegradedData{Unit: u.Name, Kind: DegradedLost, Cause: cause, Action: c.lostAction(in, cause)}); err != nil {
 			return err
 		}
 	}
-	if in.Refusals > 0 {
+	if in.Refusals > 0 && !isGatewayLoss(cause) {
 		// The child was refused and never fixed its output: its attempt fails
 		// as the refusal it left open, spending a retry, not lost for free.
 		return c.failSubmitted(in, in.node(), in.OpenRefusal, in.RefusalFP)
 	}
 	name, state := u.Name, u.State.String()
 	count := in.Lost[state] + 1
-	// An orphan was lost to its coordinator, not by its own fault: it never
-	// reaches the cap.
-	if count < c.e.opts.LostCap || cause == LostCauseOrphan {
+	// An orphan or gateway loss was lost to infrastructure, not by its own
+	// fault: it never reaches the cap.
+	if count < c.e.opts.LostCap || isLostCapExempt(cause) {
 		return c.emit(in, JournalAttemptLost, 0, AttemptLostData{
-			Name:      name,
-			Cause:     cause,
-			UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, captureRetired, killed),
+			Name:           name,
+			Cause:          cause,
+			ChildUnstopped: childUnstopped,
+			UnitUsage:      c.captureUnitUsageWithPartial(in, u, 0, captureRetired, killed),
 		})
 	}
 	reason := fmt.Sprintf("lost cap: %s lost %d times while %s (last: %s)", name, count, state, cause)
 	if err := c.emit(in, JournalAttemptLost, 0, AttemptLostData{
-		Name:      name,
-		Cause:     LostCauseCap,
-		Reason:    reason,
-		UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, captureRetired, killed),
+		Name:           name,
+		Cause:          LostCauseCap,
+		Reason:         reason,
+		ChildUnstopped: childUnstopped,
+		UnitUsage:      c.captureUnitUsageWithPartial(in, u, 0, captureRetired, killed),
 	}); err != nil {
 		return err
 	}
@@ -122,9 +160,9 @@ func (c *cycle) loseNoted(in *instance, kind DegradedKind, cause, lostCause stri
 // lostAction is what follows the loss of in's unit with lostCause.
 func (c *cycle) lostAction(in *instance, lostCause string) string {
 	switch {
-	case in.Refusals > 0:
+	case in.Refusals > 0 && !isGatewayLoss(lostCause):
 		return "failed as its open refusal"
-	case lostCause != LostCauseOrphan && in.Lost[in.Unit.State.String()]+1 >= c.e.opts.LostCap:
+	case !isLostCapExempt(lostCause) && in.Lost[in.Unit.State.String()]+1 >= c.e.opts.LostCap:
 		if n := in.node(); n != nil && c.recoveryDue(in, n) {
 			return "lost cap: offered for recovery"
 		}

@@ -27,7 +27,8 @@ func ppidOf(t *testing.T, pid int) int {
 
 func checkNoTransientUnit(t *testing.T, pid int) {
 	t.Helper()
-	if cg := cgroupOf(t, pid); strings.Contains(cg, "/wf-") {
-		t.Fatalf("double-fork runner is in a transient unit: %s", cg)
+	self := cgroupOf(t, os.Getpid())
+	if cg := cgroupOf(t, pid); cg != self && strings.Contains(cg, "/wf-") {
+		t.Fatalf("double-fork runner is in a transient unit: %s (caller: %s)", cg, self)
 	}
 }

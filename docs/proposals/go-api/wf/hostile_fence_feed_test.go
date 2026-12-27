@@ -48,16 +48,16 @@ func TestPagedFeedAHostileUnclosedFenceLeavesTheFinishingCommands(t *testing.T) 
 				t.Fatalf("the finishing rules or the value are missing:\n%s", all)
 			}
 			last := "\n" + pages[len(pages)-1].Delivered
-			at := strings.Index(last, "\nFinish: when your result is written, check it until it says ok:\n")
+			at := strings.Index(last, "\nFinish: when your result is written, submit it:\n")
 			footer := strings.LastIndex(last, "\n[Page ")
 			if at < 0 || footer < at {
 				t.Fatalf("the last page does not close with the finishing commands:\n%s", last)
 			}
 			finish := strings.Split(strings.TrimSpace(last[at:footer]), "\n")
-			if len(finish) != 6 {
-				t.Fatalf("the finishing commands are not three lines of text and three commands:\n%s", last[at:footer])
+			if len(finish) != 4 {
+				t.Fatalf("the finishing commands are not two lines of text and two commands:\n%s", last[at:footer])
 			}
-			for i, verb := range []string{"validate", "done", "failed"} {
+			for i, verb := range []string{"done", "failed"} {
 				line := finish[2*i+1]
 				if !strings.HasPrefix(line, "  cd ") || !strings.Contains(line, " && workflow "+verb+" ") {
 					t.Fatalf("the %s command is not a line of its own: %q", verb, line)

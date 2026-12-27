@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 )
 
 // UnitOutcome classifies how a materialized usage row's unit ended (or
@@ -59,6 +60,11 @@ type UnitUsageSnapshot struct {
 	ForkCacheStatus    ForkCacheStatus       `json:"forkCacheStatus,omitempty"`
 	ForkParentContext  int64                 `json:"forkParentContext,omitempty"`
 	Init               *harness.InitSnapshot `json:"init,omitempty"`
+	LaunchID           string                `json:"launchId,omitempty"`
+	LaunchIDs          []string              `json:"launchIds,omitempty"`
+	MCPCallCount       int                   `json:"mcpCallCount,omitempty"`
+	MCPTimeoutCount    int                   `json:"mcpTimeoutCount,omitempty"`
+	MCPWaitMS          int64                 `json:"mcpWaitMs,omitempty"`
 }
 
 // CoordinatorUsageSnapshot records a baseline or final transcript reading for
@@ -74,39 +80,46 @@ type CoordinatorUsageSnapshot struct {
 // UnitUsageRow is one materialized per-unit, prompt-cache seed, or coordinator
 // usage row.
 type UnitUsageRow struct {
-	RunID                     RunID           `json:"runId"`
-	UnitName                  string          `json:"unitName"`
-	InstanceID                string          `json:"instanceId,omitempty"`
-	State                     string          `json:"state"`
-	Harness                   string          `json:"harness,omitempty"`
-	Model                     string          `json:"model,omitempty"`
-	Effort                    string          `json:"effort,omitempty"`
-	Attempt                   int             `json:"attempt,omitempty"`
-	SessionID                 string          `json:"sessionId,omitempty"`
-	Outcome                   UnitOutcome     `json:"outcome,omitempty"`
-	SubmissionRefusals        int             `json:"submissionRefusals,omitempty"`
-	LaunchCause               LaunchCause     `json:"launchCause,omitempty"`
-	Labels                    []string        `json:"labels"`
-	InputTokens               int64           `json:"inputTokens"`
-	OutputTokens              int64           `json:"outputTokens"`
-	CacheReadTokens           int64           `json:"cacheReadTokens"`
-	CacheWriteTokens          int64           `json:"cacheWriteTokens"`
-	CacheWrite5mTokens        int64           `json:"cacheWrite5mTokens,omitempty"`
-	CacheWrite1hTokens        int64           `json:"cacheWrite1hTokens,omitempty"`
-	ReasoningTokens           int64           `json:"reasoningTokens,omitempty"`
-	TotalTokens               int64           `json:"totalTokens"`
-	FirstTurnInputTokens      int64           `json:"firstTurnInputTokens,omitempty"`
-	FirstTurnCacheReadTokens  int64           `json:"firstTurnCacheReadTokens,omitempty"`
-	FirstTurnCacheWriteTokens int64           `json:"firstTurnCacheWriteTokens,omitempty"`
-	CacheDropCount            int             `json:"cacheDropCount,omitempty"`
-	CacheDropLostTokens       int64           `json:"cacheDropLostTokens,omitempty"`
-	ForkCacheStatus           ForkCacheStatus `json:"forkCacheStatus,omitempty"`
-	ForkParentContext         int64           `json:"forkParentContext,omitempty"`
-	CostUSD                   float64         `json:"costUSD"`
-	CostReported              bool            `json:"costReported"`
-	Partial                   bool            `json:"partial,omitempty"`
-	UsageUnavailable          bool            `json:"usageUnavailable,omitempty"`
-	EndedAt                   string          `json:"endedAt,omitempty"`
+	RunID                     RunID             `json:"runId"`
+	UnitName                  string            `json:"unitName"`
+	InstanceID                string            `json:"instanceId,omitempty"`
+	State                     string            `json:"state"`
+	Harness                   string            `json:"harness,omitempty"`
+	Model                     string            `json:"model,omitempty"`
+	Effort                    string            `json:"effort,omitempty"`
+	Attempt                   int               `json:"attempt,omitempty"`
+	SessionID                 string            `json:"sessionId,omitempty"`
+	Outcome                   UnitOutcome       `json:"outcome,omitempty"`
+	SubmissionRefusals        int               `json:"submissionRefusals,omitempty"`
+	LaunchCause               LaunchCause       `json:"launchCause,omitempty"`
+	Labels                    []string          `json:"labels"`
+	InputTokens               int64             `json:"inputTokens"`
+	OutputTokens              int64             `json:"outputTokens"`
+	CacheReadTokens           int64             `json:"cacheReadTokens"`
+	CacheWriteTokens          int64             `json:"cacheWriteTokens"`
+	CacheWrite5mTokens        int64             `json:"cacheWrite5mTokens,omitempty"`
+	CacheWrite1hTokens        int64             `json:"cacheWrite1hTokens,omitempty"`
+	ReasoningTokens           int64             `json:"reasoningTokens,omitempty"`
+	TotalTokens               int64             `json:"totalTokens"`
+	FirstTurnInputTokens      int64             `json:"firstTurnInputTokens,omitempty"`
+	FirstTurnCacheReadTokens  int64             `json:"firstTurnCacheReadTokens,omitempty"`
+	FirstTurnCacheWriteTokens int64             `json:"firstTurnCacheWriteTokens,omitempty"`
+	CacheDropCount            int               `json:"cacheDropCount,omitempty"`
+	CacheDropLostTokens       int64             `json:"cacheDropLostTokens,omitempty"`
+	ForkCacheStatus           ForkCacheStatus   `json:"forkCacheStatus,omitempty"`
+	ForkParentContext         int64             `json:"forkParentContext,omitempty"`
+	CostUSD                   float64           `json:"costUSD"`
+	CostReported              bool              `json:"costReported"`
+	Partial                   bool              `json:"partial,omitempty"`
+	UsageUnavailable          bool              `json:"usageUnavailable,omitempty"`
+	EndedAt                   string            `json:"endedAt,omitempty"`
+	LaunchID                  string            `json:"launchId,omitempty"`
+	LaunchIDs                 []string          `json:"launchIds,omitempty"`
+	ParentLink                *mcpgw.RunLink    `json:"parentLink,omitempty"`
+	Tags                      map[string]string `json:"tags,omitempty"`
+	MCPCallCount              int               `json:"mcpCallCount,omitempty"`
+	MCPTimeoutCount           int               `json:"mcpTimeoutCount,omitempty"`
+	MCPWaitMS                 int64             `json:"mcpWaitMs,omitempty"`
 }
 
 // LabelUsage holds inclusive token and reported cost totals for one usage label
@@ -143,6 +156,8 @@ type UsageReport struct {
 	CoordinatorPartial bool               `json:"coordinatorPartial,omitempty"`
 	ForkCacheWarnings  []ForkCacheWarning `json:"forkCacheWarnings,omitempty"`
 	LabelRules         []LabelRule        `json:"labelRules,omitempty"`
+	ParentLink         *mcpgw.RunLink     `json:"parentLink,omitempty"`
+	Tags               map[string]string  `json:"tags,omitempty"`
 }
 
 // canonicalLabels returns a sorted, deduplicated copy of labels, or nil when

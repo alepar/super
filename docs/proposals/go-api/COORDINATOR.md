@@ -554,8 +554,12 @@ and file-based `wf done` remain available when writing the allocated output file
 separately (and the prompt uses that file-based flow automatically for
 non-writable headless children of harnesses whose read-only permission rules
 reject multiline Bash heredocs, such as Claude under `--permission-mode dontAsk`):
-`validate` checks the result without recording anything, whereas a
-refused file-based `done` spends the attempt. A refusal that
+`validate` checks the result without recording anything, and both `done --stdin`
+and file-based `done` keep the attempt open on schema, artifact, or check
+refusals (exit 5, `submission_refused`) up to the state's per-attempt refusal
+limit (`RetryPolicy.MaxRefusals`, default 5; `MaxRefusals(1)` spends the
+attempt on the first refusal), spending the attempt only once that refusal cap
+is reached. A refusal that
 says the attempt is still open (the first `done` of an attempt with no file at
 the allocated output, or a result path error) tells the child what to
 do: it does it and runs the command again, and never re-runs a command that was
@@ -830,7 +834,38 @@ coordinator's judgment: a gate nobody delegated, a reserved gate, a recovery
 offer of a failed unit, a child that cannot be started. Then it prints the
 instruction and exits 10; answer it with the command shown and run `drive`
 again. It keeps no state of its own, so an interrupted drive is started again
-with the same command. `workflow tail <run> <unit>` prints where a unit's
+with the same command.
+
+When a registration defines `Registration.ResolverFactory` (or MCP gateway
+interception is enabled), gateway CLI flags are scoped by role:
+- Owning run and driver commands (`workflow run`, `workflow resume`, and
+  `workflow drive`) accept `--mcp-gateway`, `--mcp-gateway-binding`, and
+  `--mcp-gateway-control` (falling back to `SUPER_WF_MCP_GATEWAY_CONTROL`).
+  `--mcp-gateway` takes `off`, `auto` (default), or `required`; `--mcp-gateway-binding`
+  binds a canonical JSON object (or `@file`) into the run's journaled gateway
+  digest (mismatched reopens fail closed with `ErrGatewayBindingChanged`).
+- Attaching coordinator and operator commands (`workflow next`, `workflow spawn`,
+  and `workflow stop`) accept `--mcp-gateway-control` only.
+- Child settlement commands (`prompt`, `validate`, `done`, and `failed`) and
+  read-only views (`status`, `explain`, `journal`, `lock`, `usage`, `outputs`,
+  and `mcp-report`) take no gateway flags: `done` verifies `InventoryVerified`
+  receipts offline from `<state-dir>/runs/<run>/mcpgw/receipts.jsonl` before
+  committing acceptance, and `workflow resume <run> --operator <name> --reason <why>`
+  verifies any explicit `--mcp-gateway` / `--mcp-gateway-binding` against the
+  recorded digest offline when clearing a stop without requiring a live gateway
+  unless `--mcp-gateway-control` is passed.
+- In Mode A (embedded in-process gateway inside `workflow drive`), `workflow drive <run> --once`
+  is refused (exit 2) because the embedded loopback listener stops when `drive`
+  exits; on `DrivePaused` (when `drive` exits 10) or `SIGINT`/`SIGTERM`, `drive`
+  drains and stops active gateway-bound children, revokes launch tokens, closes
+  the resolver, and shuts down its embedded listener cleanly before returning.
+- In Mode B (out-of-process daemon started via `<binary> gateway serve <def>`
+  with `--listen`, `--control-file`, `--page-size`, `--call-timeout`, and
+  fallback-only `--binding` and `--state-dir` applied only when an `OpenRun`
+  call omits per-run `Binding` or `StateDir`), `workflow drive <run> --once --mcp-gateway-control <file>`
+  and manual `workflow next` / `workflow spawn` loops attach to the external
+  `0600` control file (`SIGINT`/`SIGTERM` shuts the daemon down and removes the
+  control file). `workflow tail <run> <unit>` prints where a unit's
 headless child is by its own CLI's event stream: its last tool call and
 message, any failed MCP servers from `init`, and how its turn ended (`--json`: `unit`, `state`, `harness`, `pid`,
 `stream`, `lastTool`, `lastMessage`, `mcpFailed`, `ended`, `endDetail`, `limitResets`).
@@ -1161,7 +1196,7 @@ its coordinator (Codex's thread, Hermes's delegated-child marker, pi's
 `SUPER_PI_PARENT`, agy's records: the parent's listing and the first record,
 opencode's `OPENCODE_PARENT_SESSION_ID`), every run
 verb but a child's own (`prompt`, `validate`, `done`, `failed`,
-`status`, `explain`, `journal`), `run` among them, and the named binary's
+`status`, `explain`, `journal`, `lock`, `usage`, `outputs`, `mcp-report`), `run` among them, and the named binary's
 `next`, is refused (a child is told by any harness's own variables, so a Codex
 child in a Hermes terminal, or a Hermes delegate that inherited Codex's
 variables, is one):
@@ -1821,7 +1856,7 @@ coordinator's next `next` shows where the run went.
 |---|---|---|
 | accepted | output taken | nothing |
 | rejected | stale or superseded token | the child stops; the engine has moved on |
-| refused | output malformed or refused; from `done` the attempt is spent, from `validate` nothing is recorded | validate: the child fixes its output and validates again. done: the child reports and stops; never run done again on that attempt. While retry remains the engine offers a fresh attempt, under a new name, through `next`; once the retry is spent the state takes the failure route. A failed attempt is the engine's to retry; the coordinator never reruns done for a child |
+| refused | output malformed or refused; `done` keeps the attempt open up to the state's per-attempt refusal limit (`MaxRefusals`, default 5) and spends the attempt once that cap is reached, while from `validate` nothing is recorded | validate: the child fixes its output and validates again. done while the attempt is still open: fix what the refusal names and run done again. done once the attempt is spent: the child reports and stops; never run done again on that attempt. While retry remains the engine offers a fresh attempt, under a new name, through `next`; once the retry is spent the state takes the failure route. A failed attempt is the engine's to retry; the coordinator never reruns done for a child |
 | blocked | the step halted or took its blocked route | nothing; `next` reports a halt |
 | unavailable | a tool the step needs is missing | nothing; the engine retries or routes |
 | stale | the instruction no longer applies | nothing |
@@ -1935,7 +1970,7 @@ compacted), plus warnings for mid-session prompt-cache drops (>5,000 cached
 tokens lost between consecutive comparable per-call headless turns) and confirmed
 same-model turn-1 fork cache-parity summaries and misses, and a
 `Label routing (priority order): ...` footer when label routing rules are active (`--json` prints the `UsageReport`
-with `byLabel`, `total`, per-attempt `units`, any `forkCacheWarnings`, and `labelRules` when active). Pass `--since-seq N` or
+with `byLabel`, `total`, per-attempt `units`, any `forkCacheWarnings`, `labelRules` when active, optional run-level `parentLink` and `tags`, and per-unit `launchId`, `launchIds`, `parentLink`, `tags`, `mcpCallCount`, `mcpTimeoutCount`, and interval-unioned `mcpWaitMs`). Pass `--since-seq N` or
 `--since-rewind` (mutually exclusive) to scope the report to work strictly after
 that journal sequence number or the latest `rewound` record. Like `status`, it
 works on live and ended runs and is open to operators, coordinators and children.
@@ -1945,6 +1980,15 @@ works on live and ended runs and is open to operators, coordinators and children
 state outputs (`state:<def>/<state>`), artifacts from accepted submissions
 (`artifact:<name>`), and non-empty settled child yields (`yield:<def>/<state>`).
 Like `usage`, it is read-only and open to operators, coordinators and children.
+
+`workflow mcp-report <run> [--json]` (also `workflow mcp-report --run-id <run> [--json]`,
+or `./super wf mcp-report [--run-id <run>] [--json]`) prints the pure derived
+two-state MCP gateway delivery report for `<run>`, correlating recorded
+`<state-dir>/runs/<run>/mcpgw/receipts.jsonl` inventory and call receipts
+against headless child stdout streams (`received`, `errored`, `timed_out` with
+`recoveredByCallId`, `missing_before_commit`, or `unobservable` with
+`telemetryComplete` false). Like `usage` and `outputs`, it is read-only,
+requires no live gateway, and is open to operators, coordinators and children.
 
 ### A coordinator verb that ends on an error
 

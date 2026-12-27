@@ -189,6 +189,7 @@ type RetryView struct {
 	Escalate            []EscalationStep `json:",omitempty"`
 	NoEscalate          bool             `json:",omitempty"`
 	NoForkRetry         bool             `json:",omitempty"`
+	MaxRefusals         int              `json:",omitempty"`
 }
 
 // CasesView is a declared case table.

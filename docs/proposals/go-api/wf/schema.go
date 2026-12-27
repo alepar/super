@@ -38,6 +38,41 @@ Then run this exact command, with <file> replaced by that file's absolute path:
 %[3]s
 `
 
+func effectiveRefusalCapOrDefault(maxRefusals int) int {
+	if maxRefusals > 0 {
+		return maxRefusals
+	}
+	return DefaultMaxSubmissionRefusals
+}
+
+func stdinValidationClause(maxRefusals int) string {
+	cap := effectiveRefusalCapOrDefault(maxRefusals)
+	switch {
+	case cap <= 1:
+		return "validates and settles; a validation refusal spends this attempt (refusal limit 1)"
+	case cap == 2:
+		return "validates, keeps your attempt open on exit 5 for 1 validation refusal before refusal 2 spends this attempt, and settles"
+	default:
+		return fmt.Sprintf("validates, keeps your attempt open on exit 5 for up to %d validation refusals before refusal %d spends this attempt, and settles", cap-1, cap)
+	}
+}
+
+func fileValidationClause(maxRefusals int, hyphenateRerun bool) string {
+	cap := effectiveRefusalCapOrDefault(maxRefusals)
+	rerunWord := "rerun"
+	if hyphenateRerun {
+		rerunWord = "re-run"
+	}
+	switch {
+	case cap <= 1:
+		return "validates the file and settles; a validation refusal spends this attempt (refusal limit 1)"
+	case cap == 2:
+		return fmt.Sprintf("validates the file, keeps your attempt open on exit 5 with refusal reasons to fix and %s for 1 refusal before refusal 2 spends this attempt, and settles", rerunWord)
+	default:
+		return fmt.Sprintf("validates the file, keeps your attempt open on exit 5 with refusal reasons to fix and %s for up to %d refusals before refusal %d spends this attempt, and settles", rerunWord, cap-1, cap)
+	}
+}
+
 // submissionBlock renders the Submission block for output type t. enums are the
 // definition's registered Enums; submit is the exact command line, with its
 // <file> placeholder.
@@ -46,15 +81,21 @@ func submissionBlock(t reflect.Type, enums []*enumData, workspace, submit string
 	if len(output) != 0 {
 		out = output[0]
 	}
-	return submissionBlockWithMode(t, enums, workspace, submit, out, true)
+	return submissionBlockWithCap(t, enums, workspace, submit, out, true, DefaultMaxSubmissionRefusals)
 }
 
 func submissionBlockWithMode(t reflect.Type, enums []*enumData, workspace, submit, output string, stdinSubmit bool) string {
+	return submissionBlockWithCap(t, enums, workspace, submit, output, stdinSubmit, DefaultMaxSubmissionRefusals)
+}
+
+func submissionBlockWithCap(t reflect.Type, enums []*enumData, workspace, submit, output string, stdinSubmit bool, maxRefusals int) string {
 	if output != "" {
 		if stdinSubmit {
-			return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nSubmit your JSON result matching this schema:\n\n%s\n\nPipe JSON directly in one command (writes %s, validates without spending an attempt on error, and settles):\n\n%s <<'EOF'\n<JSON>\nEOF\n", workspace, outputSchema(t, enums), output, submit)
+			return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nSubmit your JSON result matching this schema:\n\n%s\n\nPipe JSON directly in one command (writes %s, %s):\n\n%s <<'EOF'\n<JSON>\nEOF\n",
+				workspace, outputSchema(t, enums), output, stdinValidationClause(maxRefusals), submit)
 		}
-		return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nWrite your result as JSON to this allocated output file: %s\nIt must match this JSON schema:\n\n%s\n\nThen run this exact command:\n\n%s\n", workspace, output, outputSchema(t, enums), submit)
+		return fmt.Sprintf("## Submission\n\nWork in %s. Use absolute paths under it for every file you read, edit or test.\n\nWrite your result as JSON to this allocated output file: %s\nIt must match this JSON schema:\n\n%s\n\nThen run this exact command (%s):\n\n%s\n",
+			workspace, output, outputSchema(t, enums), fileValidationClause(maxRefusals, false), submit)
 	}
 	return fmt.Sprintf(submissionFormat, workspace, outputSchema(t, enums), submit)
 }

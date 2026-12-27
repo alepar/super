@@ -374,7 +374,7 @@ func TestBusyRunExitsNineAndChildRulesSayRunItAgain(t *testing.T) {
 	if want := "- Exit 5 (attempt still open): fix and rerun. Exit 9 (busy): rerun. Attempt spent: tell your coordinator. Else use failed, saying what you need."; !strings.Contains(page, want) {
 		t.Errorf("the child page lacks the busy exception %q:\n%s", want, page)
 	}
-	if want := "validates without spending an attempt on error"; !strings.Contains(page, want) {
+	if want := "validates, keeps your attempt open on exit 5 for up to 4 validation refusals before refusal 5 spends this attempt, and settles"; !strings.Contains(page, want) {
 		t.Errorf("the child page lacks %q:\n%s", want, page)
 	}
 	if want := "When one exits 9 (the run was busy, nothing was changed), run the same command again. When done says this attempt is spent, the run has recorded it: do not run failed; tell your coordinator the output and end your task. On any other non-zero exit of done, run the failed command above with --reason saying what blocked you and what you need, so the run can route it; if failed itself exits non-zero, tell your coordinator its output."; !strings.Contains(body, want) {

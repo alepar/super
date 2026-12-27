@@ -123,7 +123,7 @@ func TestClaudeHeadlessRead(t *testing.T) {
 			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "budget exceeded", Session: "s", ResponseStarted: true}},
 	} {
 		p := stream(t, c.lines...)
-		if got := read(p); got != c.want {
+		if got := read(p); !got.Equal(c.want) {
 			t.Errorf("%s:\n got %+v\nwant %+v", name, got, c.want)
 		}
 		wantTail := harness.HeadlessReading{
@@ -134,15 +134,15 @@ func TestClaudeHeadlessRead(t *testing.T) {
 			LastMessage:     c.want.LastMessage,
 			ResponseStarted: c.want.ResponseStarted,
 		}
-		if gotTail := readTail(p); gotTail != wantTail {
+		if gotTail := readTail(p); !gotTail.Equal(wantTail) {
 			t.Errorf("%s (ReadTailStream):\n got %+v\nwant %+v", name, gotTail, wantTail)
 		}
 	}
 	absent := filepath.Join(t.TempDir(), "absent")
-	if got := read(absent); got != (harness.HeadlessReading{}) {
+	if got := read(absent); !got.Equal(harness.HeadlessReading{}) {
 		t.Errorf("a missing stream reads as %+v", got)
 	}
-	if got := readTail(absent); got != (harness.HeadlessReading{}) {
+	if got := readTail(absent); !got.Equal(harness.HeadlessReading{}) {
 		t.Errorf("a missing tail stream reads as %+v", got)
 	}
 }
@@ -249,7 +249,7 @@ func TestCodexHeadlessRead(t *testing.T) {
 			harness.HeadlessReading{End: harness.HeadlessEndError, Detail: "usage limit reached", Session: "t", ResponseStarted: true}},
 	} {
 		p := stream(t, c.lines...)
-		if got := read(p); got != c.want {
+		if got := read(p); !got.Equal(c.want) {
 			t.Errorf("%s:\n got %+v\nwant %+v", name, got, c.want)
 		}
 		wantTail := harness.HeadlessReading{
@@ -260,11 +260,11 @@ func TestCodexHeadlessRead(t *testing.T) {
 			LastMessage:     c.want.LastMessage,
 			ResponseStarted: c.want.ResponseStarted,
 		}
-		if gotTail := readTail(p); gotTail != wantTail {
+		if gotTail := readTail(p); !gotTail.Equal(wantTail) {
 			t.Errorf("%s (ReadTailStream):\n got %+v\nwant %+v", name, gotTail, wantTail)
 		}
 	}
-	if got := readTail(filepath.Join(t.TempDir(), "absent")); got != (harness.HeadlessReading{}) {
+	if got := readTail(filepath.Join(t.TempDir(), "absent")); !got.Equal(harness.HeadlessReading{}) {
 		t.Errorf("a missing codex tail stream reads as %+v", got)
 	}
 }
@@ -301,7 +301,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 				Harness:                   "claude",
 			},
 		}
-		if got != want {
+		if !got.Equal(want) {
 			t.Fatalf("claude with >256KiB tool_result:\n got %+v\nwant %+v", got, want)
 		}
 		wantTail := harness.HeadlessReading{
@@ -311,7 +311,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			LastMessage:     want.LastMessage,
 			ResponseStarted: true,
 		}
-		if gotTail := harness.HeadlessFor("claude").ReadTail(p); gotTail != wantTail {
+		if gotTail := harness.HeadlessFor("claude").ReadTail(p); !gotTail.Equal(wantTail) {
 			t.Fatalf("claude ReadTailStream with >256KiB tool_result:\n got %+v\nwant %+v", gotTail, wantTail)
 		}
 		midTurn := stream(t, claudeInit, claudeTool, toolResult)
@@ -320,12 +320,12 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			LastMessage:     want.LastMessage,
 			ResponseStarted: true,
 		}
-		if gotTail := harness.HeadlessFor("claude").ReadTail(midTurn); gotTail != wantMidTail {
+		if gotTail := harness.HeadlessFor("claude").ReadTail(midTurn); !gotTail.Equal(wantMidTail) {
 			t.Fatalf("claude ReadTailStream mid-turn with >256KiB tool_result:\n got %+v\nwant %+v", gotTail, wantMidTail)
 		}
 		hugeResult := `{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"` + huge + `"}`
 		pHugeResult := stream(t, claudeInit, claudeTool, hugeResult)
-		if gotTail := harness.HeadlessFor("claude").ReadTail(pHugeResult); gotTail != wantTail {
+		if gotTail := harness.HeadlessFor("claude").ReadTail(pHugeResult); !gotTail.Equal(wantTail) {
 			t.Fatalf("claude ReadTailStream with >256KiB result line:\n got %+v\nwant %+v", gotTail, wantTail)
 		}
 	})
@@ -362,7 +362,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 				Harness:                  "codex",
 			},
 		}
-		if got != want {
+		if !got.Equal(want) {
 			t.Fatalf("codex with >256KiB output:\n got %+v\nwant %+v", got, want)
 		}
 		wantTail := harness.HeadlessReading{
@@ -371,7 +371,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			LastMessage:     want.LastMessage,
 			ResponseStarted: true,
 		}
-		if gotTail := harness.HeadlessFor("codex").ReadTail(p); gotTail != wantTail {
+		if gotTail := harness.HeadlessFor("codex").ReadTail(p); !gotTail.Equal(wantTail) {
 			t.Fatalf("codex ReadTailStream with >256KiB command_execution:\n got %+v\nwant %+v", gotTail, wantTail)
 		}
 		midTurn := stream(t,
@@ -385,7 +385,7 @@ func TestHeadlessReadSurvivesHugeToolResultLine(t *testing.T) {
 			LastMessage:     want.LastMessage,
 			ResponseStarted: true,
 		}
-		if gotTail := harness.HeadlessFor("codex").ReadTail(midTurn); gotTail != wantMidTail {
+		if gotTail := harness.HeadlessFor("codex").ReadTail(midTurn); !gotTail.Equal(wantMidTail) {
 			t.Fatalf("codex ReadTailStream mid-turn with >256KiB command_execution:\n got %+v\nwant %+v", gotTail, wantMidTail)
 		}
 	})
@@ -494,7 +494,7 @@ func TestClaudeHeadlessUsageAndCostR1R2(t *testing.T) {
 				Harness:                   "claude",
 			},
 		}
-		if got != want {
+		if !got.Equal(want) {
 			t.Fatalf("mid-turn >256KiB claude fallback:\n got %+v\nwant %+v", got, want)
 		}
 	})
@@ -620,7 +620,7 @@ func TestCodexHeadlessUsageAndHugeMidTurnR2(t *testing.T) {
 				Harness:                   "codex",
 			},
 		}
-		if got != want {
+		if !got.Equal(want) {
 			t.Fatalf("codex R2 stream:\n got %+v\nwant %+v", got, want)
 		}
 	})
@@ -658,7 +658,7 @@ func TestCodexHeadlessUsageAndHugeMidTurnR2(t *testing.T) {
 				Harness:                   "codex",
 			},
 		}
-		if got != want {
+		if !got.Equal(want) {
 			t.Fatalf("codex >256KiB mid-turn:\n got %+v\nwant %+v", got, want)
 		}
 	})
@@ -696,7 +696,7 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 			LastTool:        `Bash {"command":"go test ./..."}`,
 			ResponseStarted: true,
 		}
-		if gotTail != wantTail {
+		if !gotTail.Equal(wantTail) {
 			t.Fatalf("claude ReadTailStream on 4MiB tool-only tail:\n got %+v\nwant %+v", gotTail, wantTail)
 		}
 
@@ -708,12 +708,12 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 		}
 
 		allocs512K := testing.AllocsPerRun(5, func() {
-			if r := hl.ReadTail(p512K); r != wantTail {
+			if r := hl.ReadTail(p512K); !r.Equal(wantTail) {
 				t.Fatal(r)
 			}
 		})
 		allocs4M := testing.AllocsPerRun(5, func() {
-			if r := hl.ReadTail(p4M); r != wantTail {
+			if r := hl.ReadTail(p4M); !r.Equal(wantTail) {
 				t.Fatal(r)
 			}
 		})
@@ -752,7 +752,7 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 			LastTool:        "go vet ./...",
 			ResponseStarted: true,
 		}
-		if gotTail != wantTail {
+		if !gotTail.Equal(wantTail) {
 			t.Fatalf("codex ReadTailStream on 4MiB tool-only tail:\n got %+v\nwant %+v", gotTail, wantTail)
 		}
 
@@ -763,12 +763,12 @@ func TestHeadlessReadTailStreamWindowAndBoundedAllocs(t *testing.T) {
 		}
 
 		allocs512K := testing.AllocsPerRun(5, func() {
-			if r := hl.ReadTail(p512K); r != wantTail {
+			if r := hl.ReadTail(p512K); !r.Equal(wantTail) {
 				t.Fatal(r)
 			}
 		})
 		allocs4M := testing.AllocsPerRun(5, func() {
-			if r := hl.ReadTail(p4M); r != wantTail {
+			if r := hl.ReadTail(p4M); !r.Equal(wantTail) {
 				t.Fatal(r)
 			}
 		})
@@ -1050,7 +1050,7 @@ func TestHeadlessReadingResponseStartedAndHasResponse(t *testing.T) {
 				Harness:                   "claude",
 			},
 		}
-		if gotCompleted != wantCompleted {
+		if !gotCompleted.Equal(wantCompleted) {
 			t.Fatalf("claude ReadStream with partial stream_event chunks:\n got %+v\nwant %+v", gotCompleted, wantCompleted)
 		}
 		gotCompletedTail := hl.ReadTail(pCompleted)
@@ -1061,7 +1061,7 @@ func TestHeadlessReadingResponseStartedAndHasResponse(t *testing.T) {
 			LastMessage:     wantCompleted.LastMessage,
 			ResponseStarted: true,
 		}
-		if gotCompletedTail != wantCompletedTail {
+		if !gotCompletedTail.Equal(wantCompletedTail) {
 			t.Fatalf("claude ReadTailStream with partial stream_event chunks:\n got %+v\nwant %+v", gotCompletedTail, wantCompletedTail)
 		}
 
@@ -1389,7 +1389,9 @@ func TestClaudeHeadlessReadInit(t *testing.T) {
 }
 
 func TestCodexHeadlessReadInitAndAppServerStream(t *testing.T) {
-	var _ = (harness.HeadlessReading{} == harness.HeadlessReading{})
+	if !(harness.HeadlessReading{}).Equal(harness.HeadlessReading{}) {
+		t.Fatal("zero HeadlessReading.Equal failed")
+	}
 
 	cx := harness.HeadlessFor("codex")
 	t.Run("thread.init byte-0 observation and fallback fast exit", func(t *testing.T) {
@@ -1544,7 +1546,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 		)
 		// Ephemeral sessions skip rollout enrichment even when AllowDiskEnrich is true.
 		ephemR := hl.ReadStream(harness.StreamReadContext{Env: env, SessionID: parentR.Session, Ephemeral: true, AllowDiskEnrich: true}, parentOut)
-		if ephemR != parentR {
+		if !ephemR.Equal(parentR) {
 			t.Fatalf("ephemeral session unexpectedly enriched: %+v", ephemR)
 		}
 
@@ -1582,9 +1584,9 @@ func TestCodexEnrichUsage(t *testing.T) {
 		if childR.Usage.InputTokens != 30102 || childR.Usage.CacheReadTokens != 102720 || childR.Usage.OutputTokens != 750 {
 			t.Fatalf("enriched child unexpectedly altered cumulative stdout totals: %+v", childR.Usage)
 		}
-		// HeadlessReading remains ==-comparable.
+		// HeadlessReading compares cleanly via HeadlessReading.Equal.
 		copyR := childR
-		if copyR != childR {
+		if !copyR.Equal(childR) {
 			t.Fatal("HeadlessReading equality broken")
 		}
 	})
@@ -1639,7 +1641,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 		zeroOut := stream(t, `{"type":"thread.started","thread_id":"thread-zero"}`, `{"type":"turn.started"}`)
 		beforeZero := hl.ReadStream(harness.StreamReadContext{}, zeroOut)
 		zeroR := hl.ReadStream(harness.StreamReadContext{Env: env, SessionID: "thread-zero", AllowDiskEnrich: true}, zeroOut)
-		if zeroR != beforeZero || !zeroR.Usage.IsZero() || zeroR.PerCallTurnUsage {
+		if !zeroR.Equal(beforeZero) || !zeroR.Usage.IsZero() || zeroR.PerCallTurnUsage {
 			t.Fatalf("zero-usage reading was mutated: %+v", zeroR)
 		}
 
@@ -1654,14 +1656,14 @@ func TestCodexEnrichUsage(t *testing.T) {
 
 		// 2. Missing rollout file.
 		rMissing := hl.ReadStream(harness.StreamReadContext{Env: env, SessionID: "thread-missing", AllowDiskEnrich: true}, baseOut)
-		if rMissing != orig {
+		if !rMissing.Equal(orig) {
 			t.Fatalf("missing rollout mutated reading: %+v", rMissing)
 		}
 
 		// 3. Empty rollout file.
 		writeCodexRolloutFile(t, codexHome, "thread-empty")
 		rEmpty := hl.ReadStream(harness.StreamReadContext{Env: env, SessionID: "thread-empty", AllowDiskEnrich: true}, baseOut)
-		if rEmpty != orig {
+		if !rEmpty.Equal(orig) {
 			t.Fatalf("empty rollout mutated reading: %+v", rEmpty)
 		}
 
@@ -1671,7 +1673,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 			`{"type":"event_msg","payload":{"type":"token_count","info":null}}`,
 		)
 		rNull := hl.ReadStream(harness.StreamReadContext{Env: env, SessionID: "thread-null", AllowDiskEnrich: true}, baseOut)
-		if rNull != orig {
+		if !rNull.Equal(orig) {
 			t.Fatalf("info-null rollout mutated reading: %+v", rNull)
 		}
 
@@ -1685,7 +1687,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
 			rUnreadable := hl.ReadStream(harness.StreamReadContext{Env: env, SessionID: "thread-unreadable", AllowDiskEnrich: true}, baseOut)
-			if rUnreadable != orig {
+			if !rUnreadable.Equal(orig) {
 				t.Fatalf("unreadable rollout mutated reading: %+v", rUnreadable)
 			}
 		}
@@ -1696,14 +1698,14 @@ func TestCodexEnrichUsage(t *testing.T) {
 		)
 		for _, badID := range []string{"", ".", "..", "../thread-glob-target", "a/b", `a\b`, "thread-*", "thread-?", "thread-[g]lob-target"} {
 			rBad := hl.ReadStream(harness.StreamReadContext{Env: env, SessionID: badID, AllowDiskEnrich: true}, baseOut)
-			if rBad != orig {
+			if !rBad.Equal(orig) {
 				t.Fatalf("bad sessionID %q mutated reading: %+v", badID, rBad)
 			}
 		}
 		for _, h := range []string{"claude", "agy"} {
 			rPlain := harness.HeadlessFor(h).ReadStream(harness.StreamReadContext{}, baseOut)
 			rEnrich := harness.HeadlessFor(h).ReadStream(harness.StreamReadContext{Env: env, SessionID: "thread-glob-target", AllowDiskEnrich: true}, baseOut)
-			if rEnrich != rPlain {
+			if !rEnrich.Equal(rPlain) {
 				t.Fatalf("headless %q AllowDiskEnrich altered reading: plain=%+v enrich=%+v", h, rPlain, rEnrich)
 			}
 		}
@@ -1802,7 +1804,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 				writeCodexRolloutFile(t, home, "thread-boundary", tc.records...)
 				r := hl.ReadStream(harness.StreamReadContext{Env: env, SessionID: before.Session, AllowDiskEnrich: true}, out)
 				if tc.lagged {
-					if r != before {
+					if !r.Equal(before) {
 						t.Fatalf("lagging/diverged rollout mutated reading:\nbefore=%+v\nafter =%+v", before, r)
 					}
 					return
@@ -1846,7 +1848,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 			// Lagging forked rollout (only fkCall1 flushed).
 			writeCodexRolloutFile(t, home, "thread-fk-bound", tc1, fkCall1)
 			rLag := hl.ReadStream(harness.StreamReadContext{Env: env, SessionID: "thread-fk-bound", AllowDiskEnrich: true}, fkOut)
-			if rLag != before {
+			if !rLag.Equal(before) {
 				t.Fatalf("lagging forked rollout mutated reading: %+v", rLag)
 			}
 

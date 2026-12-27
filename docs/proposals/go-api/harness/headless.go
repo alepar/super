@@ -10,9 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
@@ -262,24 +265,28 @@ func ParseHeadlessSandbox(s string) (HeadlessSandbox, error) {
 
 // HeadlessSpawn is what a headless launch needs beyond the brief on stdin.
 type HeadlessSpawn struct {
-	Bin           string
-	Model         string
-	Effort        string
-	Session       string
-	Workspace     string
-	StateDir      string
-	WF            string
-	Writable      bool
-	Network       bool
-	Shell         bool
-	Browser       bool
-	Mode          LaunchMode
-	ParentSession string
-	Ephemeral     bool
-	Tools         ToolPolicy
-	Sandbox       HeadlessSandbox
-	Profile       string
-	SettledPath   string
+	Bin               string
+	Model             string
+	Effort            string
+	Session           string
+	Workspace         string
+	StateDir          string
+	WF                string
+	Writable          bool
+	Network           bool
+	Shell             bool
+	Browser           bool
+	Mode              LaunchMode
+	ParentSession     string
+	Ephemeral         bool
+	Tools             ToolPolicy
+	Sandbox           HeadlessSandbox
+	Profile           string
+	SettledPath       string
+	LaunchDir         string
+	TraceDir          string
+	MCPToolTimeout    time.Duration
+	MCPStartupTimeout time.Duration
 }
 
 // Validate checks LaunchMode invariants on req.
@@ -1081,6 +1088,62 @@ func claudeToolPrefixKey(p ToolPolicy) string {
 
 func (claudeHeadless) ToolPrefixKey(p ToolPolicy) string { return claudeToolPrefixKey(p) }
 
+func parseClaudeMCPConfigKnownServers(path string) []string {
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var doc struct {
+		MCPServers map[string]json.RawMessage `json:"mcpServers"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || len(doc.MCPServers) == 0 {
+		return nil
+	}
+	var out []string
+	for _, name := range slices.Sorted(maps.Keys(doc.MCPServers)) {
+		if form.CheckMCPServerName(name) != nil {
+			continue
+		}
+		out = append(out, name)
+		if norm := form.NormalizeClaudeMCPServerSegment(name); norm != name && form.CheckMCPServerName(norm) == nil {
+			out = append(out, norm)
+		}
+	}
+	return canonicalSortedNonEmpty(out)
+}
+
+func normalizeClaudeToolRules(rules []string, knownServers []string) []string {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		if srv, tool, ok := form.ParseMCPToolServer(rule, knownServers); ok {
+			out = append(out, form.FormatMCPToolName(form.NormalizeClaudeMCPServerSegment(srv), tool))
+			continue
+		}
+		out = append(out, rule)
+	}
+	return out
+}
+
+func ceilMillis(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	ms := int64(d / time.Millisecond)
+	if d%time.Millisecond != 0 {
+		ms++
+	}
+	if ms < 1 {
+		ms = 1
+	}
+	return ms
+}
+
 func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchPlan, error) {
 	if err := req.Validate(); err != nil {
 		return LaunchPlan{}, err
@@ -1121,9 +1184,11 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	if req.Tools.MCP.DisablesLoginHome() {
 		argv = append(argv, "--strict-mcp-config")
 	}
-	if mcpCfg := req.Tools.MCP.ConfigPath(); mcpCfg != "" {
+	mcpCfg := req.Tools.MCP.ConfigPath()
+	if mcpCfg != "" {
 		argv = append(argv, "--mcp-config", mcpCfg)
 	}
+	knownServers := parseClaudeMCPConfigKnownServers(mcpCfg)
 	if builtin := canonicalSortedNonEmpty(req.Tools.BuiltinTools); len(builtin) > 0 {
 		var arg string
 		switch {
@@ -1141,15 +1206,23 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	}
 	if len(req.Tools.DisallowedTools) > 0 {
 		argv = append(argv, "--disallowedTools")
-		argv = append(argv, req.Tools.DisallowedTools...)
+		argv = append(argv, normalizeClaudeToolRules(req.Tools.DisallowedTools, knownServers)...)
+	}
+	var launchEnv []string
+	if ms := ceilMillis(req.MCPStartupTimeout); ms > 0 {
+		launchEnv = append(launchEnv, form.FormatParamKV("MCP_TIMEOUT", strconv.FormatInt(ms, 10)))
 	}
 	if req.Mode == LaunchBridgeSeed {
 		return LaunchPlan{
 			Argv: append(argv, "--settings", claudeSeedSettings, "--include-hook-events", "--input-format", "stream-json",
 				"--permission-mode", "dontAsk", "--add-dir", req.StateDir, "--output-format", "stream-json", "--verbose",
 				"--allowedTools", "Grep("+claudeSeedNowhere+")", "Glob("+claudeSeedNowhere+")"),
+			Env:         launchEnv,
 			Unsupported: unsup,
 		}, nil
+	}
+	if ms := ceilMillis(req.MCPToolTimeout); ms > 0 {
+		launchEnv = append(launchEnv, form.FormatParamKV("MCP_TOOL_TIMEOUT", strconv.FormatInt(ms, 10)))
 	}
 	allowWorkspaceWrites := req.Writable && req.Sandbox != SandboxReadOnly
 	switch req.Sandbox {
@@ -1164,10 +1237,9 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	default:
 		argv = append(argv, "--dangerously-skip-permissions")
 	}
-	var launchEnv []string
 	if req.SettledPath != "" {
 		argv = append(argv, "--settings", claudeSettleSettings)
-		launchEnv = append(launchEnv, SettleFileVar+"="+req.SettledPath)
+		launchEnv = append(launchEnv, form.FormatParamKV(SettleFileVar, req.SettledPath))
 	}
 	argv = append(argv, "--add-dir", req.StateDir, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--allowedTools")
 	if req.WF != "" {
@@ -1183,7 +1255,7 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 		argv = append(argv, "Write("+wsAbs+"/**)", "Edit("+wsAbs+"/**)")
 	}
 	return LaunchPlan{
-		Argv:        append(argv, req.Tools.AllowedTools...),
+		Argv:        append(argv, normalizeClaudeToolRules(req.Tools.AllowedTools, knownServers)...),
 		Env:         launchEnv,
 		Unsupported: unsup,
 	}, nil

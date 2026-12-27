@@ -1216,6 +1216,25 @@ func TestStartViaDoubleForkLeavesNoDescendant(t *testing.T) {
 	waitStatus(t, r, p, req, wf.DetachedPresent)
 }
 
+func TestStartViaDoubleForkInsideOuterTransientUnit(t *testing.T) {
+	skipWithoutSystemd(t)
+	if os.Getenv("WF_TEST_IN_OUTER_UNIT") == "1" {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := fmt.Sprintf("wf-outer-test-%d", time.Now().UnixNano())
+	cmd := exec.Command("systemd-run", "--user", "--collect", "--quiet", "--wait", "--no-ask-password",
+		"--unit="+unit, "--setenv=WF_TEST_IN_OUTER_UNIT",
+		"--", exe, "-test.run=^TestStartViaDoubleForkLeavesNoDescendant$")
+	cmd.Env = append(os.Environ(), "WF_TEST_IN_OUTER_UNIT=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("double-fork test inside outer transient unit %s failed: %v\n%s", unit, err, out)
+	}
+}
+
 func TestStartViaSystemdRunLeavesNoDescendant(t *testing.T) {
 	skipWithoutSystemd(t)
 	withLauncher(t, true)
@@ -1223,8 +1242,9 @@ func TestStartViaSystemdRunLeavesNoDescendant(t *testing.T) {
 	if pp := ppidOf(t, p.Pid); pp == os.Getpid() {
 		t.Fatalf("runner %d is a child of the caller", p.Pid)
 	}
-	if cg := cgroupOf(t, p.Pid); !strings.Contains(cg, "/wf-") || !strings.Contains(cg, ".service") {
-		t.Fatalf("runner cgroup = %q, want a transient wf-*.service unit", cg)
+	self := cgroupOf(t, os.Getpid())
+	if cg := cgroupOf(t, p.Pid); cg == self || !strings.Contains(cg, "/wf-") || !strings.Contains(cg, ".service") {
+		t.Fatalf("runner cgroup = %q (caller %q), want a fresh transient wf-*.service unit", cg, self)
 	}
 	if p.Pid != p.Pgid {
 		t.Fatalf("pid %d != pgid %d", p.Pid, p.Pgid)

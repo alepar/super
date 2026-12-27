@@ -1864,9 +1864,9 @@ func TestHeadlessResumeSQLiteCacheAndReplay(t *testing.T) {
 		db.Close()
 		t.Fatal(err)
 	}
-	if gotCacheVer != 14 {
+	if gotCacheVer != 15 {
 		db.Close()
-		t.Fatalf("cache_schema_version = %d, want 14", gotCacheVer)
+		t.Fatalf("cache_schema_version = %d, want 15", gotCacheVer)
 	}
 	if _, err := db.Exec(`UPDATE store_meta SET cache_schema_version = 7 WHERE id = 1; PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
 		db.Close()

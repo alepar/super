@@ -201,6 +201,12 @@ func TestAFixableRefusalSaysFixAndRetryNotStop(t *testing.T) {
 		}
 	}
 	writeAllocated(t, in.Output, `{"Text":7}`)
+	for i := 1; i < wf.DefaultMaxSubmissionRefusals; i++ {
+		code, _, er := call("done", run, in.Name)
+		if code != 5 || !strings.Contains(er, "attempt is still open") || !strings.Contains(er, wf.FixableRefusalTail) || strings.Contains(er, coordinatorStop) {
+			t.Fatalf("open done refusal %d = %d\n%s\nwant child fix-and-retry guidance", i, code, er)
+		}
+	}
 	code, _, er := call("done", run, in.Name)
 	if code != 5 || !strings.Contains(er, "attempt is spent") || !strings.Contains(er, childExit) || strings.Contains(er, wf.FixableRefusalTail) || strings.Contains(er, coordinatorStop) {
 		t.Fatalf("done spending the attempt = %d\n%s\nwant child-only exit guidance", code, er)
@@ -316,7 +322,7 @@ func TestASpentRefusalQuotingTheOpenPhraseStillStops(t *testing.T) {
 	end := wf.NewTerminal[resultPathDone](d, wf.Success)
 	d.OnFailure(wf.Blocked, end)
 	edge := a.To(end, "done")
-	a.Spec(wf.PromptText("return content"), wf.Retry[resultPathAgent](wf.Const(1), edge),
+	a.Spec(wf.PromptText("return content"), wf.Retry[resultPathAgent](wf.Const(1), edge).MaxRefusals(1),
 		wf.Checkf("phrase", func(resultPathOutput, wf.Ctx) error {
 			return errors.New("your attempt is still open: not really")
 		}))

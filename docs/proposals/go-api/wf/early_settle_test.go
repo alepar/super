@@ -470,3 +470,92 @@ func TestHandoutEarlyEndWording(t *testing.T) {
 		t.Fatalf("childPage missing early-end sentence:\n%s", pf.Delivered)
 	}
 }
+
+func TestMaxSubmissionRefusalsOptionAndPrecedence(t *testing.T) {
+	type outT struct {
+		OK bool `json:"ok"`
+	}
+	type mrWork struct{}
+	type mrDone struct{}
+	type mrFail struct{}
+
+	makeDef := func(name string, stateCap int) *Def {
+		d := New(name)
+		w := NewAgent[mrWork, outT](d)
+		done := NewTerminal[mrDone](d, Success)
+		fail := NewTerminal[mrFail](d, Stopped)
+		pol := Retry[mrWork](Const(2), w.To(fail, "exhausted"))
+		if stateCap >= 0 {
+			pol = pol.MaxRefusals(stateCap)
+		}
+		w.Spec(PromptText("Work"), pol, Checkf("ok", func(o outT, _ Ctx) error {
+			if !o.OK {
+				return errors.New("not ok")
+			}
+			return nil
+		}))
+		w.Then(w.To(done, "ok"))
+		return d
+	}
+
+	// 1. EngineOptions.MaxSubmissionRefusals=2 caps open refusals at 2 when state leaves MaxRefusals unset (-1) or 0.
+	for _, sc := range []int{-1, 0} {
+		d := makeDef("mr-opt", sc)
+		e := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
+			Defs:                  []*Def{d},
+			MaxSubmissionRefusals: 2,
+		}).(*Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins, err := e.HandOut(run, 1)
+		if err != nil || len(ins) != 1 {
+			t.Fatal(err)
+		}
+		if err := e.Started(run, ins[0].Name, Claim{Harness: "claude", Session: "s", Agent: "a"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Prompt(run, ins[0].Name); err != nil {
+			t.Fatal(err)
+		}
+		r1, err := e.Done(run, ins[0].Name, Submission{Output: json.RawMessage(`{"ok":false}`), keepAttemptOpen: true})
+		if err != nil || r1.Class != Refused || !r1.AttemptOpen {
+			t.Fatalf("stateCap=%d refusal 1 = %+v, %v; want open refusal", sc, r1, err)
+		}
+		r2, err := e.Done(run, ins[0].Name, Submission{Output: json.RawMessage(`{"ok":false}`), keepAttemptOpen: true})
+		if err != nil || r2.Class != Refused || r2.AttemptOpen {
+			t.Fatalf("stateCap=%d refusal 2 = %+v, %v; want spent attempt at EngineOptions cap=2", sc, r2, err)
+		}
+	}
+
+	// 2. Explicit RetryPolicy.MaxRefusals(3) overrides EngineOptions.MaxSubmissionRefusals=2 across decide & refuseMissingOutput.
+	d3 := makeDef("mr-override", 3)
+	e3 := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
+		Defs:                  []*Def{d3},
+		MaxSubmissionRefusals: 2,
+	}).(*Engine)
+	run3, err := e3.Run(d3, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins3, err := e3.HandOut(run3, 1)
+	if err != nil || len(ins3) != 1 {
+		t.Fatal(err)
+	}
+	if err := e3.Started(run3, ins3[0].Name, Claim{Harness: "claude", Session: "s", Agent: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e3.Prompt(run3, ins3[0].Name); err != nil {
+		t.Fatal(err)
+	}
+	if r1, err := e3.Done(run3, ins3[0].Name, Submission{Output: json.RawMessage(`{"ok":false}`), keepAttemptOpen: true}); err != nil || !r1.AttemptOpen {
+		t.Fatalf("override refusal 1 = %+v, %v", r1, err)
+	}
+	if r2, err := e3.Done(run3, ins3[0].Name, Submission{Output: json.RawMessage(`{"ok":false}`), keepAttemptOpen: true}); err != nil || !r2.AttemptOpen {
+		t.Fatalf("override refusal 2 should stay open under state MaxRefusals(3), got %+v, %v", r2, err)
+	}
+	if r3, err := e3.refuseMissingOutput(run3, ins3[0].Name, "/tmp/missing.json", nil); err != nil || r3.Class != Refused || r3.AttemptOpen {
+		t.Fatalf("override refusal 3 via refuseMissingOutput = %+v, %v; want spent attempt at cap=3", r3, err)
+	}
+}

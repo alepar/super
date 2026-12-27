@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -33,6 +34,11 @@ func TOMLBool(b bool) TOMLValue {
 		return TOMLValue{raw: "true"}
 	}
 	return TOMLValue{raw: "false"}
+}
+
+// TOMLInt returns a TOML decimal integer literal.
+func TOMLInt[I ~int | ~int8 | ~int16 | ~int32 | ~int64](n I) TOMLValue {
+	return TOMLValue{raw: strconv.FormatInt(int64(n), 10)}
 }
 
 func isBareTOMLKeyByte(b byte) bool {
@@ -164,6 +170,7 @@ var safeTOMLMCPServerFields = [...]string{
 	"disabled_tools",
 	"startup_timeout_sec",
 	"tool_timeout_sec",
+	"default_tools_approval_mode",
 }
 
 func scanTOMLKeySegment(s string) (key string, rest string, ok bool) {

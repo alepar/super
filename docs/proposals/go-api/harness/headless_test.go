@@ -1,13 +1,16 @@
 package harness_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
 
@@ -1236,6 +1239,148 @@ func TestCodexSeedSandboxInherit(t *testing.T) {
 		rawRO := string(roPlan.Driver.Config)
 		if !strings.Contains(rawRO, `"cwd":"/s"`) || !strings.Contains(rawRO, `"sandboxMode":"read-only"`) || !strings.Contains(rawRO, `"type":"readOnly"`) {
 			t.Errorf("app-server non-inherit seed config must retain readOnly sandbox: %s", rawRO)
+		}
+	})
+}
+
+func TestClaudeMCPServerNormalizationAndTimeoutEnv(t *testing.T) {
+	cl := harness.HeadlessFor("claude")
+
+	mcpCfg := filepath.Join(t.TempDir(), "claude-launch.mcp.json")
+	mcpDoc := `{"mcpServers":{
+		"my.server":{"type":"http","url":"http://127.0.0.1:18080/mcp/0123456789abcdef0123456789abcdef/my.server"},
+		"srv__v2":{"type":"http","url":"http://127.0.0.1:18080/mcp/0123456789abcdef0123456789abcdef/srv__v2"},
+		"my__srv.v2":{"type":"http","url":"http://127.0.0.1:18080/mcp/0123456789abcdef0123456789abcdef/my__srv.v2"}
+	}}`
+	if err := os.WriteFile(mcpCfg, []byte(mcpDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("4-site '.' and '__' normalization across AllowedTools, DisallowedTools, ReadInit, and ReadStream without unanchored mcp__*", func(t *testing.T) {
+		for _, sb := range []harness.HeadlessSandbox{harness.SandboxReadOnly, harness.SandboxWorkspaceWrite} {
+			plan, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+				Workspace:         "/w",
+				StateDir:          "/s",
+				WF:                "/bin/wf",
+				Sandbox:           sb,
+				Writable:          false, // both modes run under --permission-mode dontAsk
+				MCPStartupTimeout: 500 * time.Microsecond,
+				MCPToolTimeout:    150 * time.Second,
+				Tools: harness.ToolPolicy{
+					MCP: harness.MCPPolicy{Mode: harness.MCPOnly, Config: mcpCfg},
+					AllowedTools: []string{
+						"mcp__my.server__*",
+						"mcp__srv__v2__*",
+						"mcp__my__srv.v2__*",
+						"mcp__my__srv.v2__query_one",
+						"Bash(git status)",
+					},
+					DisallowedTools: []string{
+						"mcp__my.server__secret",
+						"mcp__my__srv.v2__drop",
+						"WebFetch",
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("BuildLaunch(sandbox=%q): %v", sb, err)
+			}
+			argvStr := strings.Join(plan.Argv, " ")
+			if !strings.Contains(argvStr, "--permission-mode dontAsk") {
+				t.Fatalf("expected --permission-mode dontAsk for non-writable %q:\n%s", sb, argvStr)
+			}
+			// Site 1 (--allowedTools) & Site 2 (--disallowedTools):
+			for _, want := range []string{
+				"--disallowedTools mcp__my_server__secret mcp__my__srv_v2__drop WebFetch",
+				"mcp__my_server__*",
+				"mcp__srv__v2__*",
+				"mcp__my__srv_v2__*",
+				"mcp__my__srv_v2__query_one",
+				"Bash(git status)",
+			} {
+				if !strings.Contains(argvStr, want) {
+					t.Errorf("sandbox=%q argv missing %q:\n%s", sb, want, argvStr)
+				}
+			}
+			for _, forbid := range []string{"mcp__*", "mcp__my.server__", "mcp__my__srv.v2__"} {
+				if slices.Contains(plan.Argv, "mcp__*") || strings.Contains(argvStr, forbid) {
+					t.Errorf("sandbox=%q argv must not contain unnormalized/unanchored %q:\n%s", sb, forbid, argvStr)
+				}
+			}
+			if !slices.Contains(plan.Env, "MCP_TIMEOUT=1") || !slices.Contains(plan.Env, "MCP_TOOL_TIMEOUT=150000") {
+				t.Errorf("sandbox=%q unexpected LaunchPlan.Env: %v", sb, plan.Env)
+			}
+		}
+
+		// ToolPrefixKey parity holds between logical gateway policies with and without launch-only AllowedTools.
+		logicalBase := harness.ToolPolicy{
+			MCP:             harness.MCPPolicy{Mode: harness.MCPOnly, Config: "mcpgw:digest123"},
+			DisallowedTools: []string{"mcp__my.server__secret"},
+		}
+		logicalWithAllowed := logicalBase
+		logicalWithAllowed.AllowedTools = []string{"mcp__my.server__*", "mcp__my__srv.v2__*"}
+		if cl.ToolPrefixKey(logicalBase) != cl.ToolPrefixKey(logicalWithAllowed) {
+			t.Fatalf("Claude ToolPrefixKey changed on launch-only AllowedTools: %q vs %q",
+				cl.ToolPrefixKey(logicalBase), cl.ToolPrefixKey(logicalWithAllowed))
+		}
+
+		// Site 3 (ReadInit / MinToolViolations) & Site 4 (ReadStream):
+		streamPath := filepath.Join(t.TempDir(), "claude-norm.stdout")
+		lines := strings.Join([]string{
+			`{"type":"system","subtype":"init","session_id":"s-norm","mcp_servers":[{"name":"my.server","status":"connected"},{"name":"srv__v2","status":"connected"},{"name":"my__srv.v2","status":"connected"}],"tools":["Read","mcp__my_server__ping","mcp__srv__v2__status","mcp__my__srv_v2__query_one"]}`,
+			`{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"tu_dot","name":"mcp__my_server__ping","input":{"a":1}},{"type":"tool_use","id":"tu_dunder_dot","name":"mcp__my__srv_v2__query_one","input":{}}]}}`,
+			`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_dot","content":"ok"},{"type":"tool_result","tool_use_id":"tu_dunder_dot","is_error":true,"content":"denied"}]}}`,
+			`{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed"}`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(streamPath, []byte(lines), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		hi := cl.ReadInit(streamPath)
+		if viols := hi.MinToolViolations(map[string]int{"my.server": 1, "srv__v2": 1, "my__srv.v2": 1}); len(viols) != 0 {
+			t.Fatalf("ReadInit MinToolViolations = %+v, want none (MCPToolCounts=%+v)", viols, hi.MCPToolCounts)
+		}
+
+		reading := cl.ReadStream(harness.StreamReadContext{}, streamPath)
+		if len(reading.MCPCalls) != 2 {
+			t.Fatalf("ReadStream MCPCalls = %+v, want 2 calls", reading.MCPCalls)
+		}
+		wantD1, _ := form.CanonicalMCPArgsDigest(json.RawMessage(`{"a":1}`))
+		wantD2, _ := form.CanonicalMCPArgsDigest(json.RawMessage(`{}`))
+		if reading.MCPCalls[0].Server != "my.server" || reading.MCPCalls[0].Tool != "ping" || reading.MCPCalls[0].Status != "completed" || reading.MCPCalls[0].ArgsDigest != wantD1 {
+			t.Errorf("MCPCalls[0] = %+v", reading.MCPCalls[0])
+		}
+		if reading.MCPCalls[1].Server != "my__srv.v2" || reading.MCPCalls[1].Tool != "query_one" || reading.MCPCalls[1].Status != "error" || reading.MCPCalls[1].ArgsDigest != wantD2 {
+			t.Errorf("MCPCalls[1] = %+v", reading.MCPCalls[1])
+		}
+	})
+
+	t.Run("LaunchBridgeSeed normalizes DisallowedTools and emits MCP_TIMEOUT without MCP_TOOL_TIMEOUT", func(t *testing.T) {
+		seedPlan, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+			Mode:              harness.LaunchBridgeSeed,
+			ParentSession:     "parent-s1",
+			Session:           "seed-s1",
+			StateDir:          "/s",
+			MCPStartupTimeout: 2500 * time.Millisecond,
+			MCPToolTimeout:    90 * time.Second,
+			Tools: harness.ToolPolicy{
+				MCP:             harness.MCPPolicy{Mode: harness.MCPOnly, Config: mcpCfg},
+				AllowedTools:    []string{"mcp__my.server__*"},
+				DisallowedTools: []string{"mcp__my.server__secret", "mcp__my__srv.v2__drop"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("seed BuildLaunch: %v", err)
+		}
+		seedArgv := strings.Join(seedPlan.Argv, " ")
+		if !strings.Contains(seedArgv, "--disallowedTools mcp__my_server__secret mcp__my__srv_v2__drop") {
+			t.Errorf("seed argv did not normalize DisallowedTools:\n%s", seedArgv)
+		}
+		if strings.Contains(seedArgv, "mcp__my_server__*") {
+			t.Errorf("seed argv must not include AllowedTools:\n%s", seedArgv)
+		}
+		if !slices.Equal(seedPlan.Env, []string{"MCP_TIMEOUT=2500"}) {
+			t.Fatalf("seed LaunchPlan.Env = %v, want [MCP_TIMEOUT=2500] (no MCP_TOOL_TIMEOUT)", seedPlan.Env)
 		}
 	})
 }

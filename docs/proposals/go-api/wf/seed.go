@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,7 +9,9 @@ import (
 	"slices"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 )
 
 // DefaultForkMin is drive's --fork-min when the flag is not given: three
@@ -100,6 +103,8 @@ type seedLaunch struct {
 	expectedInit *harness.InitSnapshot
 	crossModel   bool
 	mcpCheck     bool
+	runDir       string
+	gwDirID      string
 	proc         HeadlessStartedData // "" Status: its start failed, and data.Detail says how
 }
 
@@ -134,6 +139,16 @@ func (e *Engine) withRunBy(run RunID, by time.Time, f func(c *cycle) error) erro
 // then is left unrecorded. An error is the engine's own, a held run lock
 // among them; the units are then started without bridge seeds.
 func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator, environ []string) ([]string, error) {
+	return e.seedShared(context.Background(), run, claims, min, co, environ)
+}
+
+func (e *Engine) seedShared(ctx context.Context, run RunID, claims []string, min int, co Coordinator, environ []string) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if min <= 0 || len(claims) < min {
 		return nil, nil
 	}
@@ -142,6 +157,15 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 		wait = w
 	}
 	from := time.Now()
+	if dl, ok := ctx.Deadline(); ok {
+		rem := dl.Sub(from)
+		if rem <= 0 {
+			return nil, ctx.Err()
+		}
+		if rem < wait {
+			wait = rem
+		}
+	}
 	// No seed is reserved or started after startBy: one started later
 	// would have no time for its turn.
 	by, turnBy, startBy := from.Add(wait), from.Add(wait*3/4), from.Add(wait/4)
@@ -174,14 +198,37 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 		if drainWait > headlessExitDrainBound {
 			drainWait = headlessExitDrainBound
 		}
-		e.drainHeadlessUnits(run, pendingUp, drainWait, false)
+		e.drainHeadlessUnitsCtx(ctx, run, pendingUp, drainWait, false)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	var launches []*seedLaunch
 	p := e.headlessProcess()
+	revokeLaunchGW := func(l *seedLaunch, reason string, exited bool) {
+		if l.data.LaunchID != "" && e.opts.MCPGateway != nil {
+			_ = e.opts.MCPGateway.RevokeLaunch(withGatewayRunID(ctx, string(run)), l.data.LaunchID, reason)
+			e.markGatewayLaunchRevoked(l.data.LaunchID)
+		}
+		if l.gwDirID != "" {
+			cleanupGatewayLaunchFiles(l.runDir, l.gwDirID, exited)
+		}
+	}
 	err := e.withRunBy(run, by, func(c *cycle) error {
-		runDir := c.e.opts.RunDir
-		if c.st.ended || c.st.paused || runDir == nil || runDir(c.run) == "" || p.Sandboxed() != "" || c.headless().problem() != nil {
+		c.runCtx = ctx
+		c.requireLiveGateway = true
+		rDir := c.gatewayRunDir()
+		if c.st.ended || c.st.paused || rDir == "" || p.Sandboxed() != "" || c.headless().problem() != nil {
 			return nil
+		}
+		if err := c.checkGatewayBinding(true); err != nil {
+			return err
+		}
+		gwActive := c.gatewayActive()
+		if gwActive {
+			if err := c.ensureGatewayRunOpen(ctx); err != nil {
+				return err
+			}
 		}
 		type group struct {
 			n      int
@@ -209,6 +256,9 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 		var groups []*group
 		seen := map[string]bool{}
 		for _, claim := range claims {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if !time.Now().Before(startBy) {
 				return nil // each unit's login check and render take time
 			}
@@ -222,6 +272,14 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			d := c.dispatchForOffer(in, u, claim)
 			if fork == nil || hl == nil {
 				continue
+			}
+			if gwActive {
+				if err := checkGatewayHarnessCapabilities(c.headless(), target, hl); err != nil {
+					if c.gatewayRequired() {
+						return err
+					}
+					continue
+				}
 			}
 			if d.Model != "" && validateModelName(d.Model) != "" {
 				continue
@@ -238,7 +296,30 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			if err != nil {
 				continue
 			}
-			toolSig := toolPolicyPrefixKey(eff, hl)
+			logicalEff := eff
+			if gwActive && eff.MCP.Mode != MCPModeNone {
+				gw := c.e.opts.MCPGateway
+				if gw == nil {
+					if c.gatewayRequired() {
+						return fmt.Errorf("%w: seed: run %s has no active MCP gateway client", ErrGatewayBindingChanged, c.run)
+					}
+					continue
+				}
+				gwFilter := mcpgw.ToolFilter{
+					AllowedTools:    slices.Clone(eff.AllowedTools),
+					DisallowedTools: slices.Clone(eff.DisallowedTools),
+				}
+				previewMeta := c.buildGatewayLaunchMeta(in, u, "", claim, target, d.Model, true, true, false, false, d.Writable, nil)
+				previewDigest, previewServers, err := gw.PreviewCatalog(c.gatewayCtx(ctx), previewMeta, gwFilter)
+				if err != nil {
+					if c.gatewayRequired() {
+						return fmt.Errorf("seed: preview MCP gateway catalog: %w", err)
+					}
+					continue
+				}
+				logicalEff = logicalGatewayToolPolicy(eff, previewDigest, previewServers)
+			}
+			toolSig := toolPolicyPrefixKey(logicalEff, hl)
 			dir := c.workspace()
 			if dir == "" {
 				dir = c.e.opts.StateRoot
@@ -289,8 +370,8 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 						Workspace:       c.workspace(),
 						Program:         program,
 						Home:            home,
-						NoMCP:           eff.MCP.DisablesLoginHome(),
-						MCPConfig:       eff.MCP.ConfigPath(),
+						NoMCP:           logicalEff.MCP.DisablesLoginHome(),
+						MCPConfig:       logicalEff.MCP.ConfigPath(),
 						DisallowedTools: canon.DisallowedTools,
 						MinMCPTools:     canon.MinMCPTools,
 						ToolSig:         toolSig,
@@ -302,6 +383,9 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			}
 		}
 		for _, g := range groups {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if g.n < min {
 				continue
 			}
@@ -309,6 +393,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				break
 			}
 			l := g.first
+			l.runDir = rDir
 			l.data.Labels = g.labels
 			hl := harness.HeadlessFor(l.data.Harness)
 			l.data.Session = hl.SessionID("")
@@ -331,10 +416,90 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				seedPolicy.DisallowedTools = l.data.DisallowedTools
 				seedPolicy.MinMCPTools = l.data.MinMCPTools
 			}
-			initPol := buildInitPolicy(c.headless(), l.data.Harness, hl, seedPolicy, l.expectedInit, "fork", l.crossModel)
+			launchSeedPolicy := seedPolicy
+			var seedGWToken string
+			if gwActive {
+				if seedPolicy.MCP.Mode != MCPModeNone {
+					gwFilter := mcpgw.ToolFilter{
+						AllowedTools:    slices.Clone(seedPolicy.AllowedTools),
+						DisallowedTools: slices.Clone(seedPolicy.DisallowedTools),
+					}
+					previewMeta := c.buildGatewayLaunchMeta(nil, nil, "", "", l.data.Harness, l.data.Model, true, true, false, false, false, l.data.Labels)
+					previewDigest, previewServers, err := c.e.opts.MCPGateway.PreviewCatalog(c.gatewayCtx(ctx), previewMeta, gwFilter)
+					if err != nil {
+						if c.gatewayRequired() {
+							return fmt.Errorf("seed: preview MCP gateway launch: %w", err)
+						}
+						continue
+					}
+					gwLaunchID, proofSeed, err := mcpgw.MintCommittedLaunch(previewDigest, previewServers)
+					if err != nil {
+						if c.gatewayRequired() {
+							return fmt.Errorf("seed: mint MCP gateway launch: %w", err)
+						}
+						continue
+					}
+					l.gwDirID = gwLaunchID
+					seedMeta := c.buildGatewayLaunchMeta(nil, nil, gwLaunchID, "", l.data.Harness, l.data.Model, true, true, false, false, false, l.data.Labels)
+					seedMeta.ProofSeed = proofSeed
+					reg, err := c.e.opts.MCPGateway.RegisterLaunch(c.gatewayCtx(ctx), seedMeta, gwFilter)
+					if err != nil {
+						if c.gatewayRequired() {
+							return fmt.Errorf("seed: register MCP gateway launch: %w", err)
+						}
+						continue
+					}
+					if !mcpgw.MatchesCommittedLaunch(gwLaunchID, proofSeed, reg.CatalogDigest, reg.Servers) {
+						nextDigest, nextServers := reg.CatalogDigest, slices.Clone(reg.Servers)
+						_ = c.e.opts.MCPGateway.RevokeLaunch(c.gatewayCtx(ctx), gwLaunchID, "rebind seed committed launch digest")
+						c.e.markGatewayLaunchRevoked(gwLaunchID)
+						gwLaunchID, proofSeed, err = mcpgw.MintCommittedLaunch(nextDigest, nextServers)
+						if err != nil {
+							if c.gatewayRequired() {
+								return fmt.Errorf("seed: mint rebound MCP gateway launch: %w", err)
+							}
+							continue
+						}
+						l.gwDirID = gwLaunchID
+						seedMeta = c.buildGatewayLaunchMeta(nil, nil, gwLaunchID, "", l.data.Harness, l.data.Model, true, true, false, false, false, l.data.Labels)
+						seedMeta.ProofSeed = proofSeed
+						reg, err = c.e.opts.MCPGateway.RegisterLaunch(c.gatewayCtx(ctx), seedMeta, gwFilter)
+						if err != nil {
+							if c.gatewayRequired() {
+								return fmt.Errorf("seed: register rebound MCP gateway launch: %w", err)
+							}
+							continue
+						}
+					}
+					seedGWToken = reg.Token
+					l.data.LaunchID = gwLaunchID
+					l.data.GatewayCatalogDigest = reg.CatalogDigest
+					l.data.GatewayServers = slices.Clone(reg.Servers)
+					var mcpCfgPath string
+					if len(reg.Servers) > 0 {
+						mcpCfgPath, err = writeGatewayLaunchMCPConfig(rDir, gwLaunchID, reg.Servers, reg.ServerURLs)
+						if err != nil {
+							revokeLaunchGW(&l, "failed to write seed MCP config", true)
+							if c.gatewayRequired() {
+								return fmt.Errorf("seed: write MCP gateway config: %w", err)
+							}
+							continue
+						}
+					}
+					launchSeedPolicy = launchGatewayToolPolicy(seedPolicy, mcpCfgPath, reg.Servers, true)
+					logicalSeed := logicalGatewayToolPolicy(seedPolicy, reg.CatalogDigest, reg.Servers)
+					l.data.NoMCP = logicalSeed.MCP.DisablesLoginHome()
+					l.data.MCPConfig = logicalSeed.MCP.ConfigPath()
+					l.data.ToolSig = toolPolicyPrefixKey(logicalSeed, hl)
+				} else {
+					l.gwDirID = "L" + c.e.opts.Nonce()
+					l.data.LaunchDirID = l.gwDirID
+				}
+			}
+			initPol := buildInitPolicy(c.headless(), l.data.Harness, hl, launchSeedPolicy, l.expectedInit, "fork", l.crossModel)
 			l.mcpCheck = initPol.active()
 			launchCtx := makeLaunchContext(c.headless(), l.data.Harness, hl, l.data.Program, l.env, l.dir, c.e.opts.HeadlessProcess != nil)
-			spawnReq := c.headless().applySpawnWithPolicy(l.data.Harness, seedPolicy, harness.HeadlessSpawn{
+			hsBase := harness.HeadlessSpawn{
 				Model:         l.data.Model,
 				Effort:        l.data.Effort,
 				Session:       l.data.Session,
@@ -343,10 +508,24 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				WF:            c.e.opts.Binary,
 				Mode:          harness.LaunchBridgeSeed,
 				ParentSession: l.data.ForkOf,
-			})
+				TraceDir:      mcpGatewayTraceDir(rDir),
+			}
+			if gwActive {
+				hsBase.LaunchDir = mcpGatewayLaunchDir(rDir, l.gwDirID)
+				hsBase.MCPToolTimeout = c.gatewayToolTimeout()
+				hsBase.MCPStartupTimeout = c.gatewayStartupTimeout()
+			}
+			spawnReq := c.headless().applySpawnWithPolicy(l.data.Harness, launchSeedPolicy, hsBase)
 			spawnReq.Sandbox = l.data.Sandbox
 			plan, err := headlessLaunch(c.headless(), l.data.Harness, hl, launchCtx, spawnReq, c.run, "")
+			if err == nil && gwActive {
+				err = checkGatewayPlanUnsupported(l.data.Harness, plan.Unsupported)
+			}
 			if err != nil {
+				revokeLaunchGW(&l, "seed launch preflight failed", true)
+				if c.gatewayRequired() {
+					return err
+				}
 				continue
 			}
 			if plan.NoInitEvent {
@@ -356,17 +535,18 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			argv := plan.Argv
 			argv[0] = l.data.Program
 			l.data.Argv = boundHeadlessArgv(argv)
-			sharedDir := filepath.Join(runDir(c.run), "prompt", "shared")
+			sharedDir := filepath.Join(rDir, "prompt", "shared")
 			base := filepath.Join(sharedDir, "seed-"+stem)
 			l.data.Out, l.data.ErrLog = base+".stdout", base+".stderr"
 			l.data.Reserved = true
 			if err := c.emitAs("", "", 0, JournalHeadlessSeeded, 0, l.data); err != nil {
+				revokeLaunchGW(&l, "journal seed reservation failed", true)
 				return err
 			}
 			// Started under the lock that reserved it: nothing stops the
 			// run between the two.
 			launches = append(launches, &l)
-			err = makeChildLogDir(runDir(c.run), sharedDir)
+			err = makeChildLogDir(rDir, sharedDir)
 			var stdin string
 			if err == nil {
 				stdin = l.fork.Bridge().Prompt()
@@ -395,13 +575,19 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 				_ = os.Remove(headlessDriverPath(base + ".status"))
 			}
 			if err != nil {
+				revokeLaunchGW(&l, "seed file preparation failed", true)
 				l.data.Detail = err.Error()
 				continue
 			}
 			seedProc := e.headlessProcessForLaunch(initPol.Harness, policyPath, driverPath)
-			launchEnv := mergeLaunchEnv(l.env, plan.Env)
+			seedPlanEnv := plan.Env
+			if seedGWToken != "" {
+				seedPlanEnv = form.BindMCPGatewayTokenEnv(seedPlanEnv, MCPGatewayLaunchTokenVar, seedGWToken)
+			}
+			launchEnv := mergeLaunchEnv(l.env, seedPlanEnv)
 			pid, start, err := seedProc.Start(argv, launchEnv, l.dir, base+".brief", l.data.Out, l.data.ErrLog, base+".status")
 			if err != nil {
+				revokeLaunchGW(&l, "seed process start failed", true)
 				l.data.Detail = fmt.Sprintf("start %s: %v", argv[0], err)
 				continue
 			}
@@ -427,6 +613,7 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			if l.proc.Status != "" {
 				_ = p.Stop(l.proc)
 			}
+			revokeLaunchGW(l, "seed cycle aborted", l.proc.Status == "" || p.State(l.proc) == HeadlessExited)
 		}
 		return nil, err
 	}
@@ -445,18 +632,36 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 	if drainLimit.Before(turnLimit) {
 		turnLimit = drainLimit
 	}
-	sleepUntil := func(deadline time.Time) {
+	sleepUntil := func(deadline time.Time) bool {
 		d := headlessPoll / 4
 		if rem := time.Until(deadline); rem < d {
 			d = rem
 		}
-		if d > 0 {
-			time.Sleep(d)
+		if d <= 0 {
+			return ctx.Err() == nil
+		}
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			return ctx.Err() == nil
+		case <-ctx.Done():
+			return false
 		}
 	}
 	stopped := make([]bool, len(launches))
 	anyTimedOut := false
 	for {
+		if ctx.Err() != nil {
+			for i, l := range launches {
+				if l.proc.Status != "" && p.State(l.proc) != HeadlessExited && !stopped[i] {
+					_ = p.Stop(l.proc)
+					stopped[i] = true
+				}
+				revokeLaunchGW(l, "seed cancelled", l.proc.Status == "" || p.State(l.proc) == HeadlessExited)
+			}
+			return nil, ctx.Err()
+		}
 		running := false
 		for i, l := range launches {
 			if l.proc.Status == "" {
@@ -495,7 +700,9 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			}
 			break
 		}
-		sleepUntil(turnLimit)
+		if !sleepUntil(turnLimit) {
+			continue
+		}
 	}
 	if anyTimedOut {
 		stopWait := wait / 8
@@ -514,19 +721,32 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 					break
 				}
 			}
-			if !draining || !time.Now().Before(stopBy) {
+			if !draining || !time.Now().Before(stopBy) || ctx.Err() != nil {
 				break
 			}
-			sleepUntil(stopBy)
+			if !sleepUntil(stopBy) {
+				break
+			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		for _, l := range launches {
+			if l.proc.Status != "" && p.State(l.proc) != HeadlessExited {
+				_ = p.Stop(l.proc)
+			}
+			revokeLaunchGW(l, "seed cancelled", l.proc.Status == "" || p.State(l.proc) == HeadlessExited)
+		}
+		return nil, err
 	}
 	for _, l := range launches {
 		l.data.Reserved = false
+		exited := l.proc.Status == "" || p.State(l.proc) == HeadlessExited
+		revokeLaunchGW(l, "seed completed", exited)
 		if l.proc.Status == "" {
 			continue
 		}
 		timedOut := l.data.Detail != ""
-		if p.State(l.proc) == HeadlessExited {
+		if exited {
 			allowDisk := !e.recordedReplay && (e.opts.HeadlessProcess == nil || l.data.Home != "")
 			var envFn harness.Env
 			if len(l.env) > 0 {
@@ -592,12 +812,21 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 						}
 					}
 				}
+				if l.data.OK && len(l.data.GatewayServers) > 0 {
+					if invErr := verifyOfflineGatewayInventory(l.runDir, string(run), l.data.LaunchID, l.data.GatewayCatalogDigest, l.data.GatewayServers); invErr != nil {
+						l.data.OK = false
+						l.data.Detail = invErr.Error()
+					}
+				}
 			}
 		}
 	}
 	var ready []string
 	err = ErrRunLocked
 	for errors.Is(err, ErrRunLocked) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		// One hold records every end. Under a lock that does not wait, it
 		// is asked for again until the call's time is up.
 		err = e.withRunBy(run, by, func(c *cycle) error {
@@ -612,7 +841,9 @@ func (e *Engine) SeedShared(run RunID, claims []string, min int, co Coordinator,
 			break
 		}
 		if err != nil {
-			sleepUntil(by)
+			if !sleepUntil(by) {
+				return nil, ctx.Err()
+			}
 		}
 	}
 	if err != nil {

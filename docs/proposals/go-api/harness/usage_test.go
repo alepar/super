@@ -590,10 +590,10 @@ func TestReadUsageAndHeadlessReadingComparable(t *testing.T) {
 		t.Fatalf("ReadUsage(cyclic) = (%+v, %v), want (zero, false)", u, ok)
 	}
 
-	// HeadlessReading embeds Usage and stays comparable via ==.
+	// HeadlessReading embeds Usage and compares cleanly via HeadlessReading.Equal.
 	r1 := HeadlessReading{End: HeadlessEndTurn, Tokens: 15, Usage: got}
 	r2 := HeadlessReading{End: HeadlessEndTurn, Tokens: 15, Usage: got}
-	if r1 != r2 {
+	if !r1.Equal(r2) {
 		t.Fatalf("HeadlessReading equality broken: %+v != %+v", r1, r2)
 	}
 

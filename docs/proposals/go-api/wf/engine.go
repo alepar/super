@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/foldcheck"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 	"io"
@@ -35,7 +37,25 @@ var (
 	ErrRejected = errors.New("rejected")
 	// ErrNotSupported: the operation belongs to a later part of the engine.
 	ErrNotSupported = errors.New("not yet supported")
+	// ErrGatewayBindingChanged: the run's recorded MCP gateway policy or binding
+	// digest differs from the opening Engine's configuration, or a gateway-required
+	// run was opened without an active gateway. Wraps ErrRejected.
+	ErrGatewayBindingChanged = fmt.Errorf("%w: MCP gateway binding changed", ErrRejected)
 )
+
+// MCPGatewayRunConfig configures run-level MCP gateway interception policy,
+// opaque resolver binding metadata, and client-side MCP timeouts.
+type MCPGatewayRunConfig struct {
+	Required        bool            `json:"required,omitempty"`
+	Binding         json.RawMessage `json:"binding,omitempty"`
+	ExplicitDisable bool            `json:"explicitDisable,omitempty"`
+	ToolTimeout     time.Duration   `json:"toolTimeout,omitempty"`
+	StartupTimeout  time.Duration   `json:"startupTimeout,omitempty"`
+
+	inheritJournalPolicy bool
+	explicitRequiredSet  bool
+	explicitBindingSet   bool
+}
 
 // EngineOptions configures NewEngine.
 type EngineOptions struct {
@@ -192,6 +212,17 @@ type EngineOptions struct {
 	// provenance.
 	manufactured *ManufacturedData
 	Delegations  map[string]string
+	// MCPGateway attaches a live in-process or external HTTP MCP gateway client.
+	MCPGateway GatewayClient
+	// MCPGatewayConfig configures run-level MCP gateway policy, binding, and timeouts.
+	MCPGatewayConfig *MCPGatewayRunConfig
+	// ParentLink records opaque linkage metadata on newly created runs.
+	ParentLink *mcpgw.RunLink
+	// Tags records opaque caller-supplied key-value metadata on newly created runs.
+	Tags map[string]string
+	// MaxSubmissionRefusals overrides the default per-attempt open refusal cap
+	// for states that do not explicitly configure RetryPolicy.MaxRefusals.
+	MaxSubmissionRefusals int
 	// deferPostSubmit keeps child CLI `wf done` from running post-submission
 	// external effects, world snapshots, or downstream states (Compute, Command,
 	// Map joins); those run in the coordinator's next cycle.
@@ -235,20 +266,42 @@ type Engine struct {
 	reg  *Adapters
 	opts EngineOptions
 
-	mu               sync.Mutex
-	defs             map[string]*Def
-	depthCache       map[*Def]*defDepths         // handOutOrder's critical depths, computed once per Def
-	searchedAt       map[string]time.Time        // resolveChildren: when each transcript root and session was last searched
-	searchedEndedAt  map[string]endedSearchStamp // harvestEndedNativeUsage: last seq and time each root/session was searched
-	stores           map[string]*snapshotStore   // checkStoreSnapshot: each store's validated checkpoints
-	verbChecked      map[string]bool             // ChildVerbCheck: the checks that passed in this process
-	endChecked       map[string]time.Time        // loseEndedChildren: each transcript's mtime when last read for its end marker
-	endPending       map[string]endPend          // loseEndedChildren: the transcripts that read EndIfSettled, by path
-	activityCache    map[string]activityEntry    // livenessOf: cached TurnActivity by (path, mtime, size)
-	originWorkspaces map[RunID]string            // on-disk origin workspace per loaded run
+	mu                sync.Mutex
+	defs              map[string]*Def
+	depthCache        map[*Def]*defDepths         // handOutOrder's critical depths, computed once per Def
+	searchedAt        map[string]time.Time        // resolveChildren: when each transcript root and session was last searched
+	searchedEndedAt   map[string]endedSearchStamp // harvestEndedNativeUsage: last seq and time each root/session was searched
+	stores            map[string]*snapshotStore   // checkStoreSnapshot: each store's validated checkpoints
+	verbChecked       map[string]bool             // ChildVerbCheck: the checks that passed in this process
+	endChecked        map[string]time.Time        // loseEndedChildren: each transcript's mtime when last read for its end marker
+	endPending        map[string]endPend          // loseEndedChildren: the transcripts that read EndIfSettled, by path
+	activityCache     map[string]activityEntry    // livenessOf: cached TurnActivity by (path, mtime, size)
+	originWorkspaces  map[RunID]string            // on-disk origin workspace per loaded run
+	revokedGWLaunches map[string]bool             // gateway launch IDs already revoked on this Engine
 
 	// afterAppend, when set by a test, sees every record the cycle appends.
 	afterAppend func(c *cycle, rec JournalRecord)
+}
+
+func (e *Engine) isGatewayLaunchRevoked(launchID string) bool {
+	if e == nil || launchID == "" {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.revokedGWLaunches[launchID]
+}
+
+func (e *Engine) markGatewayLaunchRevoked(launchID string) {
+	if e == nil || launchID == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.revokedGWLaunches == nil {
+		e.revokedGWLaunches = map[string]bool{}
+	}
+	e.revokedGWLaunches[launchID] = true
 }
 
 // endPend is a transcript that read EndIfSettled: the mtime it was read at and
@@ -384,8 +437,11 @@ func (c *cycle) modelCheckOpts() modelCheckOpts {
 
 // cycle is one locked read-fold-append pass over a run.
 type cycle struct {
-	coordinatorNext bool
-	turnWaitingMaps map[string]int64
+	runCtx             context.Context
+	exemptLiveGateway  bool
+	requireLiveGateway bool
+	coordinatorNext    bool
+	turnWaitingMaps    map[string]int64
 	// forkRoots caches forkSources: the source roots of the forks in this
 	// run's history.
 	forkRoots *[]ForkSource
@@ -1321,6 +1377,14 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 			return "", nil, err
 		}
 		c := &cycle{e: e, run: id, loadedRecs: recs, firstRec: recs[0], lastSeq: recs[len(recs)-1].Seq, defHash: foldedDefHash(def, st), st: st, allDirty: e.isSQLiteRun(id)}
+		if err := c.checkGatewayBinding(e.opts.MCPGateway != nil); err != nil {
+			return "", nil, err
+		}
+		if e.opts.MCPGateway != nil && !e.recordedReplay {
+			if err := c.ensureGatewayRunOpen(context.Background()); err != nil {
+				return "", nil, err
+			}
+		}
 		if err := c.migrate(d); err != nil {
 			_ = c.flushCache(err)
 			return "", nil, err
@@ -1498,6 +1562,77 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		}
 	}
 	c := &cycle{e: e, run: id, defHash: startHash, st: &runState{def: d, hash: startHash, insts: map[string]*instance{}}}
+	var (
+		mcpGatewayJournal *MCPGatewayJournalConfig
+		parentLink        *mcpgw.RunLink
+		tags              map[string]string
+	)
+	if e.recordedReplay && e.replayStarted != nil {
+		if e.replayStarted.MCPGateway != nil {
+			cp := *e.replayStarted.MCPGateway
+			cp.Binding = slices.Clone(e.replayStarted.MCPGateway.Binding)
+			mcpGatewayJournal = &cp
+		}
+		parentLink = e.replayStarted.ParentLink.Clone()
+		tags = maps.Clone(e.replayStarted.Tags)
+	} else {
+		parentLink = e.opts.ParentLink.Clone()
+		tags = maps.Clone(e.opts.Tags)
+		if pred != nil {
+			if parentLink == nil {
+				parentLink = pred.ParentLink.Clone()
+			}
+			if len(tags) == 0 && len(pred.Tags) > 0 {
+				tags = maps.Clone(pred.Tags)
+			}
+		}
+		gwCfg := e.opts.MCPGatewayConfig
+		if (gwCfg != nil && !gwCfg.ExplicitDisable) || e.opts.MCPGateway != nil || (pred != nil && pred.MCPGateway != nil && (gwCfg == nil || !gwCfg.ExplicitDisable)) {
+			req := gwCfg != nil && gwCfg.Required
+			var rawBinding json.RawMessage
+			if gwCfg != nil && (!gwCfg.inheritJournalPolicy || gwCfg.explicitBindingSet || !isNullOrWhitespaceBinding(gwCfg.Binding)) {
+				rawBinding = gwCfg.Binding
+			} else if pred != nil && pred.MCPGateway != nil {
+				rawBinding = pred.MCPGateway.Binding
+			}
+			if pred != nil && pred.MCPGateway != nil && (gwCfg == nil || (gwCfg.inheritJournalPolicy && !gwCfg.explicitRequiredSet)) {
+				req = pred.MCPGateway.Required
+			}
+			canonBinding, cerr := canonicalGatewayBindingBytes(rawBinding)
+			if cerr != nil {
+				return "", nil, fmt.Errorf("%w: invalid MCP gateway binding: %v", ErrRejected, cerr)
+			}
+			digest, derr := ComputeGatewayBindingDigest(req, canonBinding)
+			if derr != nil {
+				return "", nil, fmt.Errorf("%w: invalid MCP gateway binding: %v", ErrRejected, derr)
+			}
+			if e.opts.MCPGateway != nil {
+				openRef := mcpgw.RunRef{
+					RunID:      string(id),
+					DefName:    d.name,
+					Workspace:  workspace,
+					StateDir:   e.opts.StateRoot,
+					RunDir:     runDir,
+					Required:   req,
+					Binding:    canonBinding,
+					ParentLink: parentLink.Clone(),
+					Tags:       maps.Clone(tags),
+				}
+				openDigest, oerr := e.opts.MCPGateway.OpenRun(withGatewayRunID(context.Background(), string(id)), openRef)
+				if oerr != nil {
+					return "", nil, oerr
+				}
+				if openDigest != "" {
+					digest = openDigest
+				}
+			}
+			mcpGatewayJournal = &MCPGatewayJournalConfig{
+				Required:      req,
+				Binding:       canonBinding,
+				BindingDigest: digest,
+			}
+		}
+	}
 	build := currentBuild()
 	err = c.emitAs("", "", 0, JournalRunStarted, 0, RunStartedData{
 		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, HaltBeforeLaunch: haltBeforeLaunch, Snapshots: snapshots, NoEscalateRetries: noEscalateRetries, NoForkRetries: noForkRetries, Def: d.name, Version: d.version, Profile: profile, Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
@@ -1506,6 +1641,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		Workspace: workspace, ModelMap: modelMap, LabelRules: slices.Clone(labelRules), Models: nilIfEmpty(models), Efforts: nilIfEmpty(efforts), ChildModels: childModels, Headless: headlessCfg, Budget: e.opts.RunBudget,
 		Delegations: nilIfEmpty(delegations), Predecessor: predID, Given: given(e.opts.GivenParams, params),
 		Detach: e.detachFact(), Shape: defShape(d), StateIDs: stateIDs(d, roots), Manufactured: e.opts.manufactured, Build: &build,
+		MCPGateway: mcpGatewayJournal, ParentLink: parentLink, Tags: tags,
 	})
 	if err != nil {
 		return "", nil, err
@@ -1680,6 +1816,10 @@ func deriveRunID(d *Def, params map[string]string, explicit RunID, nonce func() 
 func (e *Engine) Next(run RunID, child string) ([]Instruction, error) {
 	var out []Instruction
 	err := e.withCoordinatorNext(run, Coordinator{}, func(c *cycle) error {
+		c.requireLiveGateway = true
+		if err := c.checkGatewayBinding(!c.st.ended); err != nil {
+			return err
+		}
 		// Asking for work re-reads a Requery Map's source, as HandOut does: a
 		// task its blocker's close made ready is offered now (item 96). A next
 		// for one child's units asks for no new work.
@@ -1699,6 +1839,7 @@ func (e *Engine) Next(run RunID, child string) ([]Instruction, error) {
 			return nil
 		}
 		if c.st.ended {
+			c.closeGatewayRun(c.ctxOrBg())
 			out = []Instruction{c.endedInstruction()}
 			return nil
 		}
@@ -2124,6 +2265,15 @@ func (e *Engine) Submit(run RunID, s Submission) (SubmitResult, error) {
 	}
 	var res SubmitResult
 	err := e.withRun(run, func(c *cycle) error {
+		in := c.st.insts[s.Child]
+		if in != nil && s.Child == "" {
+			in = c.byToken(s.Token, in)
+		}
+		if in != nil && in.Unit != nil && in.Phase == phaseIssued && in.Token == s.Token {
+			if err := c.checkOfflineGatewayInventoryBeforeSubmit(in, in.Unit, "submit"); err != nil {
+				return err
+			}
+		}
 		var err error
 		res, err = c.submit(s)
 		return err
@@ -2488,6 +2638,9 @@ func (c *cycle) driveOnce() error {
 	if err := c.applyRecoveryAnswers(); err != nil {
 		return err
 	}
+	if err := c.reconcileGateway(c.ctxOrBg()); err != nil {
+		return err
+	}
 	if err := c.loseEndedChildren(); err != nil {
 		return err
 	}
@@ -2513,8 +2666,8 @@ func (c *cycle) driveOnce() error {
 		progressed := false
 		for _, id := range slices.Clone(c.st.order) {
 			in := c.st.insts[id]
-			if in.Settled {
-				continue // a settled child never runs again
+			if in.Settled || c.instHasDrainingRetiredNeedStop(id) {
+				continue // a settled child or one draining a retired unstopped launch waits
 			}
 			before, instances := c.lastSeq, len(c.st.order)
 			var err error

@@ -122,8 +122,13 @@ func assertFileSubmissionText(t *testing.T, where, text, outPath string) {
 	if !strings.Contains(text, outPath) {
 		t.Errorf("%s missing allocated output path %q:\n%s", where, outPath, text)
 	}
-	if !strings.Contains(text, "validate") {
-		t.Errorf("%s missing validate instruction:\n%s", where, text)
+	if !strings.Contains(text, "validates the file, keeps your attempt open on exit 5") {
+		t.Errorf("%s missing open-attempt done validation instruction:\n%s", where, text)
+	}
+	for _, legacy := range []string{"First run it with validate in place of done", "refused done spends your attempt", "A refused done spends your attempt", "Check your result first"} {
+		if strings.Contains(text, legacy) {
+			t.Errorf("%s unexpectedly contains legacy validate/spend instruction %q:\n%s", where, legacy, text)
+		}
 	}
 }
 
@@ -495,13 +500,13 @@ func TestReadOnlyClaudeHeadlessPagedPromptsNoDuplicateSpills(t *testing.T) {
 		t.Fatalf("claude packet.Files = %+v (len %d), want 1 spill file", pktClaude.Files, len(pktClaude.Files))
 	}
 
-	// 2. Claude pages advertise file-based validate/done and never --stdin or <<'EOF'; Codex pages keep --stdin <<'EOF'.
+	// 2. Claude pages advertise open-attempt file-based done (no mandatory validate loop) and never --stdin or <<'EOF'; Codex pages keep --stdin <<'EOF'.
 	joinedClaude := strings.Join(pagesClaude, "\n")
 	if strings.Contains(joinedClaude, "--stdin") || strings.Contains(joinedClaude, "<<'EOF'") {
 		t.Fatalf("paged non-writable claude pages contain --stdin or <<'EOF':\n%s", joinedClaude)
 	}
-	if !strings.Contains(joinedClaude, "validate") {
-		t.Fatalf("paged non-writable claude pages lack validate command:\n%s", joinedClaude)
+	if !strings.Contains(joinedClaude, "validates the file, keeps your attempt open on exit 5") || strings.Contains(joinedClaude, "Check your result first") {
+		t.Fatalf("paged non-writable claude pages lack open-attempt done guidance:\n%s", joinedClaude)
 	}
 	joinedCodex := strings.Join(pagesCodex, "\n")
 	assertStdinSubmissionText(t, "paged codex pages", joinedCodex)

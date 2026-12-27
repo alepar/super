@@ -211,6 +211,9 @@ func edgeText(s StateView, e EdgeView) string {
 		if s.Retry.NoForkRetry {
 			ann += ", no-fork-retry"
 		}
+		if s.Retry.MaxRefusals > 0 {
+			ann += fmt.Sprintf(", max-refusals=%d", s.Retry.MaxRefusals)
+		}
 		t += " [" + ann + "]"
 	case e.Fallback == "stalled":
 		t += " [stalled]"

@@ -592,6 +592,42 @@ func (c *cycle) attachCallerAgent(in *instance, u *unit, caller harness.Caller) 
 	})
 }
 
+func (c *cycle) checkOfflineGatewayInventoryBeforeSubmit(in *instance, u *unit, verb string) error {
+	if c == nil || c.dry || c.e == nil || c.e.recordedReplay || in == nil || u == nil {
+		return nil
+	}
+	hs := headlessOf(u)
+	if hs == nil || hs.LaunchID == "" || len(hs.GatewayServers) == 0 {
+		return nil
+	}
+	invErr := verifyOfflineGatewayInventory(c.gatewayRunDir(), string(c.run), hs.LaunchID, hs.GatewayCatalogDigest, hs.GatewayServers)
+	if invErr == nil {
+		return nil
+	}
+	if in.Settled {
+		if err := c.emit(in, JournalDegraded, 0, DegradedData{
+			Unit:   u.Name,
+			Kind:   DegradedMCPFailed,
+			Cause:  invErr.Error(),
+			Action: "late vote rejected; withdrawn",
+		}); err != nil {
+			return err
+		}
+		if err := c.emit(in, JournalWithdrawn, 0, WithdrawnData{
+			Name:      u.Name,
+			Reason:    LostCauseGatewayInventory,
+			UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, captureRetired, false),
+		}); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: %s: %v", ErrRejected, verb, invErr)
+	}
+	if err := c.loseNotedNoKill(in, DegradedMCPFailed, invErr.Error(), LostCauseGatewayInventory); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: %s: %v", ErrRejected, verb, invErr)
+}
+
 // Done implements Executor.
 func (e *Engine) Done(run RunID, name string, s Submission) (SubmitResult, error) {
 	return e.DoneEscalated(run, name, s, nil)
@@ -606,19 +642,37 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 	}
 	// Refusals are checked on a dry cycle first, so the drive's transcript
 	// resolution is not journaled for a call that is refused (wf-checker's
-	// protocol probe on J).
+	// protocol probe on J). Also capture any gateway launch descriptor so the
+	// incremental receipt inventory index can warm outside the run lock.
+	var (
+		prewarmRunDir  string
+		prewarmLaunch  string
+		prewarmDigest  string
+		prewarmServers []string
+	)
 	if err := e.withDryRun(run, func(c *cycle) error {
 		if err := c.childClaimCheck(name, e.opts.childClaim, e.opts.caller); err != nil {
 			return err
 		}
-		in, _, err := c.settling("done", name)
+		in, u, err := c.settling("done", name)
 		if err != nil {
 			return err
+		}
+		if !e.recordedReplay && u != nil {
+			if hs := headlessOf(u); hs != nil && hs.LaunchID != "" && len(hs.GatewayServers) > 0 {
+				prewarmRunDir = c.gatewayRunDir()
+				prewarmLaunch = hs.LaunchID
+				prewarmDigest = hs.GatewayCatalogDigest
+				prewarmServers = slices.Clone(hs.GatewayServers)
+			}
 		}
 		s = unfencedFor(in.node(), s)
 		return c.unitResultPaths(name, s.Output)
 	}); err != nil {
 		return SubmitResult{}, e.childClaimError(run, "done", err)
+	}
+	if prewarmRunDir != "" && prewarmLaunch != "" && len(prewarmServers) > 0 {
+		_ = verifyOfflineGatewayInventory(prewarmRunDir, string(run), prewarmLaunch, prewarmDigest, prewarmServers)
 	}
 	var res SubmitResult
 	err := e.withRun(run, func(c *cycle) error {
@@ -630,6 +684,9 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 			return err
 		}
 		if err := c.unitResultPaths(name, s.Output); err != nil {
+			return err
+		}
+		if err := c.checkOfflineGatewayInventoryBeforeSubmit(in, u, "done"); err != nil {
 			return err
 		}
 		if in.Settled {
@@ -726,14 +783,15 @@ const missingOutputFP = "missing-output"
 var errOutputMissing = errors.New("no output file")
 
 // refuseMissingOutput is done on a claimed unit whose allocated output file
-// does not exist. The first one of an attempt is errOutputMissing naming
-// path: a submission_refused is journaled and the attempt stays open. A
-// second one on the same attempt is a validation refusal through
-// cycle.refuse, like a malformed output: it spends the attempt, so a child
-// that keeps running done without writing its output takes the state's retry
-// and no-progress routes whatever else it does. Nothing is read: path is
-// only named in the reason. A token that no longer names the open attempt is
-// rejected as any done's is.
+// does not exist. When the attempt's refusal cap (effectiveMaxRefusals) still
+// permits an open refusal and the previous refusal was not also missingOutputFP,
+// errOutputMissing naming path is returned with a submission_refused journaled
+// and the attempt left open. A second consecutive missing-output done on the
+// same attempt, or reaching the refusal cap, spends the attempt through
+// cycle.refuse so a child that keeps running done without writing its output
+// takes the state's retry and no-progress routes whatever else it does.
+// Nothing is read: path is only named in the reason. A token that no longer
+// names the open attempt is rejected as any done's is.
 func (e *Engine) refuseMissingOutput(run RunID, name, path string, escalated []DegradedData) (SubmitResult, error) {
 	var res SubmitResult
 	err := e.withRun(run, func(c *cycle) error {
@@ -755,7 +813,8 @@ func (e *Engine) refuseMissingOutput(run RunID, name, path string, escalated []D
 			return c.reject(in, tok, reason, &res)
 		}
 		reasons := []string{"no output file at " + path}
-		if in.Refusals > 0 && in.RefusalFP == missingOutputFP {
+		cap := effectiveMaxRefusals(in.node(), c.e.opts)
+		if in.Refusals+1 >= cap || (in.Refusals > 0 && in.RefusalFP == missingOutputFP) {
 			c.searchNow = true
 			if err := c.resolveChildren(); err != nil {
 				return err
@@ -769,7 +828,7 @@ func (e *Engine) refuseMissingOutput(run RunID, name, path string, escalated []D
 			}
 			return c.drive()
 		}
-		if err := c.emit(in, JournalSubmissionRefused, Refused, SubmissionRefusedData{Token: tok, Reasons: reasons, Left: 1, Fingerprint: missingOutputFP}); err != nil {
+		if err := c.emit(in, JournalSubmissionRefused, Refused, SubmissionRefusedData{Token: tok, Reasons: reasons, Left: cap - (in.Refusals + 1), Fingerprint: missingOutputFP}); err != nil {
 			return err
 		}
 		return fmt.Errorf("%w at %s", errOutputMissing, path)

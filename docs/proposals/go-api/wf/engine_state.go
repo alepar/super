@@ -133,12 +133,57 @@ type runState struct {
 
 	// Usage harvesting and coordinator diff state, folded purely from journal
 	// records and round-tripped in cachedRunMeta (sqliteCacheVersion >= 2).
-	usageUnits      map[string]foldedUnitUsage
-	usageOrder      []string
-	retiredHeadless map[string]HeadlessStartedData
-	coordSpans      []coordUsageSpan
-	activeCoordSpan int
-	endedAt         time.Time
+	usageUnits            map[string]foldedUnitUsage
+	usageOrder            []string
+	retiredHeadless       map[string]HeadlessStartedData
+	retiredNeedStop       map[string]HeadlessStartedData
+	retiredNeedStopByInst map[string][]string
+	coordSpans            []coordUsageSpan
+	activeCoordSpan       int
+	endedAt               time.Time
+}
+
+func (st *runState) recordRetiredNeedStop(instID, unitName string, hs HeadlessStartedData) {
+	if unitName == "" {
+		return
+	}
+	if st.retiredNeedStop == nil {
+		st.retiredNeedStop = map[string]HeadlessStartedData{}
+	}
+	st.retiredNeedStop[unitName] = hs
+	if st.retiredNeedStopByInst == nil {
+		st.retiredNeedStopByInst = map[string][]string{}
+	}
+	if !slices.Contains(st.retiredNeedStopByInst[instID], unitName) {
+		st.retiredNeedStopByInst[instID] = append(st.retiredNeedStopByInst[instID], unitName)
+	}
+}
+
+func (st *runState) pruneRetiredNeedStop(unitName string) {
+	if unitName == "" || st.retiredNeedStop == nil {
+		return
+	}
+	delete(st.retiredNeedStop, unitName)
+	if len(st.retiredNeedStop) == 0 {
+		st.retiredNeedStop = nil
+	}
+	if st.retiredNeedStopByInst != nil {
+		for instID, names := range st.retiredNeedStopByInst {
+			idx := slices.Index(names, unitName)
+			if idx < 0 {
+				continue
+			}
+			updated := slices.Delete(slices.Clone(names), idx, idx+1)
+			if len(updated) == 0 {
+				delete(st.retiredNeedStopByInst, instID)
+			} else {
+				st.retiredNeedStopByInst[instID] = updated
+			}
+		}
+		if len(st.retiredNeedStopByInst) == 0 {
+			st.retiredNeedStopByInst = nil
+		}
+	}
 }
 
 // instance is one running copy of a definition: the run itself ("") or a Sub
@@ -1226,6 +1271,8 @@ func (st *runState) apply(r JournalRecord) error {
 		st.segment().mapGiven = d.ModelMap
 		st.segment().rulesGiven = slices.Clone(d.LabelRules)
 		st.clearUnfinalizedCoordOnRewind()
+		st.retiredNeedStop = nil
+		st.retiredNeedStopByInst = nil
 		applyRewoundOverrides(st.started, *d)
 
 	case *NoteData:

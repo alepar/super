@@ -131,6 +131,39 @@ that tree holds every declared asset; pass `--assets` to pick one.
   effects share a resource, create a lock with `d.Lock` and attach `wf.Hold` to the
   participating states (holding an edge effect's lock on its target state). See the merge
   lock in `examples/feature/def.go`.
+- **File-delivery & `--stdin` submission self-correction (`RetryPolicy.MaxRefusals`):**
+  Both `wf done --stdin` and file-delivered `wf done` validate the written JSON output and,
+  on schema, artifact, or `wf.Check`/`wf.Checkf` refusal (`exit 5`), keep the current
+  attempt open (`JournalSubmissionRefused`, `SubmissionRefusals` counter on `UnitUsageRow`)
+  with actionable refusal reasons so the worker fixes and re-runs `wf done` without a
+  separate mandatory `wf validate` loop (`wf validate` remains supported for dry-run checks).
+  Configure the per-attempt refusal cap with `RetryPolicy.MaxRefusals(n)`: `0` or omitted
+  uses `wf.DefaultMaxSubmissionRefusals` (`5`), `1` spends the attempt on the first refusal,
+  and `n < 0` or declaration on a non-agent state (`Compute`, `Command`, `Sub`) is rejected
+  by `Def.Lint()` (`wf.RuleAgentRetry`). `MaxRefusals` is included in `Inspect`, `Render`,
+  and `Def.Hash()`.
+- **MCP gateway registrations & programmatic isolated sub-runs (`wf.RunIsolated`):**
+  - `Registration.ResolverFactory` (`mcpgw.ResolverFactory`) and `Registration.RequireGateway`
+    bind supervised headless agent launches (`hl.Spec().Capabilities.MCPConfig.Supported()`
+    and `NoMCP.Supported()`, with no custom `--headless-cmd`) to per-launch loopback
+    Streamable HTTP MCP routes (hosted embedded by `wf.RunDriver` / `workflow drive` in
+    Mode A, or externally by `<bin> gateway serve <def>` in Mode B), while states with
+    `wf.MCPNone()` bypass gateway registration completely. `wf done` checks
+    `<runDir>/mcpgw/receipts.jsonl` offline before committing acceptance to ensure every
+    registered gateway server reached `mcpgw.InventoryVerified` at the launch's
+    `CatalogDigest`.
+  - `wf.RunIsolated[Out](ctx, wf.IsolatedRunConfig{...})` drives a typed sub-workflow (such
+    as a resolver-backed tool implementation inside `mcpgw.Resolver.Resolve`) in an isolated
+    file-backed `StateRoot` disjoint from `ParentStateRoot` and ambient `SUPER_WF_STATE_DIR`,
+    scrubbing parent workflow/harness identity and `SUPER_WF_MCP_GATEWAY_CONTROL` variables
+    (preventing recursive gateway inheritance unless `cfg.ResolverFactory` is set), handling
+    pauses via `cfg.OnPause` (`wf.ErrIsolatedPaused` when nil), decoding terminal `wf.Yield`
+    values with `wf.DecodeRunValue`, and surfacing `ParentLink` (`*mcpgw.RunLink`) and
+    `Tags` (`map[string]string`) on `UsageReport`. **Compiled-binary `Def` contract:** when
+    an isolated sub-run dispatches headless agent children (whose subprocesses execute
+    `cfg.Binary` / `os.Executable()` to run `prompt`, `done`, or `failed`), `cfg.Def` must
+    be compiled and registered in that binary's `wf.MainConfig.Defs` with matching
+    `Def.Hash()`; pure in-process `Compute`/`Command` sub-runs require no binary registration.
 
 ## Clean Go builders and seams
 
@@ -189,7 +222,7 @@ before adopting a live journal.
 | Paged delivery | Give the simulation `wftest.Cap(n)` and `wftest.PagedPrompts()` for the 3 KiB default, or use `wftest.PagedPromptsIn(env)` with a harness's own `harness.PromptEnvelope`. |
 | Headless single-shot | Give the simulation `wftest.Cap(n)` and `wftest.WithHeadless(coordinatorHarness, wftest.NewFakeHeadless())` (or `nil`) to test cross-harness single-shot spawns and inspect `tr.HeadlessLaunches()` without starting external CLIs. Use `wf prompt list` and `wf prompt render` to inspect declared templates and previews. |
 | Model class and harness simulation | Pass `wftest.WithModelClass(harness.ModelClassCompact)` (or `WithHarness("claude")` + `WithModelMap(...)` / `WithLabelRules(...)` / `WithModelMapSpec(...)`) in wave play or `Cap(n)` to test `wf.ModelClass()` prompt branches, tier resolution, and ordered `@<label>` routing deterministically without host environment dependence. |
-| Capability hints, labels & per-role policies | Confirm every state that changes the workspace declares `wf.Writable()` (read-only states omit it), attach distinct `.Labels(...)` to logical step groups (separating roles such as critic vs fixer so `profiles.toml` `@<label>` rules and `[profiles.<name>.headless.roles.<role>]` tables (`sandbox`, `mcp`, `skills`, `builtin_tools`, `allow_tool`, `disallow_tool`, `min_mcp_tools`) can target each independently), expose tunable workflow knobs via `d.Param(...)` and `wf.Options[T]`, declare `wf.Network()`, `wf.Shell()`, or `wf.Browser()` on roles that require them, scope MCP servers, built-in tools, skills, minimum MCP tool counts, and tool permissions per role with `wf.MCPNone()`, `wf.MCPOnly(path)`, `wf.MCPAdd(path)`, `wf.MCPDefault()`, `wf.BuiltinTools(...)` (keeping `"Bash"` on headless Claude steps that submit via `wf done`/`wf failed`), `wf.SkillsNone()`, `wf.SkillsDefault()`, `wf.DisableSkills(...)`, `wf.AllowedTools(...)`, `wf.DisallowedTools(...)`, `wf.RequireMCPTools(server, minCount)`, or `SpawnGraph` `NodeSpec.Tools` (tagging pure reasoning, synthesis, and judge roles `wf.MCPNone()` / `wf.SkillsNone()` so they neither pay unneeded schema token overhead nor depend on external MCP server health), add `wf.NotesFile(name)` on long-running steps that should preserve incremental scratch notes across lost-attempt retries, and keep prompt-prefix tool/skill settings aligned across siblings sharing a `ForkFrom` prefix (forked and resumed headless launches verify observed MCP server and tool parity against their parent/prior session where supported, falling back to a fresh session on fork drift). In downstream CLI test suites, isolate `XDG_CONFIG_HOME` in `TestMain` (or pass `--no-profile`) so a developer's `~/.config/super-workflow/profiles.toml` never alters deterministic test runs. |
+| Capability hints, labels & per-role policies | Confirm every state that changes the workspace declares `wf.Writable()` (read-only states omit it), attach distinct `.Labels(...)` to logical step groups (separating roles such as critic vs fixer so `profiles.toml` `@<label>` rules and `[profiles.<name>.headless.roles.<role>]` tables (`sandbox`, `mcp`, `skills`, `builtin_tools`, `allow_tool`, `disallow_tool`, `min_mcp_tools`) can target each independently), expose tunable workflow knobs via `d.Param(...)` and `wf.Options[T]`, declare `wf.Network()`, `wf.Shell()`, or `wf.Browser()` on roles that require them, scope MCP servers, built-in tools, skills, minimum MCP tool counts, and tool permissions per role with `wf.MCPNone()`, `wf.MCPOnly(path)`, `wf.MCPAdd(path)`, `wf.MCPDefault()`, `wf.BuiltinTools(...)` (keeping `"Bash"` on headless Claude steps that submit via `wf done`/`wf failed`), `wf.SkillsNone()`, `wf.SkillsDefault()`, `wf.DisableSkills(...)`, `wf.AllowedTools(...)`, `wf.DisallowedTools(...)`, `wf.RequireMCPTools(server, minCount)`, or `SpawnGraph` `NodeSpec.Tools` (tagging pure reasoning, synthesis, and judge roles `wf.MCPNone()` / `wf.SkillsNone()` so they neither pay unneeded schema token overhead nor trigger gateway registration or external MCP server health checks), add `wf.NotesFile(name)` on long-running steps that should preserve incremental scratch notes across lost-attempt retries, and keep prompt-prefix tool/skill settings aligned across siblings sharing a `ForkFrom` prefix (forked and resumed headless launches verify observed MCP server and tool parity against their parent/prior session where supported, falling back to a fresh session on fork drift). When using `Registration.ResolverFactory` / `RequireGateway` or `wf.RunIsolated`, verify fail-closed capability preflight, disjoint `StateRoot` isolation, compiled-binary `Def` registration for headless agent sub-runs, and two-state delivery telemetry (`Engine.MCPTelemetry` / `workflow mcp-report <run> [--json]` and `UsageReport` `ParentLink`, `Tags`, and interval-unioned `MCPWaitMS`). In downstream CLI test suites, isolate `XDG_CONFIG_HOME` in `TestMain` (or pass `--no-profile`) so a developer's `~/.config/super-workflow/profiles.toml` never alters deterministic test runs. |
 | Live eval | Verify that a real harness and model produce usable results, recover within bounds, and leave expected receipts; attribute failures to task, workflow, engine, or setup from the journal. |
 
 Use `wftest.Check(factory, cfg)` with a fresh simulator and world per call. Start with

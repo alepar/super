@@ -2,6 +2,8 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -32,6 +34,7 @@ import (
 	"github.com/alepar/super-workflow/docs/proposals/go-api/fsx"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/gh"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/git"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/shell"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
@@ -61,13 +64,15 @@ func main() {
 		typedexit.Definition(),
 		unavailable.Definition(),
 	}
-	regs := make([]wf.Registration, len(defs))
-	for i, d := range defs {
-		regs[i] = wf.Registration{Def: d}
+	regs := make([]wf.Registration, 0, len(defs)+1)
+	for _, d := range defs {
+		reg := wf.Registration{Def: d}
 		if d.Name() == "feature" {
-			regs[i] = feature.Registration()
+			reg = feature.Registration()
 		}
+		regs = append(regs, reg)
 	}
+	regs = append(regs, mcpgwDemoRegistration())
 	exe, err := os.Executable()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "locating the running binary: %v\n", err)
@@ -99,4 +104,66 @@ func registry() *wf.Adapters {
 		}
 	}
 	return a
+}
+
+type (
+	Probe   struct{}
+	Done    struct{}
+	Stopped struct{}
+)
+
+type mcpgwDemoOutput struct {
+	Reply string `json:"reply" description:"Echoed payload returned by the demo MCP gateway tool"`
+}
+
+type mcpgwDemoResolver struct{}
+
+func (mcpgwDemoResolver) Catalog(context.Context, mcpgw.LaunchMeta) ([]mcpgw.Server, error) {
+	return []mcpgw.Server{
+		{
+			Name:         "demo",
+			Version:      "1.0.0",
+			ReadOnlySeed: true,
+			Tools: []mcpgw.Tool{
+				{
+					Name:        "echo",
+					Description: "Echoes the supplied JSON arguments",
+					InputSchema: json.RawMessage(`{"type":"object","properties":{"message":{"type":"string"}},"additionalProperties":true}`),
+				},
+			},
+		},
+	}, nil
+}
+
+func (mcpgwDemoResolver) Resolve(_ context.Context, call mcpgw.Call) (mcpgw.Reply, error) {
+	payload := string(call.Arguments)
+	if payload == "" {
+		payload = "{}"
+	}
+	return mcpgw.Reply{
+		Content:      []mcpgw.ContentBlock{mcpgw.TextContent("echo:" + payload)},
+		Completeness: mcpgw.CompletenessComplete,
+	}, nil
+}
+
+func (mcpgwDemoResolver) Close(context.Context) error { return nil }
+
+func mcpgwDemoRegistration() wf.Registration {
+	d := wf.New("mcpgw-demo").Version(1)
+	probe := wf.NewAgent[Probe, mcpgwDemoOutput](d)
+	done := wf.NewTerminal[Done](d, wf.Success)
+	stopped := wf.NewTerminal[Stopped](d, wf.Stopped)
+	d.OnFailure(wf.Blocked, stopped)
+	probe.Spec(
+		wf.PromptText("Call mcp__demo__echo through the MCP gateway and return its reply."),
+		wf.Retry[Probe](wf.Const(1), probe.To(stopped, "probe failed")),
+	)
+	probe.Dispatch(wf.ModelTier(wf.TierLight), wf.AllowedTools("mcp__demo__echo"))
+	probe.ThenTo(done, "probe completed")
+	return wf.Registration{
+		Def: d,
+		ResolverFactory: func(context.Context, mcpgw.RunRef) (mcpgw.Resolver, error) {
+			return mcpgwDemoResolver{}, nil
+		},
+	}
 }

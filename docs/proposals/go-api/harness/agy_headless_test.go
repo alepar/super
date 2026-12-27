@@ -542,7 +542,7 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			p := stream(t, tc.lines...)
-			if got := read(p); got != tc.want {
+			if got := read(p); !got.Equal(tc.want) {
 				t.Errorf("ReadStream:\n got %+v\nwant %+v", got, tc.want)
 			}
 			wantTail := harness.HeadlessReading{
@@ -553,17 +553,17 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 				LastMessage:     tc.want.LastMessage,
 				ResponseStarted: tc.want.ResponseStarted,
 			}
-			if gotTail := readTail(p); gotTail != wantTail {
+			if gotTail := readTail(p); !gotTail.Equal(wantTail) {
 				t.Errorf("ReadTailStream:\n got %+v\nwant %+v", gotTail, wantTail)
 			}
 		})
 	}
 
 	absent := filepath.Join(t.TempDir(), "absent.stdout")
-	if got := read(absent); got != (harness.HeadlessReading{}) {
+	if got := read(absent); !got.Equal(harness.HeadlessReading{}) {
 		t.Errorf("missing ReadStream = %+v", got)
 	}
-	if got := readTail(absent); got != (harness.HeadlessReading{}) {
+	if got := readTail(absent); !got.Equal(harness.HeadlessReading{}) {
 		t.Errorf("missing ReadTailStream = %+v", got)
 	}
 
@@ -594,16 +594,16 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 		p512K := build(120)
 		p4M := build(960)
 		wantTail := harness.HeadlessReading{LastTool: `run_command {"CommandLine":"go test ./..."}`, ResponseStarted: true}
-		if got := readTail(p4M); got != wantTail {
+		if got := readTail(p4M); !got.Equal(wantTail) {
 			t.Fatalf("4MiB ReadTailStream = %+v, want %+v", got, wantTail)
 		}
 		a512 := testing.AllocsPerRun(5, func() {
-			if r := readTail(p512K); r != wantTail {
+			if r := readTail(p512K); !r.Equal(wantTail) {
 				t.Fatal(r)
 			}
 		})
 		a4M := testing.AllocsPerRun(5, func() {
-			if r := readTail(p4M); r != wantTail {
+			if r := readTail(p4M); !r.Equal(wantTail) {
 				t.Fatal(r)
 			}
 		})

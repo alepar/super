@@ -152,7 +152,8 @@ func (o agentOps[S, O]) render(c *cycle, in *instance, n *node, submit string, t
 	if err != nil || !ok {
 		return "", nil, nil, false, err
 	}
-	return prefix + "\n\n" + submissionBlockWithMode(reflect.TypeFor[O](), in.def.enums, c.workdir(in), submit, output, true), inputs, reads, true, nil
+	maxRefusals := effectiveMaxRefusals(n, c.e.opts)
+	return prefix + "\n\n" + submissionBlockWithCap(reflect.TypeFor[O](), in.def.enums, c.workdir(in), submit, output, true, maxRefusals), inputs, reads, true, nil
 }
 
 func (o agentOps[S, O]) renderBodyWithForked(c *cycle, in *instance, n *node, modelClass string, fork forkDelivery) (prefix, output string, inputs map[string]string, reads []ObservedData, ok bool, err error) {
@@ -387,7 +388,8 @@ func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit pro
 	if !ok {
 		return "", "", nil, errPromptNotRendered
 	}
-	full := prefix + "\n\n" + submissionBlockWithMode(reflect.TypeFor[O](), in.def.enums, c.workdir(in), submit.canonical, output, true)
+	maxRefusals := effectiveMaxRefusals(n, c.e.opts)
+	full := prefix + "\n\n" + submissionBlockWithCap(reflect.TypeFor[O](), in.def.enums, c.workdir(in), submit.canonical, output, true, maxRefusals)
 	deliveredPrefix := prefix
 	if fork.forked() && (bindsForked(o.a.k) || (fork.priorTurn() && isRetryOrReturn(in, n))) {
 		deliveredPrefix, _, _, _, ok, err = o.renderBodyWithForked(c, in, n, modelClass, fork)
@@ -400,7 +402,7 @@ func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit pro
 	}
 	delivered := full
 	if deliveredPrefix != prefix || submit.file {
-		delivered = deliveredPrefix + "\n\n" + submissionBlockWithMode(reflect.TypeFor[O](), in.def.enums, c.workdir(in), submit.delivered, output, !submit.file)
+		delivered = deliveredPrefix + "\n\n" + submissionBlockWithCap(reflect.TypeFor[O](), in.def.enums, c.workdir(in), submit.delivered, output, !submit.file, maxRefusals)
 	}
 	return full, delivered, inputs, nil
 }
@@ -508,9 +510,27 @@ func (c *cycle) artifactsBlock(in *instance, n *node) (string, error) {
 	return templateArtifactBlock(artifacts), nil
 }
 
+// DefaultMaxSubmissionRefusals bounds open validation refusals on a single
+// agent attempt when neither RetryPolicy.MaxRefusals nor
+// EngineOptions.MaxSubmissionRefusals sets a positive limit: refusals 1..N-1
+// keep the attempt open (JournalSubmissionRefused), and refusal N commits
+// and spends the attempt.
+const DefaultMaxSubmissionRefusals = 5
+
+func effectiveMaxRefusals(n *node, opts EngineOptions) int {
+	if r := retryOf(n); r != nil && r.maxRefusalsSet && r.maxRefusals > 0 {
+		return r.maxRefusals
+	}
+	if opts.MaxSubmissionRefusals > 0 {
+		return opts.MaxSubmissionRefusals
+	}
+	return DefaultMaxSubmissionRefusals
+}
+
 // submit takes a submission for the open attempt: journal submitted, then
-// decide it. When s.keepAttemptOpen is true (done --stdin), validation runs
-// under the same lock before journaling JournalSubmitted so a Refused outcome
+// decide it. When s.keepAttemptOpen is true (done --stdin and file-delivered
+// done), validation runs under the same lock before journaling
+// JournalSubmitted so a fixable Refused outcome under effectiveMaxRefusals
 // emits only JournalSubmissionRefused (no JournalSubmitted, JournalObserved,
 // or JournalDegraded), leaving the attempt open with no double validation.
 func (o agentOps[S, O]) submit(c *cycle, in *instance, n *node, s Submission) (SubmitResult, error) {
@@ -628,16 +648,23 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 	}
 	refuse := func(reasons []string, fp string) (SubmitResult, error) {
 		if !committed {
-			restoreObs()
-			if err := c.emit(in, JournalSubmissionRefused, Refused, SubmissionRefusedData{
-				Token:       s.Token,
-				Reasons:     reasons,
-				Left:        1,
-				Fingerprint: fp,
-			}); err != nil {
+			used := in.Refusals
+			cap := effectiveMaxRefusals(n, c.e.opts)
+			if used+1 < cap {
+				restoreObs()
+				if err := c.emit(in, JournalSubmissionRefused, Refused, SubmissionRefusedData{
+					Token:       s.Token,
+					Reasons:     reasons,
+					Left:        cap - (used + 1),
+					Fingerprint: fp,
+				}); err != nil {
+					return SubmitResult{}, err
+				}
+				return SubmitResult{Class: Refused, Refusal: reasons, AttemptOpen: true}, nil
+			}
+			if err := commit(); err != nil {
 				return SubmitResult{}, err
 			}
-			return SubmitResult{Class: Refused, Refusal: reasons, AttemptOpen: true}, nil
 		}
 		return c.refuse(in, n, reasons, fp)
 	}
@@ -803,11 +830,20 @@ func (o agentOps[S, O]) decide(c *cycle, in *instance, n *node, s Submission) (S
 	case reject != nil:
 		// The submission is fine; an upstream output it was checked against
 		// is not: accept it and return the work to that output's producer.
+		willSpend := committed || in.Refusals+1 >= effectiveMaxRefusals(n, c.e.opts)
 		plan, _, ok, err := c.rejected(in, n, reject, rejectRead, n, committed)
 		if err != nil {
 			return SubmitResult{}, err
 		}
 		if !ok {
+			if !committed && willSpend {
+				if err := commit(); err != nil {
+					return SubmitResult{}, err
+				}
+				if _, _, _, err := c.rejected(in, n, reject, rejectRead, n, true); err != nil {
+					return SubmitResult{}, err
+				}
+			}
 			return refuse([]string{rejectName + ": " + reject.Error()}, rejectName+"|"+hashBytes(raw)[:16])
 		}
 		if raw, err = c.citationsMarked(raw); err != nil {

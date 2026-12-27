@@ -260,7 +260,7 @@ func TestRegisteredHeadlessAdapterValidatesCapabilitiesAndBilling(t *testing.T) 
 		if got := HeadlessReserved(); !slices.Contains(got, "FAKE_HOME") {
 			t.Errorf("HeadlessReserved = %v, want FAKE_HOME", got)
 		}
-		if hl.LoginCheck("").SubscriptionOK != nil || hl.ReadStream(StreamReadContext{}, "/nonexistent") != (HeadlessReading{}) || hl.ReadTail("/nonexistent") != (HeadlessReading{}) {
+		if hl.LoginCheck("").SubscriptionOK != nil || !hl.ReadStream(StreamReadContext{}, "/nonexistent").Equal(HeadlessReading{}) || !hl.ReadTail("/nonexistent").Equal(HeadlessReading{}) {
 			t.Errorf("fake Headless unexpectedly proved subscription or read a stream")
 		}
 	})

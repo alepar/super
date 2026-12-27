@@ -60,6 +60,7 @@ lint gatedchain: ok
   warning result-description gatedchain/Draft: result field Path has no description tag (path: Draft)
   warning result-description gatedchain/Expand: result field Path has no description tag (path: Draft -[outline accepted]-> Vet -[vet passed]-> Expand)
   note late-refusal gatedchain/Vet: command can refuse work after the turn of Draft has ended, and its refusal only ends the run ("vet failed" -> VetRejected): declare a Vet.SendBack to the agent whose work it judges, or move the judgement to a wf.Check on that agent's submission (path: Draft -[outline accepted]-> Vet)
+lint mcpgw-demo: ok
 lint noprogress: ok
   warning result-description noprogress/Fix: result field FailingIDs has no description tag (path: Fix)
   warning result-description noprogress/Fix: result field Summary has no description tag (path: Fix)
@@ -591,6 +592,19 @@ gatedchain v1 — 6 states, start: Draft
   Done               terminal ■ success
   SchemaRejected     terminal ■ stopped
   VetRejected        terminal ■ stopped
+
+#### graph mcpgw-demo
+mcpgw-demo v1 — 3 states, start: Probe
+
+▶ Probe              agent → mcpgwDemoOutput
+      prompt: Call mcp__demo__echo through the MCP gateway and return its reply.
+      dispatch: tier=light allowed-tools=["mcp__demo__echo"]
+      route: probe completed
+      ├── probe failed [retry ≤1, then recovery offer] ──▶ Stopped
+      ├── probe completed ──▶ Done
+      └── default blocked route [on blocked] ──▶ Stopped
+  Done               terminal ■ success
+  Stopped            terminal ■ stopped
 
 #### graph noprogress
 noprogress v1 — 4 states, start: Fix
@@ -1257,6 +1271,15 @@ stateDiagram-v2
   SchemaRejected --> [*]
   VetRejected --> [*]
 
+#### mermaid mcpgw-demo
+stateDiagram-v2
+  [*] --> Probe
+  Probe --> Stopped : probe failed
+  Probe --> Done : probe completed
+  Probe --> Stopped : default blocked route
+  Done --> [*]
+  Stopped --> [*]
+
 #### mermaid noprogress
 stateDiagram-v2
   [*] --> Fix
@@ -1513,6 +1536,7 @@ escalation sha256:5545634d29c31bdb
 fanout sha256:b6a7563019c40566
 feature sha256:8a4b9c74d205baa9
 gatedchain sha256:decdbb9adc68355c
+mcpgw-demo sha256:3a3f3bbd129c6f9f
 noprogress sha256:e4fdf066f33c68a1
 orchestrator sha256:0c28f4c9146fc87a
 park sha256:36f91bf486abcbdb
@@ -1530,6 +1554,8 @@ unavailable sha256:0db74e9b65bfb0df
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/bad
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/bd
+ok  	github.com/alepar/super-workflow/docs/proposals/go-api/childenv
+ok  	github.com/alepar/super-workflow/docs/proposals/go-api/cmd/mcpgw
 ?   	github.com/alepar/super-workflow/docs/proposals/go-api/cmd/wfcheck	[no test files]
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/cmd/workflow
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/examples
@@ -1568,6 +1594,8 @@ ok  	github.com/alepar/super-workflow/docs/proposals/go-api/harness/agytest
 ?   	github.com/alepar/super-workflow/docs/proposals/go-api/internal/foldcheck	[no test files]
 ?   	github.com/alepar/super-workflow/docs/proposals/go-api/internal/harnessfixture	[no test files]
 ?   	github.com/alepar/super-workflow/docs/proposals/go-api/internal/testgit	[no test files]
+ok  	github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw
+ok  	github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw/fsstore
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/shell
 ok  	github.com/alepar/super-workflow/docs/proposals/go-api/sink

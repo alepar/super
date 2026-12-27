@@ -646,7 +646,7 @@ func TestPagedDeliveryCommandsUseRunWorkspace(t *testing.T) {
 	for _, p := range feedOf(t, h.e.(*wf.Engine), run, ins.Name, "", ha.Caller{}) {
 		text += p.Delivered
 	}
-	for _, verb := range []string{"prompt", "validate", "done", "failed"} {
+	for _, verb := range []string{"prompt", "done", "failed"} {
 		if !strings.Contains(text, "cd "+root+" && echo "+verb+"\n") {
 			t.Errorf("%s lacks stable workspace: %s", verb, text)
 		}

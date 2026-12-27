@@ -44,7 +44,7 @@ func bodyOf(t *testing.T, page string) (string, string) {
 	if len(page) > 2048 {
 		t.Errorf("wf prompt printed %d bytes, over 2 KB:\n%s", len(page), page)
 	}
-	for _, want := range []string{"You are subagent ", "validates without spending an attempt", "wf done ", "--stdin", "failed in place of done", "--reason <text>", "--class blocked", "file reader"} {
+	for _, want := range []string{"You are subagent ", "keeps your attempt open on exit 5", "wf done ", "--stdin", "failed in place of done", "--reason <text>", "--class blocked", "file reader"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the page lacks %q:\n%s", want, page)
 		}

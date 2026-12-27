@@ -25,20 +25,23 @@ import (
 // wiring sets: a test seam or a tuning default of the engine itself. A field
 // not here and not set by main_run.go is unwired.
 var engineOnlyOptions = map[string]string{
-	"Clock":              "test seam: default time.Now",
-	"Nonce":              "test seam: default crypto/rand hex",
-	"HandOutWindow":      "tuning default (2m)",
-	"SpawnWindow":        "tuning default (3m)",
-	"FetchedLease":       "tuning default (30m)",
-	"UnstartedGrace":     "tuning default (5m)",
-	"LostCap":            "tuning default (5)",
-	"EffectPoll":         "tuning default (2s)",
-	"ProgressEvery":      "tuning default (30s)",
-	"StallDefault":       "tuning default (20m)",
-	"TranscriptMtime":    "test seam: default os.Stat's ModTime",
-	"HeadlessProcess":    "test seam: default the host's processes (setsid start, /proc liveness)",
-	"ModelClass":         "test seam: pins wf.ModelClass() in wftest simulations",
-	"SkipModelDiscovery": "test seam: disables host CLI/cache model discovery in wftest simulations",
+	"Clock":                 "test seam: default time.Now",
+	"Nonce":                 "test seam: default crypto/rand hex",
+	"HandOutWindow":         "tuning default (2m)",
+	"SpawnWindow":           "tuning default (3m)",
+	"FetchedLease":          "tuning default (30m)",
+	"UnstartedGrace":        "tuning default (5m)",
+	"LostCap":               "tuning default (5)",
+	"EffectPoll":            "tuning default (2s)",
+	"ProgressEvery":         "tuning default (30s)",
+	"StallDefault":          "tuning default (20m)",
+	"TranscriptMtime":       "test seam: default os.Stat's ModTime",
+	"HeadlessProcess":       "test seam: default the host's processes (setsid start, /proc liveness)",
+	"ModelClass":            "test seam: pins wf.ModelClass() in wftest simulations",
+	"SkipModelDiscovery":    "test seam: disables host CLI/cache model discovery in wftest simulations",
+	"ParentLink":            "programmatic linkage metadata (wf.RunIsolated / library callers)",
+	"Tags":                  "programmatic linkage tags (wf.RunIsolated / library callers)",
+	"MaxSubmissionRefusals": "tuning default override (DefaultMaxSubmissionRefusals = 5)",
 }
 
 func readSource(t *testing.T, name string) string {
@@ -516,10 +519,25 @@ var wiProbes = map[string]wiProbe{
 	"outputs --run-id":                  {"ended", "outputs --run-id w1", "outputs --run-id w2"},
 	"outputs --since-seq":               {"ended", "outputs w1 --since-seq 999 --json", "outputs w1 --json"},
 	"outputs --since-rewind":            {"ended", "outputs w1 --since-rewind", "outputs w1"},
+	"mcp-report --json":                 {"ended", "mcp-report w1 --json", "mcp-report w1"},
+	"mcp-report --run-id":               {"ended", "mcp-report --run-id w1", "mcp-report --run-id w2"},
 	"heartbeat --session":               {"claimed", "heartbeat w1 died --session s1", "heartbeat w1 died"},
 	"heartbeat --note":                  {"claimed", "heartbeat w1 active {name} --note seen", "heartbeat w1 active {name}"},
 
 	"retry --approval-hold": {"exhausted", "retry w1 --approval-hold 1", "retry w1"},
+
+	"run --mcp-gateway":            {"none", "run agent-cli --run-id w1 --mcp-gateway required", "run agent-cli --run-id w1"},
+	"run --mcp-gateway-binding":    {"none", "run agent-cli --run-id w1 --mcp-gateway-binding {}", "run agent-cli --run-id w1"},
+	"run --mcp-gateway-control":    {"none", "run agent-cli --run-id w1 --mcp-gateway-control /no-such-mcpgw-control", "run agent-cli --run-id w1"},
+	"next --mcp-gateway-control":   {"agent", "next w1 1 --json --mcp-gateway-control /no-such-mcpgw-control", "next w1 1 --json"},
+	"stop --mcp-gateway-control":   {"fresh", "stop w1 --reason because --mcp-gateway-control /no-such-mcpgw-control", "stop w1 --reason because"},
+	"resume --mcp-gateway":         {"stopped", "resume w1 --operator op --reason r --mcp-gateway required", "resume w1 --operator op --reason r"},
+	"resume --mcp-gateway-binding": {"stopped", "resume w1 --operator op --reason r --mcp-gateway-binding {}", "resume w1 --operator op --reason r"},
+	"resume --mcp-gateway-control": {"stopped", "resume w1 --operator op --reason r --mcp-gateway-control /no-such-mcpgw-control", "resume w1 --operator op --reason r"},
+	"spawn --mcp-gateway-control":  {"spawnable", "spawn w1 --claim {claim} --mcp-gateway-control /no-such-mcpgw-control", "spawn w1 --claim {claim}"},
+	"drive --mcp-gateway":          {"ended", "drive w1 --mcp-gateway required", "drive w1"},
+	"drive --mcp-gateway-binding":  {"ended", "drive w1 --mcp-gateway-binding {}", "drive w1"},
+	"drive --mcp-gateway-control":  {"ended", "drive w1 --mcp-gateway-control /no-such-mcpgw-control", "drive w1"},
 }
 
 // undocumentedFlags are flags a verb parses that its Flags row (and so the

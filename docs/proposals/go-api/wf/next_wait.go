@@ -222,7 +222,7 @@ func (e *Engine) NextWait(run RunID, n int, co Coordinator, timeout time.Duratio
 					next = d.Due
 				}
 			}
-			if c.hasPendingHeadlessMCPCheck() {
+			if c.hasPendingHeadlessMCPCheck() || c.hasDrainingRetiredNeedStop() {
 				due := now.Add(DefaultDrivePoll)
 				if next.IsZero() || due.Before(next) {
 					next = due

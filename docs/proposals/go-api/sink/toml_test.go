@@ -49,6 +49,8 @@ func TestTOMLSinkEncoding(t *testing.T) {
 	cmdVal, _ := sink.TOMLString("/usr/bin/mcp")
 	tbl, err := sink.TOMLInlineTable([]sink.TOMLField{
 		{Key: "enabled", Value: sink.TOMLBool(true)},
+		{Key: "tool_timeout_sec", Value: sink.TOMLInt(180)},
+		{Key: "offset", Value: sink.TOMLInt(int64(-5))},
 		{Key: "command", Value: cmdVal},
 		{Key: "args", Value: arr},
 		{Key: "env", Value: envTbl},
@@ -56,7 +58,7 @@ func TestTOMLSinkEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantTbl := `{enabled = true, command = "/usr/bin/mcp", args = ["--port", "8080"], env = {"A.KEY" = "1", B = "2"}}`
+	wantTbl := `{enabled = true, tool_timeout_sec = 180, offset = -5, command = "/usr/bin/mcp", args = ["--port", "8080"], env = {"A.KEY" = "1", B = "2"}}`
 	if tbl.String() != wantTbl {
 		t.Fatalf("TOMLInlineTable =\n  %s\nwant\n  %s", tbl.String(), wantTbl)
 	}
@@ -76,6 +78,10 @@ func TestRedactTOMLMCPServerOverride(t *testing.T) {
 		{"mcp_servers.gamma.required=true", "mcp_servers.gamma.required=true"},
 		{`mcp_servers.gamma.enabled_tools=["query"]`, `mcp_servers.gamma.enabled_tools=["query"]`},
 		{`mcp_servers.gamma.disabled_tools=["mutate"]`, `mcp_servers.gamma.disabled_tools=["mutate"]`},
+		{`mcp_servers.gamma.tool_timeout_sec=300`, `mcp_servers.gamma.tool_timeout_sec=300`},
+		{`mcp_servers.gamma.startup_timeout_sec=30`, `mcp_servers.gamma.startup_timeout_sec=30`},
+		{`mcp_servers.gamma.default_tools_approval_mode="approve"`, `mcp_servers.gamma.default_tools_approval_mode="approve"`},
+		{`mcp_servers.gamma.default_tools_approval_mode={bad="table"}`, `mcp_servers.gamma.default_tools_approval_mode={<redacted>}`},
 		{
 			`mcp_servers.stdio={enabled = true, command = "mcp-test", env = {API_TOKEN = "test_sentinel_1"}}`,
 			"mcp_servers.stdio={<redacted>}",

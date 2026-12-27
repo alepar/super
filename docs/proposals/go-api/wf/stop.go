@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -16,11 +17,25 @@ import (
 // own. Calling Stop on an already-stopped run journals no second paused record
 // and terminates any remaining live headless children.
 func (e *Engine) Stop(run RunID, reason string) error {
+	return e.stopWithCtx(context.Background(), run, reason)
+}
+
+func (e *Engine) stopWithCtx(ctx context.Context, run RunID, reason string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var by time.Time
+	if dl, ok := ctx.Deadline(); ok {
+		by = dl
+	}
 	var (
 		stoppedUnits    map[string]bool
 		stoppedLaunches []HeadlessStartedData
+		runDir          string
 	)
-	err := e.withRun(run, func(c *cycle) error {
+	err := e.withRunBy(run, by, func(c *cycle) error {
+		c.runCtx = ctx
+		runDir = c.gatewayRunDir()
 		if c.st.ended {
 			return nil
 		}
@@ -36,16 +51,74 @@ func (e *Engine) Stop(run RunID, reason string) error {
 	if err != nil {
 		return err
 	}
-	from := time.Now()
-	if len(stoppedUnits) > 0 {
-		e.drainHeadlessUnits(run, stoppedUnits, headlessStopDrainBound, true)
+	e.finishStopDrainAndGatewayClose(ctx, run, runDir, stoppedUnits, stoppedLaunches)
+	return nil
+}
+
+func (e *Engine) stopGatewayLaunches(ctx context.Context, run RunID, reason string) error {
+	if e == nil || run == "" {
+		return nil
 	}
-	if len(stoppedLaunches) > 0 {
-		if rem := headlessStopDrainBound - time.Since(from); rem > 0 {
-			e.waitHeadlessLaunchesExited(stoppedLaunches, rem)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var by time.Time
+	if dl, ok := ctx.Deadline(); ok {
+		by = dl
+	}
+	var (
+		stoppedUnits    map[string]bool
+		stoppedLaunches []HeadlessStartedData
+		runDir          string
+	)
+	err := e.withRunBy(run, by, func(c *cycle) error {
+		c.runCtx = ctx
+		runDir = c.gatewayRunDir()
+		if c.st.ended {
+			return nil
+		}
+		var err error
+		stoppedUnits, stoppedLaunches, err = c.stopGatewayLaunchesOnClose(reason)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	e.finishStopDrainAndGatewayClose(ctx, run, runDir, stoppedUnits, stoppedLaunches)
+	return nil
+}
+
+func (e *Engine) finishStopDrainAndGatewayClose(ctx context.Context, run RunID, runDir string, stoppedUnits map[string]bool, stoppedLaunches []HeadlessStartedData) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	drainBound := headlessStopDrainBound
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 {
+			drainBound = rem
+		} else {
+			drainBound = 0
 		}
 	}
-	return nil
+	from := time.Now()
+	if len(stoppedUnits) > 0 {
+		e.drainHeadlessUnitsCtx(ctx, run, stoppedUnits, drainBound, true)
+	}
+	if len(stoppedLaunches) > 0 {
+		if rem := drainBound - time.Since(from); rem > 0 {
+			e.waitHeadlessLaunchesExitedCtx(ctx, stoppedLaunches, rem)
+		}
+	}
+	e.cleanupExitedGatewayLaunches(runDir, stoppedLaunches)
+	if gw := e.opts.MCPGateway; gw != nil && !e.recordedReplay {
+		closeCtx := ctx
+		if closeCtx.Err() != nil {
+			var cancel context.CancelFunc
+			closeCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+		}
+		_ = gw.CloseRun(withGatewayRunID(closeCtx, string(run)), string(run))
+	}
 }
 
 // Resume clears a stop (wf resume: resumed) and drives the run on. With
@@ -168,6 +241,15 @@ func (e *Engine) resume(run RunID, op *Operator) error {
 		return nil
 	}
 	return e.withRunChecked(run, check, func(c *cycle) error {
+		c.exemptLiveGateway = true
+		if err := c.checkGatewayBinding(false); err != nil {
+			return err
+		}
+		if c.e.opts.MCPGateway != nil && !c.st.ended {
+			if err := c.ensureGatewayRunOpen(c.ctxOrBg()); err != nil {
+				return err
+			}
+		}
 		if c.st.ended {
 			return fmt.Errorf("%w: resume: run %s has ended: an ended run is never resumed", ErrRejected, run)
 		}

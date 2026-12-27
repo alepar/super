@@ -110,6 +110,10 @@ func (c *cycle) handOutCycle(n int, co Coordinator) ([]Instruction, error) {
 	if c.st.childSessions[co.Session] || c.st.refusedChildSessions[co.Session] {
 		return nil, fmt.Errorf("%w: next: this session was identified as a child of this run; report to its coordinator and end the child task", ErrRejected)
 	}
+	c.requireLiveGateway = true
+	if err := c.checkGatewayBinding(!c.st.ended); err != nil {
+		return nil, err
+	}
 	c.requery = true
 	c.handAt = c.now()
 	if err := c.bindSegment(co); err != nil {
@@ -149,6 +153,7 @@ func (c *cycle) handOutCycle(n int, co Coordinator) ([]Instruction, error) {
 	}
 	switch {
 	case c.st.ended:
+		c.closeGatewayRun(c.ctxOrBg())
 		return []Instruction{c.endedInstruction()}, nil
 	case c.st.paused:
 		return []Instruction{c.stoppedInstruction()}, nil
@@ -515,7 +520,7 @@ func (c *cycle) pendingUnits() []*instance {
 	var out []*instance
 	for _, id := range c.st.order {
 		in := c.st.insts[id]
-		if !c.untilUnitAllows(in) || in.Phase != phaseIssued || in.Issued == nil || in.Settled {
+		if !c.untilUnitAllows(in) || in.Phase != phaseIssued || in.Issued == nil || in.Settled || c.instHasDrainingRetiredNeedStop(in.ID) {
 			continue
 		}
 		if u := in.Unit; u == nil || u.State == UnitPending || (u.State.terminal() && u.Token != in.Token) || (u.State.claimed() && u.PendingResume != nil && u.ResumeClaim == "") {
@@ -530,7 +535,7 @@ func (c *cycle) pendingUnits() []*instance {
 func (c *cycle) expiredHandOuts() []*instance {
 	var out []*instance
 	for _, id := range c.st.order {
-		if in := c.st.insts[id]; c.untilUnitAllows(in) && c.reofferable(in) {
+		if in := c.st.insts[id]; c.untilUnitAllows(in) && !c.instHasDrainingRetiredNeedStop(in.ID) && c.reofferable(in) {
 			out = append(out, in)
 		}
 	}
@@ -684,6 +689,9 @@ func (c *cycle) handOut(in *instance, inline bool) (Instruction, bool, error) {
 	if k, ok := in.node().kind.(*agentKind); inline && ok && (k.prompt.template != nil || bindsModelClass(k)) {
 		// Wave delivers the issued prompt and dispatch together.
 		dispatch, target, modelClass = in.Issued.Dispatch, in.Issued.TemplateTarget, in.Issued.ModelClass
+	}
+	if c.gatewayRequired() && (inline || dispatch.Family == "") {
+		return Instruction{}, false, fmt.Errorf("%w: MCP gateway interception requires supervised headless agent launches (unit %s targets the coordinator's own harness; configure --headless <harness> or wf.OnFamily)", ErrRejected, name)
 	}
 	if dispatch.Family != "" {
 		// A unit of another harness never falls back to the coordinator's:
@@ -975,23 +983,40 @@ func (c *cycle) useFileSubmission(in *instance, u *unit, claim string) bool {
 	return !c.dispatchForOffer(in, u, claim).Writable
 }
 
+func (c *cycle) unitMaxRefusals(name string) int {
+	if c != nil && c.st != nil {
+		if in, _, ok := c.st.unitByName(name); ok && in != nil {
+			var opts EngineOptions
+			if c.e != nil {
+				opts = c.e.opts
+			}
+			return effectiveMaxRefusals(in.node(), opts)
+		}
+	}
+	if c != nil && c.e != nil && c.e.opts.MaxSubmissionRefusals > 0 {
+		return c.e.opts.MaxSubmissionRefusals
+	}
+	return DefaultMaxSubmissionRefusals
+}
+
 // childRules closes every fetched prompt: how the child finishes, and the
 // refused-versus-failed and escalation rules it is the one to meet (C2).
 func (c *cycle) childRules(name, output, claim string, stdinSubmit bool) string {
+	maxRefusals := c.unitMaxRefusals(name)
 	l := func(verb string, args ...string) string {
 		if claim != "" {
 			args = append([]string{"--claim", claim}, args[1:]...)
 		}
 		return c.verbLine(verb, args...)
 	}
-	done, validate := l("done", name, "--output", "<file>"), l("validate", name, "--output", "<file>")
+	done := l("done", name, "--output", "<file>")
 	if output != "" {
 		if stdinSubmit {
 			doneStdin := l("done", name, "--stdin")
 			return fmt.Sprintf(`## Finishing
 
 You are subagent %[1]s. Each command below is one line; by default run it as printed.
-- Submit your JSON result in one command (writes the allocated output file, validates without spending an attempt on error, and settles; never re-run a command that was accepted):
+- Submit your JSON result in one command (writes the allocated output file, %[5]s; never re-run a command that was accepted):
   %[2]s <<'EOF'
   <JSON>
   EOF
@@ -1006,16 +1031,14 @@ You are subagent %[1]s. Each command below is one line; by default run it as pri
 - A command that ran and failed (EROFS on a default cache path, a failing test) is ordinary work: fix it inside your own workspace, for example with a workspace-local cache, and go on.
 - When the sandbox blocks a command the task needs, request escalation, and pass --escalated '<command>: <reason>: <outcome>' to done or failed for each one, the outcome a short phrase without ": " (ran, refused by reviewer). If escalation is refused, that is still blocked unless your coordinator can present the approval prompt you could not access.
 - Run any command expected to take more than a few minutes with your harness's own background-task tool and check on it with that tool, so your transcript keeps moving, rather than a polling or wait loop.`,
-				name, doneStdin, l("failed", name, "--reason", "<text>"), l("failed", name, "--class", "blocked", "--reason", "<cause>"))
+				name, doneStdin, l("failed", name, "--reason", "<text>"), l("failed", name, "--class", "blocked", "--reason", "<cause>"), stdinValidationClause(maxRefusals))
 		}
-		done, validate = l("done", name), l("validate", name)
+		done = l("done", name)
 	}
 	return fmt.Sprintf(`## Finishing
 
 You are subagent %[1]s. Each command below is one line; by default run it as printed.
-- Check your result first (it checks exactly as done does and records nothing); fix what it names and run it again until it says ok:
-  %[5]s
-- Then finish. A refused done spends your attempt; never re-run a command that was accepted:
+- Submit your written JSON result (%[5]s; never re-run a command that was accepted):
   %[2]s
   Pass --usage tokens=N to done when your harness shows the tokens this task spent; otherwise omit it.
 - If you cannot do the work:
@@ -1028,7 +1051,7 @@ You are subagent %[1]s. Each command below is one line; by default run it as pri
 - A command that ran and failed (EROFS on a default cache path, a failing test) is ordinary work: fix it inside your own workspace, for example with a workspace-local cache, and go on.
 - When the sandbox blocks a command the task needs, request escalation, and pass --escalated '<command>: <reason>: <outcome>' to done or failed for each one, the outcome a short phrase without ": " (ran, refused by reviewer). If escalation is refused, that is still blocked unless your coordinator can present the approval prompt you could not access.
 - Run any command expected to take more than a few minutes with your harness's own background-task tool and check on it with that tool, so your transcript keeps moving, rather than a polling or wait loop.`,
-		name, done, l("failed", name, "--reason", "<text>"), l("failed", name, "--class", "blocked", "--reason", "<cause>"), validate)
+		name, done, l("failed", name, "--reason", "<text>"), l("failed", name, "--class", "blocked", "--reason", "<cause>"), fileValidationClause(maxRefusals, true))
 }
 
 // finishLine is the last line of every prompt body (E1): the finishing
@@ -1043,11 +1066,11 @@ func (c *cycle) finishLine(name, output, claim string, stdinSubmit bool) string 
 	if output != "" && stdinSubmit {
 		return fmt.Sprintf("Finish: submit your JSON result in one command:\n  %s <<'EOF'\n  <JSON>\n  EOF\nIf you cannot do the work, run:\n  %s", l("done", name, "--stdin"), l("failed", name, "--reason", "<text>"))
 	}
-	done, validate := l("done", name), l("validate", name)
+	done := l("done", name)
 	if output == "" {
-		done, validate = l("done", name, "--output", "<file>"), l("validate", name, "--output", "<file>")
+		done = l("done", name, "--output", "<file>")
 	}
-	return fmt.Sprintf("Finish: when your result is written, check it until it says ok:\n  %s\nthen run:\n  %s\nIf you cannot do the work, run:\n  %s", validate, done, l("failed", name, "--reason", "<text>"))
+	return fmt.Sprintf("Finish: when your result is written, submit it:\n  %s\nIf you cannot do the work, run:\n  %s", done, l("failed", name, "--reason", "<text>"))
 }
 
 // childPage is what wf prompt prints (E1), always short: who the child is,
@@ -1068,15 +1091,16 @@ func (c *cycle) childPage(name, output, workspace, body, claim string, stdinSubm
 	if workspace != "" {
 		fmt.Fprintf(&b, "- Work in %s.\n", workspace)
 	}
-	const check = "  First run it with validate in place of done; fix your result until it says ok (a refused done spends your attempt).\n"
+	maxRefusals := c.unitMaxRefusals(name)
+	openValidate := fileValidationClause(maxRefusals, false)
 	if output != "" {
 		if stdinSubmit {
-			fmt.Fprintf(&b, "- Submit your JSON result (schema in the file) in one command via stdin (writes %s, validates without spending an attempt on error, and settles):\n  %s <<'EOF'\n  <JSON>\n  EOF\n", output, l("done", name, "--stdin"))
+			fmt.Fprintf(&b, "- Submit your JSON result (schema in the file) in one command via stdin (writes %s, %s):\n  %s <<'EOF'\n  <JSON>\n  EOF\n", output, stdinValidationClause(maxRefusals), l("done", name, "--stdin"))
 		} else {
-			fmt.Fprintf(&b, "- Write your result as JSON to %s (schema in the file), then run:\n  %s\n%s", output, l("done", name), check)
+			fmt.Fprintf(&b, "- Write your result as JSON to %s (schema in the file), then run (%s):\n  %s\n", output, openValidate, l("done", name))
 		}
 	} else {
-		fmt.Fprintf(&b, "- Write your result as JSON to a file outside any git worktree (schema in the file), then run:\n  %s\n%s", l("done", name, "--output", "<file>"), check)
+		fmt.Fprintf(&b, "- Write your result as JSON to a file outside any git worktree (schema in the file), then run (%s):\n  %s\n", openValidate, l("done", name, "--output", "<file>"))
 	}
 	b.WriteString("- Cannot do it: use failed in place of done with --reason <text> (add --class approval with the exact command/tool call for coordinator prompts, or --class blocked; never work around refusals; pass sandbox escalations to --escalated).\n")
 	b.WriteString("- After done or terminal failed succeeds, run no further commands and end immediately.\n")

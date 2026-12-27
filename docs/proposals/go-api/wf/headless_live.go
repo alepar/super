@@ -2,7 +2,9 @@ package wf
 
 import (
 	"cmp"
+	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -451,6 +453,14 @@ const headlessStopDrainBound = 2 * time.Second
 // Withdrawn for early-settled losers) with Partial=killed and returning the
 // retired unit names and unclaimed launches that should be drained post-lock.
 func (c *cycle) stopLiveHeadlessOnStop(reason string) (map[string]bool, []HeadlessStartedData, error) {
+	return c.stopHeadlessLaunchesScoped(reason, false)
+}
+
+func (c *cycle) stopGatewayLaunchesOnClose(reason string) (map[string]bool, []HeadlessStartedData, error) {
+	return c.stopHeadlessLaunchesScoped(reason, true)
+}
+
+func (c *cycle) stopHeadlessLaunchesScoped(reason string, gatewayOnly bool) (map[string]bool, []HeadlessStartedData, error) {
 	if c.headlessInert() {
 		return nil, nil, nil
 	}
@@ -466,6 +476,24 @@ func (c *cycle) stopLiveHeadlessOnStop(reason string) (map[string]bool, []Headle
 		}
 		stoppedUnits[name] = true
 	}
+	p := c.e.headlessProcess()
+	gw := c.e.opts.MCPGateway
+	gctx := c.gatewayCtx(c.ctxOrBg())
+	runDir := c.gatewayRunDir()
+	revokeHS := func(hs HeadlessStartedData, knownFinal bool) {
+		if hs.LaunchID != "" {
+			if gw != nil {
+				if gw.RevokeLaunch(gctx, hs.LaunchID, stopReason) == nil {
+					c.e.markGatewayLaunchRevoked(hs.LaunchID)
+				}
+			}
+			removeGatewayLaunchConfig(runDir, hs.LaunchID)
+		}
+		if dirID := hs.gatewayLaunchDirID(); dirID != "" && (knownFinal || p.State(hs) == HeadlessExited) {
+			removeGatewayLaunchDir(runDir, dirID)
+		}
+	}
+
 	for _, id := range slices.Clone(c.st.order) {
 		in := c.st.insts[id]
 		if in == nil || in.Unit == nil || !c.untilUnitAllows(in) {
@@ -476,19 +504,27 @@ func (c *cycle) stopLiveHeadlessOnStop(reason string) (map[string]bool, []Headle
 		if hsPtr == nil {
 			continue
 		}
+		if gatewayOnly && hsPtr.LaunchID == "" {
+			continue
+		}
 		switch {
 		case u.State.terminal():
-			// Already settled: leave it to drain naturally.
+			revokeHS(*hsPtr, c.st.isHeadlessFinal(u.Name))
 		case u.State == UnitHanded:
 			hs := *hsPtr
 			hs.SingleShot = true
-			if c.killHeadless(u) && c.e.headlessProcess().State(hs) != HeadlessExited {
+			revokeHS(*hsPtr, false)
+			if c.killHeadless(u) && p.State(hs) != HeadlessExited {
 				stoppedLaunches = append(stoppedLaunches, hs)
+			} else if dirID := hs.gatewayLaunchDirID(); dirID != "" && p.State(hs) == HeadlessExited {
+				removeGatewayLaunchDir(runDir, dirID)
 			}
 		case u.State == UnitHeld:
 			if c.st.isHeadlessFinal(u.Name) && c.st.hasReadableHeadlessStream(*hsPtr) {
+				revokeHS(*hsPtr, true)
 				continue
 			}
+			revokeHS(*hsPtr, false)
 			killed := c.killHeadless(u)
 			if killed && u.Claim != nil && !u.waveClaim() {
 				if snap := c.captureUnitUsageWithPartial(in, u, 0, captureHeld, true); snap != nil {
@@ -517,58 +553,99 @@ func (c *cycle) stopLiveHeadlessOnStop(reason string) (map[string]bool, []Headle
 			}
 			hs := *hsPtr
 			hs.SingleShot = true
-			if killed && c.e.headlessProcess().State(hs) != HeadlessExited {
+			if killed && p.State(hs) != HeadlessExited {
 				stoppedLaunches = append(stoppedLaunches, hs)
+			} else if dirID := hs.gatewayLaunchDirID(); dirID != "" && p.State(hs) == HeadlessExited {
+				removeGatewayLaunchDir(runDir, dirID)
 			}
 		case u.State.claimed() && in.Settled:
 			name := u.Name
-			if !c.killHeadless(u) {
-				hs := *hsPtr
-				hs.SingleShot = true
-				if c.e.headlessProcess().State(hs) != HeadlessExited {
-					stoppedLaunches = append(stoppedLaunches, hs)
-				}
+			revokeHS(*hsPtr, false)
+			preState := p.State(*hsPtr)
+			if preState == HeadlessExited {
 				continue
 			}
+			killed := c.killHeadless(u)
 			if err := c.emit(in, JournalWithdrawn, 0, WithdrawnData{
 				Name:      name,
 				Reason:    LostCauseStopped,
-				UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, captureRetired, true),
+				UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, captureRetired, killed),
 			}); err != nil {
 				return nil, nil, err
 			}
 			noteStopped(name)
-		case u.State.claimed() && !in.Settled:
-			if u.Recovery != nil {
-				continue
+			hs := *hsPtr
+			hs.SingleShot = true
+			if p.State(hs) != HeadlessExited {
+				stoppedLaunches = append(stoppedLaunches, hs)
 			}
-			name := u.Name
-			if !c.killHeadless(u) {
+		case u.State.claimed() && !in.Settled:
+			revokeHS(*hsPtr, false)
+			if u.Recovery != nil {
 				hs := *hsPtr
 				hs.SingleShot = true
-				if c.e.headlessProcess().State(hs) != HeadlessExited {
-					stoppedLaunches = append(stoppedLaunches, hs)
+				if st := p.State(hs); st == HeadlessPending || st == HeadlessDraining {
+					_ = p.Stop(hs)
+					if p.State(hs) != HeadlessExited {
+						stoppedLaunches = append(stoppedLaunches, hs)
+					}
 				}
 				continue
 			}
+			name := u.Name
+			preState := p.State(*hsPtr)
+			if preState == HeadlessExited {
+				continue
+			}
+			killed := c.killHeadless(u)
 			if err := c.emit(in, JournalAttemptLost, 0, AttemptLostData{
 				Name:      name,
 				Cause:     LostCauseStopped,
 				Reason:    stopReason,
-				UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, captureRetired, true),
+				UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, captureRetired, killed),
 			}); err != nil {
 				return nil, nil, err
 			}
 			noteStopped(name)
+			hs := *hsPtr
+			hs.SingleShot = true
+			if p.State(hs) != HeadlessExited {
+				stoppedLaunches = append(stoppedLaunches, hs)
+			}
 		}
 	}
-	p := c.e.headlessProcess()
-	for name, hs := range c.st.retiredHeadless {
-		if c.st.isHeadlessFinal(name) {
+	for _, name := range slices.Sorted(maps.Keys(c.st.retiredNeedStop)) {
+		hs := c.st.retiredNeedStop[name]
+		if gatewayOnly && hs.LaunchID == "" {
 			continue
 		}
+		revokeHS(hs, false)
+		if p.State(hs) != HeadlessExited {
+			_ = p.Stop(hs)
+			if p.State(hs) != HeadlessExited {
+				stoppedLaunches = append(stoppedLaunches, hs)
+			} else if dirID := hs.gatewayLaunchDirID(); dirID != "" {
+				removeGatewayLaunchDir(runDir, dirID)
+			}
+		}
+		if !c.st.isHeadlessFinal(name) {
+			noteStopped(name)
+		}
+	}
+	for name, hs := range c.st.retiredHeadless {
+		if gatewayOnly && hs.LaunchID == "" {
+			continue
+		}
+		if c.st.isHeadlessFinal(name) {
+			revokeHS(hs, true)
+			continue
+		}
+		revokeHS(hs, false)
 		if st := p.State(hs); st == HeadlessPending || st == HeadlessDraining {
 			_ = p.Stop(hs)
+			if p.State(hs) != HeadlessExited {
+				stoppedLaunches = append(stoppedLaunches, hs)
+			}
 		}
 	}
 	return stoppedUnits, stoppedLaunches, nil
@@ -705,13 +782,22 @@ type pendingHeadless struct {
 // forceStopOnTimeout is false (draining an upstream ForkFrom unit during a live
 // run), normal running children are never killed on timeout.
 func (e *Engine) drainHeadlessUnits(run RunID, filter map[string]bool, maxWait time.Duration, forceStopOnTimeout bool) {
+	e.drainHeadlessUnitsCtx(context.Background(), run, filter, maxWait, forceStopOnTimeout)
+}
+
+func (e *Engine) drainHeadlessUnitsCtx(ctx context.Context, run RunID, filter map[string]bool, maxWait time.Duration, forceStopOnTimeout bool) {
 	if e == nil || e.recordedReplay {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	from := time.Now()
 	var pending []pendingHeadless
+	var runDir string
 	readyToHarvest := false
 	err := e.withReadOnly(run, func(c *cycle) error {
+		runDir = c.gatewayRunDir()
 		if !c.canHarvestHeadlessState() {
 			return nil
 		}
@@ -727,6 +813,9 @@ func (e *Engine) drainHeadlessUnits(run RunID, filter map[string]bool, maxWait t
 				pending = append(pending, pendingHeadless{name: name, hs: hs})
 			} else {
 				readyToHarvest = true
+				if dirID := hs.gatewayLaunchDirID(); dirID != "" {
+					removeGatewayLaunchDir(runDir, dirID)
+				}
 			}
 			return true
 		})
@@ -738,6 +827,9 @@ func (e *Engine) drainHeadlessUnits(run RunID, filter map[string]bool, maxWait t
 	by := from
 	if maxWait > 0 {
 		by = from.Add(maxWait)
+	}
+	if dl, ok := ctx.Deadline(); ok && dl.Before(by) {
+		by = dl
 	}
 	if ld := lockDeadline(e.j); !ld.IsZero() && ld.Before(by) {
 		by = ld
@@ -761,6 +853,11 @@ func (e *Engine) drainHeadlessUnits(run RunID, filter map[string]bool, maxWait t
 				stopped[i] = true
 				st = p.State(item.hs)
 			}
+			if st == HeadlessExited {
+				if dirID := item.hs.gatewayLaunchDirID(); dirID != "" {
+					removeGatewayLaunchDir(runDir, dirID)
+				}
+			}
 			if st == HeadlessExited || forceStopped[item.name] {
 				readyToHarvest = true
 			}
@@ -770,15 +867,23 @@ func (e *Engine) drainHeadlessUnits(run RunID, filter map[string]bool, maxWait t
 		}
 		return allExited
 	}
-	canPoll := maxWait > 0 && time.Now().Before(pollDeadline)
+	canPoll := maxWait > 0 && ctx.Err() == nil && time.Now().Before(pollDeadline)
 	if len(pending) > 0 && !stepPending(!canPoll && forceStopOnTimeout) && canPoll {
 		allExited := false
 		for {
 			rem := time.Until(pollDeadline)
-			if rem <= 0 {
+			if rem <= 0 || ctx.Err() != nil {
 				break
 			}
-			time.Sleep(min(50*time.Millisecond, rem))
+			timer := time.NewTimer(min(50*time.Millisecond, rem))
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+			}
+			if ctx.Err() != nil {
+				break
+			}
 			if stepPending(false) {
 				allExited = true
 				break
@@ -799,10 +904,20 @@ func (e *Engine) drainHeadlessUnits(run RunID, filter map[string]bool, maxWait t
 // waitHeadlessLaunchesExited polls launches outside the run lock up to maxWait
 // (clamped by any journal lock deadline) until every launch reaches HeadlessExited.
 func (e *Engine) waitHeadlessLaunchesExited(launches []HeadlessStartedData, maxWait time.Duration) {
+	e.waitHeadlessLaunchesExitedCtx(context.Background(), launches, maxWait)
+}
+
+func (e *Engine) waitHeadlessLaunchesExitedCtx(ctx context.Context, launches []HeadlessStartedData, maxWait time.Duration) {
 	if e == nil || e.recordedReplay || len(launches) == 0 || maxWait <= 0 {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	by := time.Now().Add(maxWait)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(by) {
+		by = dl
+	}
 	if ld := lockDeadline(e.j); !ld.IsZero() && ld.Before(by) {
 		by = ld
 	}
@@ -815,14 +930,35 @@ func (e *Engine) waitHeadlessLaunchesExited(launches []HeadlessStartedData, maxW
 				break
 			}
 		}
-		if allExited {
+		if allExited || ctx.Err() != nil {
 			return
 		}
 		rem := time.Until(by)
 		if rem <= 0 {
 			return
 		}
-		time.Sleep(min(50*time.Millisecond, rem))
+		timer := time.NewTimer(min(50*time.Millisecond, rem))
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+	}
+}
+
+func (e *Engine) cleanupExitedGatewayLaunches(runDir string, launches []HeadlessStartedData) {
+	if e == nil || e.recordedReplay || runDir == "" || len(launches) == 0 {
+		return
+	}
+	p := e.headlessProcess()
+	for _, hs := range launches {
+		if hs.LaunchID != "" {
+			removeGatewayLaunchConfig(runDir, hs.LaunchID)
+		}
+		if dirID := hs.gatewayLaunchDirID(); dirID != "" && p.State(hs) == HeadlessExited {
+			removeGatewayLaunchDir(runDir, dirID)
+		}
 	}
 }
 

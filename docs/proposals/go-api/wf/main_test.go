@@ -40,12 +40,20 @@ type clAnswer struct{ OK bool }
 
 // clAgentDef is one agent with dispatch hints, then a terminal.
 func clAgentDef(name string) *wf.Def {
+	return clAgentDefMaxRefusals(name, 0)
+}
+
+func clAgentDefMaxRefusals(name string, maxRefusals int) *wf.Def {
 	d := wf.New(name)
 	a := wf.NewAgent[clAsk, clAnswer](d)
 	done := wf.NewTerminal[clDone](d, wf.Success)
 	gaveUp := wf.NewTerminal[clGaveUp](d, wf.Stopped)
 	d.OnFailure(wf.Blocked, gaveUp)
-	a.Spec(wf.PromptText("Say hello."), wf.Retry[clAsk](wf.Const(2), a.To(gaveUp, "gave up")))
+	pol := wf.Retry[clAsk](wf.Const(2), a.To(gaveUp, "gave up"))
+	if maxRefusals > 0 {
+		pol = pol.MaxRefusals(maxRefusals)
+	}
+	a.Spec(wf.PromptText("Say hello."), pol)
 	next := a.To(done, "ok")
 	a.Route(func(clAnswer, wf.Ctx) wf.Edge[clAsk] { return next }, next)
 	a.Dispatch(wf.ModelTier(wf.TierStrong), wf.Effort("high"), wf.AgentType("reviewer"))
@@ -255,6 +263,7 @@ func TestAmbientAgyEnvProbe(t *testing.T) {
 
 type cliEnv struct {
 	t     *testing.T
+	cfg   *wf.MainConfig
 	state string
 	ws    string
 	runs  int // runs e.start numbered, for definitions with no run key
@@ -272,10 +281,27 @@ func newCLIEnv(t *testing.T) *cliEnv {
 	return e
 }
 
+func newCLIEnvMaxRefusals(t *testing.T, maxRefusals int) *cliEnv {
+	t.Helper()
+	e := newCLIEnv(t)
+	cfg := clConfig()
+	for i := range cfg.Defs {
+		if wf.Inspect(cfg.Defs[i].Def).Name == "agent-cli" {
+			cfg.Defs[i].Def = clAgentDefMaxRefusals("agent-cli", maxRefusals)
+		}
+	}
+	e.cfg = &cfg
+	return e
+}
+
 // cli runs wf.CLI in this process.
 func (e *cliEnv) cli(args ...string) (int, string, string) {
 	var o, er bytes.Buffer
-	code := fixtureCLI(clConfig(), args, &o, &er)
+	cfg := clConfig()
+	if e.cfg != nil {
+		cfg = *e.cfg
+	}
+	code := fixtureCLI(cfg, args, &o, &er)
 	return code, o.String(), er.String()
 }
 
@@ -474,7 +500,7 @@ func TestConcurrentMapSubmitsFromSeparateProcesses(t *testing.T) {
 }
 
 func TestUnknownRunBadTokenMalformedOutputExitCodes(t *testing.T) {
-	e := newCLIEnv(t)
+	e := newCLIEnvMaxRefusals(t, 1)
 	if code, _, er := e.cli("next", "nope", "1", "--state-dir", e.state, "--json"); code != 3 || !strings.Contains(er, `unknown run "nope"`) {
 		t.Errorf("unknown run = %d %q, want 3", code, er)
 	}
@@ -833,7 +859,7 @@ func TestEmittedLinesRunInARealShell(t *testing.T) {
 		t.Fatalf("brief command %q exited %d: %s", cmd, code, er)
 	}
 	prompt = withBody(t, prompt)
-	_, rest, found := strings.Cut(prompt, "- Submit your JSON result in one command (writes the allocated output file, validates without spending an attempt on error, and settles; never re-run a command that was accepted):\n  ")
+	_, rest, found := strings.Cut(prompt, "- Submit your JSON result in one command (writes the allocated output file, validates, keeps your attempt open on exit 5 for up to 4 validation refusals before refusal 5 spends this attempt, and settles; never re-run a command that was accepted):\n  ")
 	if !found {
 		t.Fatalf("prompt has no done --stdin heredoc:\n%s", prompt)
 	}
@@ -998,10 +1024,10 @@ usage: workflow <subcommand> [args]
   mermaid   render the definitions as Mermaid
   hash      print the definition hashes
   version  --json print this binary's build stamp: engine and workflow source, Go toolchain, journal format (--json: the BuildStamp)
-  run      --param k=v --options file --profile name --profile-file file --no-profile --workspace dir --state-dir dir --assets dir --run-id id --snapshots --paged-prompts --escalate-retries --fork-retries --halt-before STATE[,STATE] --halt-before-launch --model-map key=model[,key=model] --budget turns=N,tokens=N,wall=D --delegate gate=value --harness h --continue run --family coord=harness --family-home harness=dir --family-bin harness=path --child-env-drop NAME[*] --child-handle-env NAME --headless harness --subscription-only --headless-mcp policy --headless-skills policy --headless-allow-tool rule --headless-disallow-tool rule --headless-min-mcp-tools server=N --headless-builtin-tools tools --headless-role-mcp role=policy --headless-role-skills role=policy --headless-role-allow-tool role=rule --headless-role-disallow-tool role=rule --headless-role-min-mcp-tools role=server=N --headless-role-builtin-tools role=tools --headless-skip-mcp-check --headless-sandbox mode --headless-role-sandbox role=mode --headless-profile name --headless-persist-leaf-forks --headless-cmd harness=JSON-argv start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr
-  next     --expected-admission seq --until-unit name --state-dir dir --assets dir --workspace dir --timeout d --children k --adopt --json block until <run> has something for the coordinator, hand out up to n ready units (left out: up to your child cap, --children or the harness's own limit where its adapter reads one, less your children running or starting, else every ready unit) and print one line per item; --json: hand out at once, without blocking, as JSON, for a program
-  stop     --state-dir dir --assets dir --workspace dir --reason r stop <run>: next offers nothing from now on, live headless children are stopped, and native children finish; a person's resume continues it
-  resume   --state-dir dir --assets dir --workspace dir --operator name --reason r --adopt --model-map key=model[,key=model] --profile name --profile-file file --budget turns=N,tokens=N,wall=D clear a stop of <run> as its operator (--operator, --reason: journaled; the run's own coordinator session is refused); --adopt carries it onto a changed definition whose live states are unchanged; --model-map sets the models from this resume on; --budget raises the run budget (a budget stop needs it)
+  run      --param k=v --options file --profile name --profile-file file --no-profile --workspace dir --state-dir dir --assets dir --run-id id --snapshots --paged-prompts --escalate-retries --fork-retries --halt-before STATE[,STATE] --halt-before-launch --model-map key=model[,key=model] --budget turns=N,tokens=N,wall=D --delegate gate=value --harness h --continue run --family coord=harness --family-home harness=dir --family-bin harness=path --child-env-drop NAME[*] --child-handle-env NAME --headless harness --subscription-only --headless-mcp policy --headless-skills policy --headless-allow-tool rule --headless-disallow-tool rule --headless-min-mcp-tools server=N --headless-builtin-tools tools --headless-role-mcp role=policy --headless-role-skills role=policy --headless-role-allow-tool role=rule --headless-role-disallow-tool role=rule --headless-role-min-mcp-tools role=server=N --headless-role-builtin-tools role=tools --headless-skip-mcp-check --headless-sandbox mode --headless-role-sandbox role=mode --headless-profile name --headless-persist-leaf-forks --headless-cmd harness=JSON-argv --mcp-gateway mode --mcp-gateway-binding json|@file --mcp-gateway-control file start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr
+  next     --expected-admission seq --until-unit name --state-dir dir --assets dir --workspace dir --timeout d --children k --adopt --json --mcp-gateway-control file block until <run> has something for the coordinator, hand out up to n ready units (left out: up to your child cap, --children or the harness's own limit where its adapter reads one, less your children running or starting, else every ready unit) and print one line per item; --json: hand out at once, without blocking, as JSON, for a program
+  stop     --state-dir dir --assets dir --workspace dir --reason r --mcp-gateway-control file stop <run>: next offers nothing from now on, live headless children are stopped, and native children finish; a person's resume continues it
+  resume   --state-dir dir --assets dir --workspace dir --operator name --reason r --adopt --model-map key=model[,key=model] --profile name --profile-file file --budget turns=N,tokens=N,wall=D --mcp-gateway mode --mcp-gateway-binding json|@file --mcp-gateway-control file clear a stop of <run> as its operator (--operator, --reason: journaled; the run's own coordinator session is refused); --adopt carries it onto a changed definition whose live states are unchanged; --model-map sets the models from this resume on; --budget raises the run budget (a budget stop needs it)
   prompt   --state-dir dir --assets dir --workspace dir --claim token --page N --json claim a handed unit by --claim token and print its prompt; in a paged run, each call prints the next page (--json: full prompt and inputs)
   done     --state-dir dir --claim token --assets dir --workspace dir --stdin --output allocated-file --usage tokens=N --escalated 'command: reason: outcome' submit a claimed unit's result (use --stdin to write, validate, and settle in one command)
   validate --state-dir dir --claim token --assets dir --workspace dir --output allocated-file check a claimed unit's allocated result as done would, recording nothing
@@ -1012,18 +1038,20 @@ usage: workflow <subcommand> [args]
   recover  --state-dir dir --assets dir --workspace dir --class name --note text --resume-text text answer a unit's recovery offer: resume (the same child continues, where the harness can), restart or give-up
   status   --state-dir dir --assets dir --workspace dir --json --full print one line per subagent unit and a totals line (--json: the RunStatus as JSON); from an agent's shell on a running run, one line that says to run next (--full: the whole view)
   heartbeat --state-dir dir --assets dir --workspace dir --session s --note text answer a stall: active <name> [--note <work you saw>], died <name>, or died --session <id> for a gone coordinator's orphans
-  spawn    --state-dir dir --assets dir --workspace dir --claim token --single-shot start the headless child of a unit of another harness than the coordinator's, handed out with --claim (the command next prints for it); returns at once
-  drive    --state-dir dir --assets dir --workspace dir --children k --poll d --stagger d --seed-fork --single-shot --fork-min n --once --json coordinate <run> as a program, for a run whose every agent unit is a headless child (run --headless): start each ready unit's child, restart a child that ended without reporting, give delegated gate answers, and stop when the run ends (exit 0 on success, 7 otherwise) or waits on a person (exit 10: answer, then drive again)
+  spawn    --state-dir dir --assets dir --workspace dir --claim token --single-shot --mcp-gateway-control file start the headless child of a unit of another harness than the coordinator's, handed out with --claim (the command next prints for it); returns at once
+  drive    --state-dir dir --assets dir --workspace dir --children k --poll d --stagger d --seed-fork --single-shot --fork-min n --once --json --mcp-gateway mode --mcp-gateway-binding json|@file --mcp-gateway-control file coordinate <run> as a program, for a run whose every agent unit is a headless child (run --headless): start each ready unit's child, restart a child that ended without reporting, give delegated gate answers, and stop when the run ends (exit 0 on success, 7 otherwise) or waits on a person (exit 10: answer, then drive again)
   tail     --state-dir dir --assets dir --workspace dir --json print where a unit's headless child is by its own CLI's event stream: its last tool call and message, and how its turn ended if it has (--json: the UnitTail)
   explain  --state-dir dir --assets dir --workspace dir explain a unit with its transition, route, checks and effects
   journal  --state-dir dir --assets dir --workspace dir print the journal as JSON Lines
   lock     --state-dir dir --assets dir --workspace dir --json say whether a process holds the run's lock now, and who last held it (read without taking it)
   usage    --state-dir dir --assets dir --workspace dir --run-id id --since-seq N --since-rewind --json print token and reported cost usage grouped by label (--since-seq N or --since-rewind scopes to records after that point; --json: the UsageReport as JSON)
   outputs  --state-dir dir --assets dir --workspace dir --run-id id --since-seq N --since-rewind --json print accepted state outputs, accepted-submission artifacts, and settled child yields ordered by journal seq (--since-seq N or --since-rewind scopes to records after that point; --json: the OutputsReport as JSON)
+  mcp-report --state-dir dir --assets dir --workspace dir --run-id id --json print two-state MCP gateway delivery telemetry for <run> (--json: the MCPTelemetryReport as JSON)
   dead-ends --variant name=JSON --json list every route of <definition> into a stopped or stalled terminal: its trigger and whether one answer takes it (--variant: per options value)
   check     check <definition> without a model: lint, calibration and simulation
   models   --json list the model tiers, agent labels, and --model-map routing keys <definition> uses (--json: DefModels)
   profiles --profile-file file --workspace dir --json list available run profiles from user and workspace profiles.toml files (--json: ProfileCatalog)
+  gateway  serve <def> [flags] host an out-of-process loopback MCP gateway daemon
 Read this command's --help and correct its arguments, then run it again.
 `
 	var er bytes.Buffer
@@ -1137,7 +1165,7 @@ func TestPromptClaimRefusedExitCode(t *testing.T) {
 // codes: a second agent's claim and a done on a retired name are 4, a refused
 // output is 5.
 func TestPagedVerbsExitCodes(t *testing.T) {
-	e := newCLIEnv(t)
+	e := newCLIEnvMaxRefusals(t, 1)
 	run := e.start("agent-cli")
 	sd := []string{"--state-dir", e.state}
 	verb := func(args ...string) (int, string, string) {

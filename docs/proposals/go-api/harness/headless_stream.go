@@ -88,6 +88,22 @@ type HeadlessReading struct {
 	// launch's stdout stream alone, so resume normalization subtracts the prior
 	// launch's baseline cache drops iff CumulativeCacheDrops is true.
 	CumulativeCacheDrops bool
+	// MCPCalls are the MCP tool invocations observed in the child's public
+	// stdout event stream, in stream observation order.
+	MCPCalls []ObservedMCPCall
+}
+
+// ObservedMCPCall is one MCP tool invocation extracted from a headless CLI's
+// public output stream.
+type ObservedMCPCall struct {
+	StreamCallID string    `json:"streamCallId,omitempty"`
+	Server       string    `json:"server"`
+	Tool         string    `json:"tool"`
+	ArgsDigest   string    `json:"argsDigest,omitempty"`
+	Status       string    `json:"status"` // "completed" | "error" | "in_progress"
+	ResultDigest string    `json:"resultDigest,omitempty"`
+	Timestamp    time.Time `json:"timestamp,omitzero"`
+	SeqIndex     int       `json:"seqIndex"`
 }
 
 // HasResponse reports whether the stream shows the model has begun responding
@@ -95,6 +111,24 @@ type HeadlessReading struct {
 // Headless readers that do not set ResponseStarted explicitly.
 func (r HeadlessReading) HasResponse() bool {
 	return r.ResponseStarted || r.LastTool != "" || r.LastMessage != "" || r.End != HeadlessEndNone
+}
+
+// Equal reports whether r and other carry identical stream readings.
+func (r HeadlessReading) Equal(other HeadlessReading) bool {
+	return r.End == other.End &&
+		r.Detail == other.Detail &&
+		r.ResetsAt == other.ResetsAt &&
+		r.LastTool == other.LastTool &&
+		r.LastMessage == other.LastMessage &&
+		r.Tokens == other.Tokens &&
+		r.Usage == other.Usage &&
+		r.Session == other.Session &&
+		r.CumulativeCost == other.CumulativeCost &&
+		r.ResponseStarted == other.ResponseStarted &&
+		r.LastTurnAggregated == other.LastTurnAggregated &&
+		r.PerCallTurnUsage == other.PerCallTurnUsage &&
+		r.CumulativeCacheDrops == other.CumulativeCacheDrops &&
+		slices.Equal(r.MCPCalls, other.MCPCalls)
 }
 
 // HeadlessMCPServer is one MCP server's initialization status as reported by a
@@ -368,6 +402,53 @@ const (
 	claudeInitScanLines      = 200
 )
 
+func buildMCPKnownServersAndReverseMap(rawNames []string) ([]string, map[string]string) {
+	if len(rawNames) == 0 {
+		return nil, nil
+	}
+	known := make([]string, 0, len(rawNames)*2)
+	toRaw := make(map[string]string, len(rawNames)*2)
+	for _, name := range rawNames {
+		if name == "" {
+			continue
+		}
+		if _, seen := toRaw[name]; !seen {
+			known = append(known, name)
+			toRaw[name] = name
+		}
+	}
+	for _, name := range rawNames {
+		if name == "" {
+			continue
+		}
+		norm := form.NormalizeClaudeMCPServerSegment(name)
+		if norm == "" || norm == name || form.CheckMCPServerName(norm) != nil {
+			continue
+		}
+		if _, exists := toRaw[norm]; !exists {
+			known = append(known, norm)
+			toRaw[norm] = name
+		}
+	}
+	return known, toRaw
+}
+
+func hasNonNullJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func parseOptionalJSONTimestamp(raw json.RawMessage) time.Time {
+	if !hasNonNullJSON(raw) {
+		return time.Time{}
+	}
+	var ts time.Time
+	if json.Unmarshal(bytes.TrimSpace(raw), &ts) != nil {
+		return time.Time{}
+	}
+	return ts
+}
+
 func parseHeadlessInitEvent(rawServers []HeadlessMCPServer, rawTools json.RawMessage) HeadlessInit {
 	var servers []HeadlessMCPServer
 	var knownNames []string
@@ -380,6 +461,7 @@ func parseHeadlessInitEvent(rawServers []HeadlessMCPServer, rawTools json.RawMes
 		servers = append(servers, HeadlessMCPServer{Name: name, Status: status})
 		knownNames = append(knownNames, name)
 	}
+	knownForParse, toRawServer := buildMCPKnownServersAndReverseMap(knownNames)
 	hi := HeadlessInit{Observed: true, MCPServers: servers}
 	trimmedTools := bytes.TrimSpace(rawTools)
 	if len(trimmedTools) > 0 && !bytes.Equal(trimmedTools, []byte("null")) {
@@ -398,7 +480,10 @@ func parseHeadlessInitEvent(rawServers []HeadlessMCPServer, rawTools json.RawMes
 					continue
 				}
 				hi.Tools = append(hi.Tools, t)
-				if srv, toolName, ok := form.ParseMCPToolServer(t, knownNames); ok && toolName != "*" {
+				if srv, toolName, ok := form.ParseMCPToolServer(t, knownForParse); ok && toolName != "*" {
+					if rawSrv, mapped := toRawServer[srv]; mapped {
+						srv = rawSrv
+					}
 					counts[srv]++
 				}
 			}
@@ -565,6 +650,7 @@ func decodeClaudeSinceLastCost(raw json.RawMessage) (present bool, usd float64, 
 }
 
 type claudeHeadlessContent struct {
+	ID    string          `json:"id"`
 	Type  string          `json:"type"`
 	Text  string          `json:"text"`
 	Name  string          `json:"name"`
@@ -712,6 +798,11 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 	turnIdxByID := map[string]int{}
 	turnSpanStart := 0
 	var results []resultEntry
+	var knownMCPForParse []string
+	var toRawMCPServer map[string]string
+	mcpCallIdxByID := map[string]int{}
+	mcpSeq := 0
+	emptyArgsDigest, _ := form.CanonicalMCPArgsDigest(nil)
 
 	parse := func(line []byte) {
 		var e struct {
@@ -724,6 +815,8 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 			Usage        *claudeAssistantUsage `json:"usage"`
 			TotalCostUSD *float64              `json:"total_cost_usd"`
 			SinceLastRaw json.RawMessage       `json:"model_usage_since_last_result"`
+			MCPServers   []HeadlessMCPServer   `json:"mcp_servers"`
+			RawTimestamp json.RawMessage       `json:"timestamp"`
 		}
 		if json.Unmarshal(line, &e) != nil {
 			return
@@ -756,7 +849,89 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 					turns = append(turns, entry)
 				}
 			}
+			evTime := parseOptionalJSONTimestamp(e.RawTimestamp)
+			for _, c := range msg.Content {
+				if c.Type != "tool_use" {
+					continue
+				}
+				srv, toolName, ok := form.ParseMCPToolServer(c.Name, knownMCPForParse)
+				if !ok || toolName == "*" {
+					continue
+				}
+				if rawSrv, mapped := toRawMCPServer[srv]; mapped {
+					srv = rawSrv
+				}
+				argsDigest, _ := form.CanonicalMCPArgsDigest(c.Input)
+				callID := strings.TrimSpace(c.ID)
+				if callID != "" {
+					if idx, seen := mcpCallIdxByID[callID]; seen {
+						r.MCPCalls[idx].Server = srv
+						r.MCPCalls[idx].Tool = toolName
+						if argsDigest != "" && (argsDigest != emptyArgsDigest || r.MCPCalls[idx].ArgsDigest == "") {
+							r.MCPCalls[idx].ArgsDigest = argsDigest
+						}
+						if r.MCPCalls[idx].Timestamp.IsZero() && !evTime.IsZero() {
+							r.MCPCalls[idx].Timestamp = evTime
+						}
+						continue
+					}
+					mcpCallIdxByID[callID] = len(r.MCPCalls)
+				}
+				r.MCPCalls = append(r.MCPCalls, ObservedMCPCall{
+					StreamCallID: callID,
+					Server:       srv,
+					Tool:         toolName,
+					ArgsDigest:   argsDigest,
+					Status:       "in_progress",
+					Timestamp:    evTime,
+					SeqIndex:     mcpSeq,
+				})
+				mcpSeq++
+			}
 			applyClaudeHeadlessContent(&r, msg.Content)
+		case "user":
+			if len(e.Message) > 0 {
+				var msg struct {
+					Content json.RawMessage `json:"content"`
+				}
+				if json.Unmarshal(e.Message, &msg) == nil {
+					trimmedContent := bytes.TrimSpace(msg.Content)
+					if len(trimmedContent) > 0 && trimmedContent[0] == '[' {
+						var blocks []struct {
+							Type      string          `json:"type"`
+							ToolUseID string          `json:"tool_use_id"`
+							IsError   bool            `json:"is_error"`
+							Content   json.RawMessage `json:"content"`
+						}
+						if json.Unmarshal(trimmedContent, &blocks) == nil {
+							for _, blk := range blocks {
+								if blk.Type != "tool_result" {
+									continue
+								}
+								id := strings.TrimSpace(blk.ToolUseID)
+								if id == "" {
+									continue
+								}
+								idx, ok := mcpCallIdxByID[id]
+								if !ok {
+									continue
+								}
+								if blk.IsError {
+									r.MCPCalls[idx].Status = "error"
+								} else {
+									r.MCPCalls[idx].Status = "completed"
+								}
+								if hasNonNullJSON(blk.Content) {
+									if d, err := form.CanonicalJSONDigest(blk.Content); err == nil {
+										r.MCPCalls[idx].ResultDigest = d
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			applyClaudeHeadlessTail(&r, &limited, &resets, &e.claudeHeadlessTailFields)
 		case "system":
 			if e.Subtype == "init" {
 				if e.SessionID != "" {
@@ -764,6 +939,15 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 				}
 				if m := decodeModelName(e.RawModel); isRealClaudeModel(m) {
 					streamModel = m
+				}
+				if len(e.MCPServers) > 0 {
+					rawNames := make([]string, 0, len(e.MCPServers))
+					for _, s := range e.MCPServers {
+						if n := strings.TrimSpace(s.Name); n != "" {
+							rawNames = append(rawNames, n)
+						}
+					}
+					knownMCPForParse, toRawMCPServer = buildMCPKnownServersAndReverseMap(rawNames)
 				}
 			}
 			applyClaudeHeadlessTail(&r, &limited, &resets, &e.claudeHeadlessTailFields)
@@ -930,14 +1114,22 @@ type codexHeadlessTailEvent struct {
 	Type string `json:"type"`
 	Code string `json:"code"`
 	Item struct {
-		Type    string `json:"type"`
-		Text    string `json:"text"`
-		Command string `json:"command"`
-		Server  string `json:"server"`
-		Tool    string `json:"tool"`
-		Query   string `json:"query"`
-		Message string `json:"message"`
-		Changes []struct {
+		ID             string            `json:"id"`
+		Type           string            `json:"type"`
+		Text           string            `json:"text"`
+		Command        string            `json:"command"`
+		Server         string            `json:"server"`
+		Tool           string            `json:"tool"`
+		Status         string            `json:"status"`
+		Arguments      json.RawMessage   `json:"arguments"`
+		ArgumentsSpill *CodexMCPSpillRef `json:"arguments_spill"`
+		Result         json.RawMessage   `json:"result"`
+		ResultSpill    *CodexMCPSpillRef `json:"result_spill"`
+		Error          json.RawMessage   `json:"error"`
+		ErrorSpill     *CodexMCPSpillRef `json:"error_spill"`
+		Query          string            `json:"query"`
+		Message        string            `json:"message"`
+		Changes        []struct {
 			Path string `json:"path"`
 			Kind string `json:"kind"`
 		} `json:"changes"`
@@ -975,7 +1167,7 @@ func applyCodexHeadlessTail(r *HeadlessReading, e *codexHeadlessTailEvent) {
 			if strings.TrimSpace(e.Item.Command) != "" {
 				r.LastTool = oneLineCut(e.Item.Command)
 			}
-		case "mcp_tool_call":
+		case "mcp_tool_call", "mcpToolCall":
 			if s := strings.TrimSpace(e.Item.Server + " " + e.Item.Tool); s != "" {
 				r.LastTool = oneLineCut(s)
 			}
@@ -1071,14 +1263,18 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 	hasLastTotal := false
 	var fallbackTotal codexRolloutTokenUsage
 	var sawToolInTurn bool
+	mcpCallIdxByID := map[string]int{}
+	mcpSeq := 0
+	emptyArgsDigest, _ := form.CanonicalMCPArgsDigest(nil)
 	parse := func(line []byte) {
 		var e struct {
 			codexHeadlessTailEvent
-			ThreadID string                  `json:"thread_id"`
-			RawModel json.RawMessage         `json:"model"`
-			Last     *codexRolloutTokenUsage `json:"last"`
-			Total    *codexRolloutTokenUsage `json:"total"`
-			Usage    *struct {
+			ThreadID     string                  `json:"thread_id"`
+			RawModel     json.RawMessage         `json:"model"`
+			RawTimestamp json.RawMessage         `json:"timestamp"`
+			Last         *codexRolloutTokenUsage `json:"last"`
+			Total        *codexRolloutTokenUsage `json:"total"`
+			Usage        *struct {
 				Input      int64 `json:"input_tokens"`
 				Cached     int64 `json:"cached_input_tokens"`
 				CacheWrite int64 `json:"cache_write_input_tokens"`
@@ -1105,6 +1301,95 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 			case "", "agent_message", "reasoning", "error":
 			default:
 				sawToolInTurn = true
+			}
+			if e.Item.Type == "mcp_tool_call" || e.Item.Type == "mcpToolCall" {
+				mcpItem := e.Item
+				var argsDigest string
+				hasExplicitArgs := false
+				if mcpItem.ArgumentsSpill != nil {
+					argsDigest = cmp.Or(mcpItem.ArgumentsSpill.CanonicalSHA256, mcpItem.ArgumentsSpill.SHA256)
+					hasExplicitArgs = argsDigest != ""
+				} else if hasNonNullJSON(mcpItem.Arguments) {
+					if d, err := form.CanonicalMCPArgsDigest(mcpItem.Arguments); err == nil {
+						argsDigest = d
+						hasExplicitArgs = true
+					}
+				}
+				var resultDigest string
+				if mcpItem.ResultSpill != nil {
+					resultDigest = cmp.Or(mcpItem.ResultSpill.CanonicalSHA256, mcpItem.ResultSpill.SHA256)
+				} else if hasNonNullJSON(mcpItem.Result) {
+					if d, err := form.CanonicalJSONDigest(mcpItem.Result); err == nil {
+						resultDigest = d
+					}
+				}
+				status := "in_progress"
+				if e.Type == "item.completed" {
+					itemStatus := strings.ToLower(strings.TrimSpace(mcpItem.Status))
+					if mcpItem.ErrorSpill != nil || hasNonNullJSON(mcpItem.Error) || itemStatus == "failed" || itemStatus == "error" {
+						status = "error"
+					} else {
+						status = "completed"
+					}
+				}
+				evTime := parseOptionalJSONTimestamp(e.RawTimestamp)
+				itemID := strings.TrimSpace(mcpItem.ID)
+				idx := -1
+				if itemID != "" {
+					if existing, seen := mcpCallIdxByID[itemID]; seen {
+						idx = existing
+					}
+				} else if e.Type != "item.started" {
+					for i := len(r.MCPCalls) - 1; i >= 0; i-- {
+						if r.MCPCalls[i].StreamCallID == "" &&
+							r.MCPCalls[i].Status == "in_progress" &&
+							r.MCPCalls[i].Server == mcpItem.Server &&
+							r.MCPCalls[i].Tool == mcpItem.Tool {
+							idx = i
+							break
+						}
+					}
+				}
+				if idx >= 0 {
+					if mcpItem.Server != "" {
+						r.MCPCalls[idx].Server = mcpItem.Server
+					}
+					if mcpItem.Tool != "" {
+						r.MCPCalls[idx].Tool = mcpItem.Tool
+					}
+					if hasExplicitArgs {
+						r.MCPCalls[idx].ArgsDigest = argsDigest
+					} else if r.MCPCalls[idx].ArgsDigest == "" {
+						r.MCPCalls[idx].ArgsDigest = emptyArgsDigest
+					}
+					if e.Type == "item.completed" || r.MCPCalls[idx].Status == "in_progress" {
+						r.MCPCalls[idx].Status = status
+					}
+					if resultDigest != "" {
+						r.MCPCalls[idx].ResultDigest = resultDigest
+					}
+					if r.MCPCalls[idx].Timestamp.IsZero() && !evTime.IsZero() {
+						r.MCPCalls[idx].Timestamp = evTime
+					}
+				} else {
+					if !hasExplicitArgs {
+						argsDigest = emptyArgsDigest
+					}
+					if itemID != "" {
+						mcpCallIdxByID[itemID] = len(r.MCPCalls)
+					}
+					r.MCPCalls = append(r.MCPCalls, ObservedMCPCall{
+						StreamCallID: itemID,
+						Server:       mcpItem.Server,
+						Tool:         mcpItem.Tool,
+						ArgsDigest:   argsDigest,
+						Status:       status,
+						ResultDigest: resultDigest,
+						Timestamp:    evTime,
+						SeqIndex:     mcpSeq,
+					})
+					mcpSeq++
+				}
 			}
 		}
 		applyCodexHeadlessTail(&r, &e.codexHeadlessTailEvent)
