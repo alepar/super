@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.40.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.40.0`. GitHub installs use `plugin-v0.40.0`.
+
+### What changed
+
+- Stall detection requires evidence of a model turn. Running tools, commands, and background tasks defer liveness deadlines while the engine can observe them.
+- Headless children report activity through their event streams, including Codex ephemeral forks that have no rollout file. Native children with transcript support report activity through their driven session transcripts.
+- Unobservable children whose leases expire prompt a `quiet` check. Coordinators can confirm the child is alive or report a confirmed exit using the existing heartbeat commands.
+
+### Upgrading
+
+- Status consumers should handle `UnitQuiet` and `NextStatusQuiet`. `NextResult.Quiet` contains lease check-ins and `NextResult.Stalled` contains observed model-turn stalls. Read journals containing a `quiet` heartbeat with v0.40.0 or later.
+- Custom adapters implement `Headless.ReadActivity` for headless streams and `TranscriptReader.TurnActivity` for native transcripts. Use `ActivityUnknown` when the stream or transcript cannot establish the phase.
+
 ## v0.39.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
