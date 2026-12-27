@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.43.2
+
+- Antigravity headless launches accept model slugs with an embedded effort tier. The slug controls effort, the CLI receives a single model selection, and the launch journal and usage report the selected effort.
+- Unsuffixed model slugs continue to support workflow defaults and retry escalation. If a profile explicitly pairs a suffixed slug with a conflicting effort, preflight reports the pair. Use an unsuffixed slug for dynamic effort, match the configured effort to the suffix, or remove the override.
+
 ## v0.43.1
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
