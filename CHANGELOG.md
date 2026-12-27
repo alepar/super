@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.42.0
+
+The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
+at tag `docs/proposals/go-api/v0.42.0`. GitHub installs use `plugin-v0.42.0`.
+
+### What changed
+
+- Added the standalone `mcpgw` gateway with scoped launch credentials, catalog filtering, and on-disk receipts. Workflow clients can embed the gateway or attach to a loopback daemon started with `gateway serve`. The daemon defaults to a private runtime location for its control file.
+- Added `mcp-report` and MCP delivery telemetry, including parent links, usage tags, and time waiting on tools. Codex app-server captures raw MCP call fields in local traces and stores large fields separately.
+- File-delivered `wf done` output can be corrected and resubmitted on the same attempt. Use `RetryPolicy.MaxRefusals(n)` to set the per-attempt cap.
+- Added `wf.RunIsolated` for typed sub-runs with disjoint state and explicit gateway configuration.
+
+### Upgrading
+
+- File-delivery refusals keep the attempt open until the configured cap, which defaults to five. Use `MaxRefusals(1)` when the first refusal should spend the attempt.
+- Workflow clients can opt in to the gateway through `Registration.ResolverFactory` and `RequireGateway`. See the [gateway reference](docs/proposals/go-api/README.md#mcp-gateway-mcpgw-dual-hosting-and-wfrunisolated).
+- SQLite fold caches rebuild automatically at version 15.
+
 ## v0.41.0
 
 The engine module is `github.com/alepar/super-workflow/docs/proposals/go-api`
