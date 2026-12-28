@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.45.0
+
+- Anchor file operations below trusted engine directories and reject unsafe entries. State and stop paths now handle symlinks and non-regular files without following or waiting on them.
+- Keep headless launches within Unix socket path limits with a short temporary directory fallback. Configure the child temporary directory and seed sandbox independently, and render shell workdir guidance for the active harness.
+- Report prompt-cache resets and peak concurrent forks by parent session. Workflows can cap concurrent forks per parent and shard fan-out across parent sessions on supported harnesses.
+- Expand MCP gateway support with paginated catalogs, private receipts, required-gateway liveness checks, timeout and delivery telemetry, single-flight resolution, and JSON Schema checks. `wf.RunIsolated` can report usage, apply a budget, and resume a persisted run.
+- The MCP file store preserves exact payload bytes and verifies canonical JSON digests by default. Existing records with canonical JSON digests remain readable. Stores using a different digest contract can configure the matching digest function.
+
 ## v0.44.0
 
 - Status can show a provisional phase ETA for expandable spawn graphs, requery maps, and manually tracked open phases once enough timing data is available. The range uses currently known work and can change as work is added. Open phases keep the `≥` count and `(scope open)` label.
