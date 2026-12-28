@@ -1,11 +1,20 @@
 # Changelog
 
-## Unreleased
+## v0.46.0
+
+The Go module is `github.com/alepar/super` at tag `v0.46.0`. GitHub plugin installs use `plugin-v0.46.0`.
+
+### What changed
 
 - Renamed the repository to `alepar/super` and moved the Go engine module to the repository root (`github.com/alepar/super`), with the engine guide at `docs/ENGINE.md` and `COORDINATOR.md` at the repository root.
 - Switched workflow compilation to standard Go module dependency management (`go get github.com/alepar/super@vX.Y.Z`) instead of `verify-release.py` and plugin-bundled Go engine source.
 - Renamed the default run profile paths to `${XDG_CONFIG_HOME:-$HOME/.config}/super/profiles.toml` (user) and `.super/profiles.toml` (`wf.DefaultRepoProfilePath`), falling back automatically to `${XDG_CONFIG_HOME:-$HOME/.config}/super-workflow/profiles.toml` and `.super-workflow/profiles.toml` when the `super` paths do not exist.
 - Renamed and expanded the packaged skills to four skills: `super` (author, verify, build, and drive Go workflow definitions), `super-eval` (checkpoint baselines and matched-fork sliced A/B evaluation), `super-optimize` (usage telemetry and transcript optimization), and `super-feedback` (scrubbed, user-approved upstream issue filing to `alepar/super`).
+
+### Upgrading
+
+- Change workflow imports to `github.com/alepar/super/...`, pin `github.com/alepar/super@v0.46.0`, and run `go mod tidy` before building.
+- Move existing plugin installs to `super@super` using the [migration steps](packaging/README.md#migrate-from-super-workflow-v045x---v0460). Existing profile files at the legacy paths still work when there is no profile file at the new path.
 
 ## v0.45.0
 

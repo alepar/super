@@ -13,11 +13,11 @@
       "repository": "https://github.com/alepar/super",
       "source": {
         "path": "plugins/super",
-        "ref": "plugin-v0.45.0",
+        "ref": "plugin-v0.46.0",
         "source": "git-subdir",
         "url": "https://github.com/alepar/super.git"
       },
-      "version": "0.45.0"
+      "version": "0.46.0"
     }
   ]
 }

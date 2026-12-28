@@ -16,7 +16,7 @@ the marketplace directory at its absolute path while it is registered.
 Use the same source commit and version for both harnesses.
 
 ```sh
-python3 scripts/package-plugin.py --ref HEAD --version 0.45.0 --output "$PWD/plugin-release"
+python3 scripts/package-plugin.py --ref v0.46.0 --output "$PWD/plugin-release"
 marketplace="$PWD/plugin-release/marketplace"
 ```
 
