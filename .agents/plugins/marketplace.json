@@ -1,17 +1,17 @@
 {
-  "name": "super-workflow-framework",
+  "name": "super",
   "plugins": [
     {
       "category": "Developer Tools",
-      "name": "super-workflow",
+      "name": "super",
       "policy": {
         "installation": "AVAILABLE"
       },
       "source": {
-        "path": "plugins/super-workflow",
+        "path": "plugins/super",
         "ref": "plugin-v0.45.0",
         "source": "git-subdir",
-        "url": "https://github.com/alepar/super-workflow.git"
+        "url": "https://github.com/alepar/super.git"
       }
     }
   ]

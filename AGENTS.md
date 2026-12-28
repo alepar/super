@@ -1,13 +1,13 @@
-# Contributing to super-workflow
+# Contributing to super
 
-The Go engine is in `docs/proposals/go-api`. It requires Go 1.26 or later.
-The module path is `github.com/alepar/super-workflow/docs/proposals/go-api`.
-The [engine guide](docs/proposals/go-api/README.md) describes its API and
+The Go engine is at the repository root. It requires Go 1.26 or later.
+The module path is `github.com/alepar/super`.
+The [engine guide](docs/ENGINE.md) describes its API and
 the [public vision](SUPER-WORKFLOW-VISION.md) explains the design.
 
 ## Build and test
 
-From the engine module, run the formatting, build and test checks.
+From the repository root, run the formatting, build and test checks.
 
 ```sh
 gofmt -l .
@@ -16,15 +16,14 @@ go test -count=1 -p 2 ./...
 GOOS=darwin GOARCH=arm64 go build ./...
 ```
 
-Regenerate `OUTPUT.txt` with `bash scripts/regen-output.sh` in that module
+Regenerate `OUTPUT.txt` with `bash scripts/regen-output.sh`
 when a change affects the generated examples. The excerpt test compares
 the checked-in file with fresh output.
 
-From the repository root, run `bash scripts/test-authoring-skill.sh` and
-`python3 scripts/test-package-plugin.py` for any change to a file listed
-in `packaging/payload-files.txt`, the packaged skill, the plugin manifests
-or the release tooling. Both tests read from the committed tree. The
-[release guide](packaging/README.md) covers the staged checkers and
+Run `bash scripts/test-authoring-skill.sh` and
+`python3 scripts/test-package-plugin.py` for any change to the packaged skills,
+the plugin manifests or the release tooling. Both tests read from the committed
+tree. The [release guide](packaging/README.md) covers the staged catalogs and
 native install smoke.
 
 ## Contribute
@@ -36,13 +35,16 @@ verification commands and results when handing off a change.
 
 ### Keep the authoring skill current
 
-The authoring skill (`skills/super-workflow/SKILL.md` and `workflow-checks.md`) teaches
-agents to write workflow definitions. A change that adds or alters something a workflow
-author uses updates the skill in the same change: a builder API, a dispatch or step
+The authoring skill (`skills/super/SKILL.md` and `skills/super/workflow-checks.md`) teaches
+agents to write workflow definitions; companion skills cover checkpoint evaluation
+(`skills/super-eval/SKILL.md`), telemetry and transcript optimization
+(`skills/super-optimize/SKILL.md`), and scrubbed upstream issue reporting
+(`skills/super-feedback/SKILL.md`). A change that adds or alters something a workflow
+author uses updates the relevant skill in the same change: a builder API, a dispatch or step
 option, prompt template syntax, a lint, a `wftest` helper, or a rule for how a
 definition must be written. Say in the handoff which skill text changed, or that the
 change has nothing an author acts on. Runner flags, journal shapes and driving protocol
-belong in the engine guide and `COORDINATOR.md`, not in the skill.
+belong in `docs/ENGINE.md` and `COORDINATOR.md`, not in the skill.
 
 ### Text that is parsed
 
@@ -67,8 +69,8 @@ belong in the engine guide and `COORDINATOR.md`, not in the skill.
 - The gate refuses a new parsing site that is not in `parsing-allowlist.txt`. Adding a line
   there needs a reason a reviewer will accept: an external tool's output parsed in its
   adapter is one; convenience is not.
-- The allowlist is `docs/proposals/go-api/parsing-allowlist.txt`, checked by
-  `TestParsingAllowlist` in that module (`go test -run TestParsingAllowlist -v .` prints
+- The allowlist is `parsing-allowlist.txt`, checked by
+  `TestParsingAllowlist` (`go test -run TestParsingAllowlist -v .` prints
   its totals). A count may go down, never up without a reviewed reason; when you remove a
   site, lower or delete its line.
 

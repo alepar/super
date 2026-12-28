@@ -1,8 +1,8 @@
-# Super-workflow
+# Super
 
 In many tasks, the result of one step determines what an AI agent should do next. A prompt can describe the steps, but when a conversation is shortened or a new session begins, the agent can lose track of what has already happened. We address this problem by keeping a record of the work outside the conversation and using it to guide the next step, even when a different agent takes over.
 
-Super-workflow gives an agent access to a workflow through a local **command-line interface (CLI)**. The agent calls `next` to find out what to do. After the work is done, the agent reports the result through the CLI. Behind that interface is an **agentic graph**: a description of the steps in a task and how the result of one step determines which steps can follow. An author can define a graph for a single question or reuse it for many runs. The goal is for the same definition to work across the tools that host agents.
+Super gives an agent access to a workflow through a local **command-line interface (CLI)**. The agent calls `next` to find out what to do. After the work is done, the agent reports the result through the CLI. Behind that interface is an **agentic graph**: a description of the steps in a task and how the result of one step determines which steps can follow. An author can define a graph for a single question or reuse it for many runs. The goal is for the same definition to work across the tools that host agents.
 
 ## When to define a step
 
@@ -12,11 +12,11 @@ How much of the procedure should the author specify? How many agents should carr
 
 ## How a run works
 
-The author writes the graph in Go. Some steps need an agent to interpret evidence or make a judgment. Others can run a command, check a file or combine earlier results. For each step, the author specifies what information it needs, what it should return and how to use the answer. This lets the engine give the agent instructions for the work at hand. [Definition and five-minute tour](docs/proposals/go-api/README.md)
+The author writes the graph in Go against `github.com/alepar/super` (`go get github.com/alepar/super@vX.Y.Z`). Some steps need an agent to interpret evidence or make a judgment. Others can run a command, check a file or combine earlier results. For each step, the author specifies what information it needs, what it should return and how to use the answer. This lets the engine give the agent instructions for the work at hand. [Definition and five-minute tour](docs/ENGINE.md)
 
-The agent driving the run is called the coordinator. Its `next` command can return several independent assignments when the host has room for them. Each worker claims an assignment through the CLI, reads its instructions and returns its result in the form the author specified. The worker can use `validate` to catch a missing field and correct it without spending an attempt. Once a result is accepted, the graph determines whether it goes to review, triggers a command or completes the job. [Coordinator protocol](docs/proposals/go-api/COORDINATOR.md)
+The agent driving the run is called the coordinator. Its `next` command can return several independent assignments when the host has room for them. Each worker claims an assignment through the CLI, reads its instructions and returns its result in the form the author specified. The worker can use `validate` to catch a missing field and correct it without spending an attempt. Once a result is accepted, the graph determines whether it goes to review, triggers a command or completes the job. [Coordinator protocol](COORDINATOR.md)
 
-The engine keeps a journal so that a new session can continue the same run from its recorded workspace and state directory. The journal tells the coordinator which results the run accepted. For work that changes another system, recovery can also require checking that system. Suppose the journal records an intent to publish a file and the process then stops. The file might already be at its destination. The graph can direct the next worker to check before publishing again. [Resumable pipeline](docs/proposals/go-api/examples/resumable/def.go)
+The engine keeps a journal so that a new session can continue the same run from its recorded workspace and state directory. The journal tells the coordinator which results the run accepted. For work that changes another system, recovery can also require checking that system. Suppose the journal records an intent to publish a file and the process then stops. The file might already be at its destination. The graph can direct the next worker to check before publishing again. [Resumable pipeline](examples/resumable/def.go)
 
 ## What belongs in the engine
 
@@ -36,16 +36,16 @@ The environment that runs an agent is its *harness*. The harness starts workers 
 implementation, review and repair. Workers can make independent changes in
 separate worktrees. The workflow tests and reviews the combined result, then
 reports what passed, what remains open, and whether a person needs to make a
-decision. The [feature example](docs/proposals/go-api/examples/feature/README.md)
+decision. The [feature example](examples/feature/README.md)
 covers these steps and shows how to reserve the merge decision.
 
 **A product experiment.** A workflow could also take an idea through development, deploy it, run an A/B experiment and make a launch decision. Its owner would authorize those actions and specify how long to measure the result, what evidence would justify launch and what to do if the result were inconclusive. Deployment would need a way to check what happened after an interruption. The experiment would need a way to wait for observations before deciding whether to launch or roll back.
 
 ## How a run recovers
 
-Recovery starts with what the worker observed. A failed test command might mean that the code is wrong or that a dependency was unavailable. Those cases need different responses. If a worker stops midway through its assignment, the coordinator can resume it with a specific instruction, start a fresh attempt or follow the workflow’s failure route. A unit awaiting permission through the harness can stay on hold without consuming a retry while independent work continues. A check the run could not perform remains unverified. [Recovery protocol](docs/proposals/go-api/COORDINATOR.md)
+Recovery starts with what the worker observed. A failed test command might mean that the code is wrong or that a dependency was unavailable. Those cases need different responses. If a worker stops midway through its assignment, the coordinator can resume it with a specific instruction, start a fresh attempt or follow the workflow’s failure route. A unit awaiting permission through the harness can stay on hold without consuming a retry while independent work continues. A check the run could not perform remains unverified. [Recovery protocol](COORDINATOR.md)
 
-A retry is useful when another attempt could change the result. A workflow can limit repeated attempts, route the problem to a different step, or finish with a report of what was accomplished and what remains. It asks a person when that person reserved the decision. After an explicit stop, only a person may authorize resumption. The engine records the operator and the reason given for resuming. That record does not establish who was present. · [Retry and fallback examples](docs/proposals/go-api/examples/README.md)
+A retry is useful when another attempt could change the result. A workflow can limit repeated attempts, route the problem to a different step, or finish with a report of what was accomplished and what remains. It asks a person when that person reserved the decision. After an explicit stop, only a person may authorize resumption. The engine records the operator and the reason given for resuming. That record does not establish who was present. · [Retry and fallback examples](examples/README.md)
 
 ## Out of scope, and why
 
@@ -59,16 +59,15 @@ A retry is useful when another attempt could change the result. A workflow can l
 
 ## How we know it works
 
-The first test is how much effort it takes to write a new workflow. A human or an agent should be able to define a one-off job with the existing steps and adapters, inspect its routes, and simulate what happens when a step fails. If each new subject requires a change to the engine, the framework is too costly to reuse. [Tour and simulations](docs/proposals/go-api/examples/tour/sim_test.go)
+The first test is how much effort it takes to write a new workflow. A human or an agent should be able to define a one-off job with the existing steps and adapters, inspect its routes, and simulate what happens when a step fails. If each new subject requires a change to the engine, the framework is too costly to reuse. [Tour and simulations](examples/tour/sim_test.go)
 
 The second test is whether the chosen harness and model can deliver the requested work without supervisor intervention. An evaluation records the revisions used, the requested outcome, what the run delivered and any help it received. Repairing an evaluation environment can reveal problems in later steps. A fresh run must succeed without that help to show the workflow can finish unattended. The same standard applies to a research report, a branch ready to merge or an authorized launch decision.
 
 ## Protocols
 
-- The [coordinator protocol](docs/proposals/go-api/COORDINATOR.md) defines
-  the commands that drive a run.
-- The [authoring skill](skills/super-workflow/SKILL.md) explains how to
-  define, build, and drive a workflow.
+- The [engine guide](docs/ENGINE.md) covers the Go API (`github.com/alepar/super`) and runnable examples.
+- The [coordinator protocol](COORDINATOR.md) defines the commands that drive a run.
+- The packaged skills cover workflow authoring and driving ([`super`](skills/super/SKILL.md)), spend and reliability optimization ([`super-optimize`](skills/super-optimize/SKILL.md)), checkpoint evaluation and sliced A/B testing ([`super-eval`](skills/super-eval/SKILL.md)), and scrubbed upstream feedback reporting ([`super-feedback`](skills/super-feedback/SKILL.md)).
 
 ## Essential reading
 

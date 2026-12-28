@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise plugin install, pinning, and recovery in one explicit profile."""
+"""Exercise plugin install, Go-deps build, and recovery in one explicit profile."""
 import argparse
 import hashlib
 import json
@@ -8,14 +8,14 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
-import sys
 import tomllib
 
-NAME = "super-workflow"
-MARKET = "super-workflow-framework"
+NAME = "super"
+MARKET = "super"
 PLUGIN = f"{NAME}@{MARKET}"
-ENGINE = "github.com/alepar/super-workflow/docs/proposals/go-api"
+ENGINE = "github.com/alepar/super"
 ROOT = Path(__file__).resolve().parents[1]
+METADATA_FILES = {".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "release.json"}
 
 
 def load(path):
@@ -70,22 +70,45 @@ def process(args, env, cwd, *, timeout=60, check=True):
             child.communicate()
             raise
         if check and child.returncode:
-            raise RuntimeError(f"{Path(args[0]).name} {args[1]} exited {child.returncode}")
+            raise RuntimeError(f"{Path(args[0]).name} {args[1]} exited {child.returncode}: {stderr.strip()}")
     return stdout, stderr, child.returncode
 
 
-def checked_version(root, env, work, snapshot=None):
-    verify = root / "skills/super-workflow/verify-release.py"
-    command = [sys.executable, verify]
+def checked_version(root, snapshot=None):
+    release_file = root / "release.json"
+    if not release_file.is_file():
+        raise RuntimeError(f"missing release.json in {root}")
+    release = json.loads(release_file.read_text())
+    if (release.get("name") != NAME
+            or release.get("engine_module") != ENGINE
+            or release.get("engine_version") != f"v{release.get('version')}"):
+        raise RuntimeError(f"unexpected release identity in {release_file}")
+    files = release.get("files", {})
+    canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+    if release.get("payload_sha256") != hashlib.sha256(canonical).hexdigest():
+        raise RuntimeError("release.json payload_sha256 mismatch")
+    present = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    unlisted = sorted(present - set(files) - METADATA_FILES)
+    if unlisted:
+        raise RuntimeError(f"unlisted files in plugin directory: {', '.join(unlisted)}")
+    for rel, expected_digest in files.items():
+        path = root / rel
+        if not path.is_file():
+            raise RuntimeError(f"missing payload file: {rel}")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected_digest:
+            raise RuntimeError(f"digest mismatch for {rel}")
+    for manifest in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json"):
+        path = root / manifest
+        if path.is_file() and json.loads(path.read_text()).get("version") != release["version"]:
+            raise RuntimeError(f"{manifest} version mismatch")
     if snapshot is not None:
-        command += ["--snapshot", str(snapshot)]
-    result, _, _ = process(command, env, work)
-    return json.loads(result)
+        shutil.copytree(root, snapshot)
+    return release
 
 
-def build(work, env, identity):
-    go_env = dict(env, GOWORK="off", GOTOOLCHAIN="local", GOPROXY="off",
-                  GOFLAGS="-mod=readonly -p=2", GOMAXPROCS="4", GOCACHE=str(work.parent / "go-cache"),
+def build(work, env, identity, local_engine=None):
+    go_env = dict(env, GOWORK="off", GOMAXPROCS="4",
+                  GOCACHE=str(work.parent / "go-cache"),
                   GOTMPDIR=str(work.parent / "go-tmp"))
     (work.parent / "go-tmp").mkdir(exist_ok=True)
     binary = work / "workflow"
@@ -94,23 +117,32 @@ def build(work, env, identity):
         source.mkdir()
         shutil.copyfile(ROOT / "packaging/smoke-workflow.go", source / "main.go")
         process(["go", "mod", "init", "example.com/plugin-smoke"], go_env, source)
-    engine_go = next(line.split()[1] for line in (Path(identity["module"]) / "go.mod").read_text().splitlines()
-                     if line.startswith("go "))
-    process(["go", "mod", "edit", f"-go={engine_go}", f"-require={ENGINE}@{identity['version']}",
-             f"-replace={ENGINE}={identity['module']}"], go_env, source)
-    process(["nice", "-n", "19", "go", "build", "-o", str(binary), "."],
+        if local_engine is not None:
+            engine_dir = local_engine.resolve(strict=True)
+            engine_go = next(
+                line.split()[1] for line in (engine_dir / "go.mod").read_text().splitlines()
+                if line.startswith("go ")
+            )
+            process(["go", "mod", "edit", f"-go={engine_go}",
+                     f"-require={ENGINE}@{identity['engine_version']}",
+                     f"-replace={ENGINE}={engine_dir}"], go_env, source)
+            process(["go", "mod", "tidy"], go_env, source, timeout=240)
+        else:
+            process(["go", "get", f"{ENGINE}@{identity['engine_version']}"],
+                    go_env, source, timeout=240)
+    process(["nice", "-n", "19", "go", "build", "-p=2", "-o", str(binary), "."],
             go_env, source, timeout=240)
     return binary
 
 
 def drive(harness, env, work, bootstrap, identity):
     prompt = (
-        f"Use the installed super-workflow skill to drive an authorized plugin smoke run. "
-        f"Read the loaded skill and verify release {identity['version']} "
-        f"by payload SHA-256 {identity['payload_sha256']} using its installed path. The workflow is already started "
-        f"in {work}. Launch its one worker using the native subagent tool and the brief "
-        "from the engine, and wait on the same next invocation if it blocks. "
-        "Only the native worker may write the receipt or report done. "
+        f"Use the installed super skill to drive an authorized plugin smoke run. "
+        f"Read the loaded skill for plugin release {identity['version']} "
+        f"(engine {identity['engine_version']}, payload SHA-256 {identity['payload_sha256']}). "
+        f"The workflow is already started in {work}. Launch its one worker using the native "
+        "subagent tool and the brief from the engine, and wait on the same next invocation "
+        "if it blocks. Only the native worker may write the receipt or report done. "
         "Use the workflow commands and paths within this workspace. Report the final "
         "result once next ends.\n\n" + bootstrap
     )
@@ -143,10 +175,11 @@ def smoke(args):
         return process([args.harness, "plugin", *command], env, work, check=check)
 
     before = profile_state(args.harness, profile)
-    if any(MARKET in key for section in before.values() for key in section):
+    if any(key == MARKET or key == PLUGIN or key.endswith(f"@{MARKET}")
+           for section in before.values() for key in section):
         raise RuntimeError("smoke marketplace or plugin already exists in this profile")
     plugin_root = market / "plugins" / NAME
-    expected = checked_version(plugin_root, env, work)
+    expected = checked_version(plugin_root)
     install = "install" if args.harness == "claude" else "add"
     uninstall = "uninstall" if args.harness == "claude" else "remove"
     market_registered = False
@@ -155,11 +188,11 @@ def smoke(args):
         market_registered = True
         plugin(install, PLUGIN)
         if args.harness == "codex":
-            plugin_root = profile / "plugins/cache" / MARKET / NAME / expected["version"][1:]
-        saved = checked_version(plugin_root, env, work, work / "pinned-release")
+            plugin_root = profile / "plugins/cache" / MARKET / NAME / expected["version"]
+        saved = checked_version(plugin_root, work / "pinned-release")
         if saved["payload_sha256"] != expected["payload_sha256"] or saved["version"] != expected["version"]:
             raise RuntimeError("installed release identity differs from staged release")
-        binary = build(work, env, saved)
+        binary = build(work, env, saved, args.local_engine)
 
         def wf(verb, *command):
             return process([str(binary), verb, *command, "--state-dir", str(work / "state")],
@@ -195,16 +228,16 @@ def smoke(args):
     pinned = work / "pinned-release"
     restored = work / "relocated release"
     pinned.rename(restored)
-    saved = checked_version(restored, env, work)
+    saved = checked_version(restored)
     if not args.live:
         wf("resume", run_id, "--operator", "smoke", "--reason", "profile restored")
     prior, _, _ = wf("status", run_id, "--json")
-    build(work, env, saved)
+    build(work, env, saved, args.local_engine)
     after, _, _ = wf("status", run_id, "--json")
     if any(json.loads(prior)[key] != json.loads(after)[key]
            for key in ("Phase", "Outcome", "Terminal")):
         raise RuntimeError("run status changed after rebuilding from the same release")
-    print(f"{args.harness}: release pin, removal, relocation and rebuild passed"
+    print(f"{args.harness}: release pin, removal, relocation and Go-deps rebuild passed"
           + (", including native child success" if args.live else ", including operator resume"))
 
 
@@ -214,6 +247,8 @@ def main():
     parser.add_argument("--profile", type=Path, required=True, help="authorized profile directory")
     parser.add_argument("--marketplace", type=Path, required=True)
     parser.add_argument("--workdir", type=Path, required=True, help="new writable run directory")
+    parser.add_argument("--local-engine", type=Path,
+                        help="local github.com/alepar/super checkout for pre-release -replace builds")
     parser.add_argument("--live", action="store_true", help="run a fresh authenticated coordinator session")
     args = parser.parse_args()
 

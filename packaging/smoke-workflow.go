@@ -1,6 +1,6 @@
 package main
 
-import "github.com/alepar/super-workflow/docs/proposals/go-api/wf"
+import "github.com/alepar/super/wf"
 
 type write struct{}
 type answer struct{ OK bool }

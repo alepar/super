@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage a committed super-workflow release for Claude Code and Codex."""
+"""Stage a committed super plugin release for Claude Code and Codex."""
 import argparse
 import hashlib
 import io
@@ -13,17 +13,20 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "super-workflow"
-MARKET = "super-workflow-framework"
-SOURCE = "./plugins/super-workflow"
-DESCRIPTION = "Author and drive Go super-workflow definitions."
+NAME = "super"
+DISPLAY_NAME = "Super"
+MARKET = "super"
+SOURCE = "./plugins/super"
+DESCRIPTION = "Author, drive, evaluate, and optimize Go agent workflows."
+HOMEPAGE = "https://github.com/alepar/super"
+ENGINE_MODULE = "github.com/alepar/super"
 LICENSE = "MIT OR Apache-2.0"
 ALLOWLIST = "packaging/payload-files.txt"
 VERSION_SOURCE = ".claude-plugin/plugin.json"
 CATALOGS = (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json")
 # The repository root catalogs install the staged tree from its release tag.
-REPOSITORY = "https://github.com/alepar/super-workflow.git"
-RELEASE_NAME, RELEASE_EMAIL = "super-workflow release", "release@super-workflow.invalid"
+REPOSITORY = "https://github.com/alepar/super.git"
+RELEASE_NAME, RELEASE_EMAIL = "super release", "release@super.invalid"
 USER_HOME = re.compile(rb"/(?:var/home|home|Users)/[A-Za-z][A-Za-z0-9_.-]+")
 KEY_PREFIX = b"sk-or-" + b"v1-"
 
@@ -72,6 +75,33 @@ def tag_name(version):
     return f"plugin-v{version}"
 
 
+def common_metadata(version):
+    return {
+        "name": NAME,
+        "version": version,
+        "description": DESCRIPTION,
+        "homepage": HOMEPAGE,
+        "repository": HOMEPAGE,
+        "license": LICENSE,
+    }
+
+
+def claude_manifest(common):
+    return encoded({**common, "author": {"name": NAME}})
+
+
+def codex_manifest(common):
+    return encoded({
+        **common,
+        "author": {"name": NAME, "url": HOMEPAGE},
+        "interface": {
+            "displayName": DISPLAY_NAME,
+            "shortDescription": DESCRIPTION,
+        },
+        "skills": "./skills/",
+    })
+
+
 def catalogs(common, claude_source, codex_source):
     return {
         CATALOGS[0]: encoded({
@@ -93,7 +123,7 @@ def catalogs(common, claude_source, codex_source):
 
 
 def root_catalogs(version):
-    common = {"name": NAME, "version": version, "description": DESCRIPTION, "license": LICENSE}
+    common = common_metadata(version)
     source = {"source": "git-subdir", "url": REPOSITORY, "path": SOURCE[2:], "ref": tag_name(version)}
     return catalogs(common, source, source)
 
@@ -123,7 +153,7 @@ def publish(plugin, version, source):
     env = {**os.environ, "GIT_AUTHOR_NAME": RELEASE_NAME, "GIT_AUTHOR_EMAIL": RELEASE_EMAIL,
            "GIT_AUTHOR_DATE": authored, "GIT_COMMITTER_NAME": RELEASE_NAME,
            "GIT_COMMITTER_EMAIL": RELEASE_EMAIL, "GIT_COMMITTER_DATE": committed}
-    commit = git_input(f"super-workflow plugin v{version}\n", "commit-tree", tree, env=env).strip()
+    commit = git_input(f"{NAME} plugin v{version}\n", "commit-tree", tree, env=env).strip()
     git("tag", tag, commit)
     return tag
 
@@ -135,7 +165,7 @@ def git_input(text, *args, env=None):
 
 def stage(output, version, commit):
     files = payload(commit)
-    common = {"name": NAME, "version": version, "description": DESCRIPTION, "license": LICENSE}
+    common = common_metadata(version)
     market = output / "marketplace"
     plugin = market / SOURCE
     write(market, "README.md", files["README.md"])
@@ -144,13 +174,15 @@ def stage(output, version, commit):
     files["release.json"] = encoded({
         "name": NAME,
         "version": version,
+        "engine_module": ENGINE_MODULE,
+        "engine_version": f"v{version}",
         "payload_sha256": hashlib.sha256(canonical).hexdigest(),
         "files": digests,
     })
-    files[".codex-plugin/plugin.json"] = encoded({**common, "skills": "./skills/"})
+    files[".codex-plugin/plugin.json"] = codex_manifest(common)
     for name, data in files.items():
         write(plugin, name, data)
-    write(plugin, ".claude-plugin/plugin.json", encoded({**common, "author": {"name": NAME}}))
+    write(plugin, ".claude-plugin/plugin.json", claude_manifest(common))
     for name, data in catalogs(common, SOURCE, {"source": "local", "path": SOURCE}).items():
         write(market, name, data)
     with zipfile.ZipFile(output / f"{NAME}-{version}-codex.zip", "w") as archive:

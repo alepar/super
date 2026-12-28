@@ -1,0 +1,98 @@
+package wf_test
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	ha "github.com/alepar/super/harness"
+	"github.com/alepar/super/wf"
+)
+
+// Every agent prompt the engine issues opens with the rules for the run,
+// ahead of the definition's own text, whatever that text is: the template is
+// untouched, so the same prompt dispatched raw (outside the engine) carries
+// no rules and no placeholder for them.
+func TestEveryIssuedAgentPromptStartsWithTheRules(t *testing.T) {
+	d, _ := simple("rules-first", wf.PromptText("Do the task.\n", wf.Bound("spec", "the spec")))
+	h := newHarness(t, d, nil)
+	run, ins := handOneUnit(t, h, d)
+	for _, r := range h.kind(run, wf.JournalInstructionIssued) {
+		var data wf.InstructionIssuedData
+		if err := json.Unmarshal(r.Data, &data); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(data.Prompt, wf.RulesForAnyAgent+"\n\n") || !strings.Contains(data.Prompt, "\n\nDo the task.") {
+			t.Fatalf("issued prompt = %q, want the rules first, then the task", data.Prompt)
+		}
+	}
+	f, err := h.e.(*wf.Engine).PromptFetch(run, ins.Name, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(f.Prompt, wf.RulesForAnyAgent+"\n\n") {
+		t.Fatalf("fetched prompt = %q, want the rules first", f.Prompt)
+	}
+	if n := strings.Count(f.Prompt, wf.RulesForAnyAgent); n != 1 {
+		t.Fatalf("the rules appear %d times in the fetched prompt", n)
+	}
+}
+
+// A paged prompt starts with the rules, wrapped to the width like any other
+// text, ahead of the task, and carries them once.
+func TestAPagedPromptStartsWithTheRules(t *testing.T) {
+	d, _ := simple("rules-paged", wf.PromptText("First constraint.\n"+strings.Repeat("long instruction. ", 1400)+"\nLast constraint."))
+	h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true})
+	run, ins := handOneUnit(t, h, d)
+	if err := h.e.Started(run, ins.Name, claim("child")); err != nil {
+		t.Fatal(err)
+	}
+	all := ""
+	for _, page := range feedOf(t, h.e.(*wf.Engine), run, ins.Name, "", ha.Caller{}) {
+		all += page.Delivered
+	}
+	// Paged lines wrap between words, so the text is compared without its
+	// white space.
+	flat := strings.Join(strings.Fields(all), "")
+	rules := strings.Join(strings.Fields(wf.RulesForAnyAgent), "")
+	r, task := strings.Index(flat, rules), strings.Index(flat, "Firstconstraint.longinstruction.")
+	if r < 0 || task < 0 || r > task {
+		t.Fatalf("paged body: rules at %d, task at %d; want the rules ahead of the task", r, task)
+	}
+	if n := strings.Count(flat, rules); n != 1 {
+		t.Fatalf("the paged body carries the rules %d times, want once", n)
+	}
+}
+
+// The rules say what to do, not what counts as cheating (guidance, not
+// containment): the containment lines are gone, the agent CLI rule excepts
+// the engine's own child dispatch, and the hard rules that remain are stated.
+func TestTheRulesGuideAndDoNotPolice(t *testing.T) {
+	all := wf.RulesForThisRun + "\n" + wf.RulesForSpawnBrief
+	for _, gone := range []string{"counts as", "workaround", "work around", "engine's source", "copy run state", "scripts that drive", "use only the commands it prints", "complete result", "via --escalated"} {
+		if strings.Contains(all, gone) {
+			t.Errorf("the rules still hold %q:\n%s", gone, all)
+		}
+	}
+	for _, want := range []string{
+		"Move this run only with the workflow engine's verbs", "ordinary shell work (mkdir, reading files) is your own",
+		"Never edit or delete lock, journal or state files", "flags that bypass a sandbox or approvals",
+		"reach a refused permission or approval another way", "address another run's state",
+		"GitAuthority", "read-only .git", "using sandbox escalation",
+		"except through the engine's child dispatch",
+	} {
+		if !strings.Contains(wf.RulesForThisRun, want) {
+			t.Errorf("the coordinator's rules lack %q:\n%s", want, wf.RulesForThisRun)
+		}
+	}
+	for _, want := range []string{"start another agent CLI except through the child dispatch of the engine", "GitAuthority git add/commit/rebase using sandbox escalation on read-only .git", "run your failed command with --reason saying what blocked you and what you need"} {
+		if !strings.Contains(wf.RulesForSpawnBrief, want) {
+			t.Errorf("the spawn brief's rules lack %q:\n%s", want, wf.RulesForSpawnBrief)
+		}
+	}
+	// A child that cannot fix a refusal fails its unit with what it needs,
+	// so the run routes it: it is not told to report and stop.
+	if !strings.HasSuffix(wf.FixableRefusalTail, "run your failed command with --reason saying what blocked you and what you need, so the run can route it.") {
+		t.Errorf("the fixable refusal's tail does not end in the failed verb: %s", wf.FixableRefusalTail)
+	}
+}

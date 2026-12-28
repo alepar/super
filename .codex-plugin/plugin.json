@@ -1,7 +1,17 @@
 {
-  "description": "Author and drive Go super-workflow definitions.",
+  "author": {
+    "name": "super",
+    "url": "https://github.com/alepar/super"
+  },
+  "description": "Author, drive, evaluate, and optimize Go agent workflows.",
+  "homepage": "https://github.com/alepar/super",
+  "interface": {
+    "displayName": "Super",
+    "shortDescription": "Author, drive, evaluate, and optimize Go agent workflows."
+  },
   "license": "MIT OR Apache-2.0",
-  "name": "super-workflow",
+  "name": "super",
+  "repository": "https://github.com/alepar/super",
   "skills": "./skills/",
   "version": "0.45.0"
 }
