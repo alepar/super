@@ -75,7 +75,9 @@ func TestUsageIsZeroAndHasTokens(t *testing.T) {
 		{FirstTurnAggregated: true},
 		{LastTurnContextTokens: 60},
 		{LastTurnAggregated: true},
+		{CacheComparedTurns: 4},
 		{CacheDropCount: 1},
+		{CacheDropToParentCount: 2},
 		{CacheDropLostTokens: 6000},
 	}
 	for i, u := range turnScalars {
@@ -226,7 +228,9 @@ func TestUsageAdd(t *testing.T) {
 		FirstTurnAggregated:       true,
 		LastTurnContextTokens:     1500,
 		LastTurnAggregated:        true,
+		CacheComparedTurns:        2,
 		CacheDropCount:            1,
+		CacheDropToParentCount:    1,
 		CacheDropLostTokens:       7000,
 	}
 	turnB := Usage{
@@ -238,13 +242,15 @@ func TestUsageAdd(t *testing.T) {
 		FirstTurnAggregated:       false,
 		LastTurnContextTokens:     3200,
 		LastTurnAggregated:        false,
+		CacheComparedTurns:        3,
 		CacheDropCount:            2,
+		CacheDropToParentCount:    1,
 		CacheDropLostTokens:       11000,
 	}
 	sumTurn := turnA.Add(turnB)
 	if sumTurn.FirstTurnInputTokens != 80 || sumTurn.FirstTurnCacheReadTokens != 1000 || sumTurn.FirstTurnCacheWriteTokens != 20 ||
 		!sumTurn.FirstTurnAggregated || sumTurn.LastTurnContextTokens != 3200 || sumTurn.LastTurnAggregated ||
-		sumTurn.CacheDropCount != 3 || sumTurn.CacheDropLostTokens != 18000 {
+		sumTurn.CacheComparedTurns != 5 || sumTurn.CacheDropCount != 3 || sumTurn.CacheDropToParentCount != 2 || sumTurn.CacheDropLostTokens != 18000 {
 		t.Fatalf("turnA.Add(turnB) = %+v", sumTurn)
 	}
 	noFirst := Usage{InputTokens: 50, TotalTokens: 50, LastTurnContextTokens: 900, LastTurnAggregated: true}
@@ -422,7 +428,9 @@ func TestUsageDiff(t *testing.T) {
 			FirstTurnInputTokens:     500,
 			FirstTurnCacheReadTokens: 2000,
 			LastTurnContextTokens:    2500,
+			CacheComparedTurns:       2,
 			CacheDropCount:           1,
+			CacheDropToParentCount:   1,
 			CacheDropLostTokens:      6000,
 		}
 		aTurn := Usage{
@@ -433,14 +441,20 @@ func TestUsageDiff(t *testing.T) {
 			FirstTurnAggregated:      true,
 			LastTurnContextTokens:    4100,
 			LastTurnAggregated:       true,
+			CacheComparedTurns:       5,
 			CacheDropCount:           3,
+			CacheDropToParentCount:   2,
 			CacheDropLostTokens:      19000,
 		}
 		dTurn, cTurn := aTurn.Diff(bTurn)
 		if cTurn || dTurn.FirstTurnInputTokens != 0 || dTurn.FirstTurnCacheReadTokens != 0 || dTurn.FirstTurnCacheWriteTokens != 0 ||
 			dTurn.FirstTurnAggregated || dTurn.LastTurnContextTokens != 4100 || !dTurn.LastTurnAggregated ||
-			dTurn.CacheDropCount != 2 || dTurn.CacheDropLostTokens != 13000 {
+			dTurn.CacheComparedTurns != 3 || dTurn.CacheDropCount != 2 || dTurn.CacheDropToParentCount != 1 || dTurn.CacheDropLostTokens != 13000 {
 			t.Fatalf("aTurn.Diff(bTurn) = (%+v, %v)", dTurn, cTurn)
+		}
+		dTurnClamp, _ := bTurn.Diff(aTurn)
+		if dTurnClamp.CacheComparedTurns != 0 || dTurnClamp.CacheDropCount != 0 || dTurnClamp.CacheDropToParentCount != 0 || dTurnClamp.CacheDropLostTokens != 0 {
+			t.Fatalf("bTurn.Diff(aTurn) did not clamp cache counters: %+v", dTurnClamp)
 		}
 	})
 }

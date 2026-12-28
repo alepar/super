@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // ControlFile is the 0600 JSON discovery descriptor written by an external
@@ -29,7 +30,7 @@ type ControlFile struct {
 }
 
 // WriteControlFile atomically writes cf as 0600 JSON to path (creating parent
-// directories with mode 0700).
+// directories with mode 0700) without following symlinks.
 func WriteControlFile(path string, cf ControlFile) error {
 	if path == "" {
 		return errors.New("mcpgw: empty control file path")
@@ -37,52 +38,17 @@ func WriteControlFile(path string, cf ControlFile) error {
 	if err := form.CheckMCPGatewayToken(cf.AdminToken); err != nil {
 		return fmt.Errorf("%w: invalid admin token: %w", ErrUnauthorized, err)
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	raw, err := json.MarshalIndent(cf, "", "  ")
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
-
-	tmp, err := os.CreateTemp(dir, ".mcpgw-control-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return safefs.WriteFileAtomic(mcpgwAnchor(path), path, raw, 0o600, 0o700, true)
 }
 
 // ReadControlFile reads and validates a ControlFile JSON descriptor from path.
 func ReadControlFile(path string) (ControlFile, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := safefs.ReadFileNoFollow(mcpgwAnchor(path), path)
 	if err != nil {
 		return ControlFile{}, err
 	}
@@ -102,12 +68,14 @@ func ReadControlFile(path string) (ControlFile, error) {
 // ControlServerConfig configures a multi-run loopback ControlServer hosting
 // both /_control/v1/... admin routes and multiplexed /mcp/... launch routes.
 type ControlServerConfig struct {
-	AdminToken      string
-	Factory         ResolverFactory
-	ListenAddr      string
-	DefaultBinding  json.RawMessage
-	DefaultStateDir string
-	ServerOptions   []ServerOption
+	AdminToken         string
+	Factory            ResolverFactory
+	ListenAddr         string
+	DefaultBinding     json.RawMessage
+	DefaultStateDir    string
+	ReceiptsDir        string
+	InventoryProofMode os.FileMode
+	ServerOptions      []ServerOption
 }
 
 type sharedReceiptLog struct {
@@ -149,6 +117,7 @@ func (e *openRunEntry) conflictsWith(rawRef, effectiveRef RunRef, canonBinding [
 // /_control/v1/... alongside multiplexed per-run /mcp/{token}/{server} routes.
 type ControlServer struct {
 	cfg            ControlServerConfig
+	instanceID     string
 	canonDefault   []byte
 	handler        http.Handler
 	controlMux     *http.ServeMux
@@ -198,10 +167,15 @@ func NewControlServer(cfg ControlServerConfig) (*ControlServer, error) {
 		cfg.DefaultBinding = slices.Clone(cfg.DefaultBinding)
 	}
 	cfg.ServerOptions = slices.Clone(cfg.ServerOptions)
+	instID, err := MintToken()
+	if err != nil {
+		return nil, err
+	}
 
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	cs := &ControlServer{
 		cfg:            cfg,
+		instanceID:     instID,
 		canonDefault:   canonDefault,
 		shutdownCtx:    shutdownCtx,
 		shutdownCancel: shutdownCancel,
@@ -234,6 +208,11 @@ func (cs *ControlServer) Addr() string {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	return cs.boundAddr
+}
+
+// InstanceID returns the 128-bit hex instance identifier minted for this ControlServer.
+func (cs *ControlServer) InstanceID() string {
+	return cs.instanceID
 }
 
 func (cs *ControlServer) listenPort() int {
@@ -323,6 +302,45 @@ func (cs *ControlServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := r.URL.Path
+	if path == form.MCPGatewayLivePath {
+		if r.URL.RawPath != "" && r.URL.RawPath != r.URL.Path {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		launchID := q.Get("launchId")
+		instanceID := q.Get("instanceId")
+		var dummy [32]byte
+		live := false
+		if launchID != "" && form.CheckMCPGatewayToken(instanceID) == nil &&
+			subtle.ConstantTimeCompare([]byte(cs.instanceID), []byte(instanceID)) == 1 {
+			cs.mu.Lock()
+			var srv *GatewayServer
+			if !cs.closed && !cs.closing {
+				if runID := cs.launchToRun[launchID]; runID != "" {
+					if entry := cs.runs[runID]; entry != nil {
+						srv = entry.server
+					}
+				}
+			}
+			cs.mu.Unlock()
+			if srv != nil {
+				live = srv.IsLaunchLive(launchID, instanceID)
+			}
+		} else {
+			_ = subtle.ConstantTimeCompare(dummy[:], dummy[:])
+		}
+		writeControlJSON(w, http.StatusOK, LiveProbeResponse{
+			Live:       live,
+			InstanceID: cs.instanceID,
+		})
+		return
+	}
 	if len(path) >= len(mcpPathPrefix) && path[:len(mcpPathPrefix)] == mcpPathPrefix {
 		cs.serveMCPRoute(w, r)
 		return
@@ -500,6 +518,17 @@ func composeHooks(primary, secondary Hooks) Hooks {
 			}
 			return nil
 		},
+		OnCallDelivered: func(r DeliveryReceipt) error {
+			if primary.OnCallDelivered != nil {
+				if err := primary.OnCallDelivered(r); err != nil {
+					return err
+				}
+			}
+			if secondary.OnCallDelivered != nil {
+				return secondary.OnCallDelivered(r)
+			}
+			return nil
+		},
 		OnLaunchRevoked: func(launchID, reason string) {
 			if primary.OnLaunchRevoked != nil {
 				primary.OnLaunchRevoked(launchID, reason)
@@ -511,13 +540,13 @@ func composeHooks(primary, secondary Hooks) Hooks {
 	}
 }
 
-func (cs *ControlServer) acquireReceiptLogLocked(path string) (*ReceiptLog, error) {
+func (cs *ControlServer) acquireReceiptLogLocked(anchorRoot, path string) (*ReceiptLog, error) {
 	cleanPath := filepath.Clean(path)
 	if existing, ok := cs.receiptLogs[cleanPath]; ok {
 		existing.refs++
 		return existing.log, nil
 	}
-	rlog, err := OpenReceiptLog(cleanPath)
+	rlog, err := OpenReceiptLogAnchored(anchorRoot, cleanPath)
 	if err != nil {
 		return nil, err
 	}
@@ -575,10 +604,22 @@ func (cs *ControlServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if len(activeIDs) > 1 {
 		slices.Sort(activeIDs)
 	}
+	var baseCfg ServerConfig
+	for _, opt := range cs.cfg.ServerOptions {
+		if opt != nil {
+			opt(&baseCfg)
+		}
+	}
+	callTimeoutMS := max(int64(0), baseCfg.CallTimeout.Milliseconds())
+	if len(entries) == 1 {
+		callTimeoutMS = max(int64(0), entries[0].server.CallTimeout().Milliseconds())
+	}
 	writeControlJSON(w, http.StatusOK, GatewayHealth{
+		InstanceID:      cs.instanceID,
 		RunOpen:         runOpen,
 		ActiveLaunches:  active,
 		ActiveLaunchIDs: activeIDs,
+		CallTimeoutMS:   callTimeoutMS,
 	})
 }
 
@@ -602,6 +643,10 @@ func (cs *ControlServer) handleOpenRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		effectiveRef.RunDir = filepath.Join(effectiveRef.StateDir, "runs", effectiveRef.RunID)
+	}
+	if cs.cfg.ReceiptsDir != "" && !form.IsSafeSinglePathSegment(effectiveRef.RunID) {
+		writeControlError(w, http.StatusBadRequest, "invalid runId")
+		return
 	}
 
 	canonBinding := []byte("null")
@@ -668,13 +713,34 @@ func (cs *ControlServer) handleOpenRun(w http.ResponseWriter, r *http.Request) {
 		_ = resolver.Close(cleanupCtx)
 	}
 
-	receiptBaseDir := effectiveRef.RunDir
-	if receiptBaseDir == "" {
-		receiptBaseDir = effectiveRef.StateDir
+	var receiptAnchor, receiptPath string
+	if cs.cfg.ReceiptsDir != "" {
+		receiptAnchor = filepath.Clean(cs.cfg.ReceiptsDir)
+		receiptPath = filepath.Clean(filepath.Join(receiptAnchor, effectiveRef.RunID, "receipts.jsonl"))
+	} else {
+		receiptBaseDir := effectiveRef.RunDir
+		if receiptBaseDir == "" {
+			receiptBaseDir = effectiveRef.StateDir
+		}
+		if receiptBaseDir != "" {
+			receiptPath = filepath.Clean(filepath.Join(receiptBaseDir, "mcpgw", "receipts.jsonl"))
+			receiptAnchor = safefs.AnchorRoot(receiptPath, effectiveRef.StateDir, effectiveRef.RunDir)
+		}
 	}
-	var receiptPath string
-	if receiptBaseDir != "" {
-		receiptPath = filepath.Clean(filepath.Join(receiptBaseDir, "mcpgw", "receipts.jsonl"))
+
+	var proofStore *InventoryProofStore
+	if effectiveRef.RunDir != "" {
+		invDir := filepath.Join(effectiveRef.RunDir, "mcpgw", "inventory")
+		proofStore, err = NewInventoryProofStore(
+			safefs.AnchorRoot(invDir, effectiveRef.StateDir, effectiveRef.RunDir),
+			invDir,
+			cs.cfg.InventoryProofMode,
+		)
+		if err != nil {
+			closeUnusedResolver()
+			writeControlError(w, http.StatusInternalServerError, "failed to initialize inventory proof store")
+			return
+		}
 	}
 
 	// Probe base options so we can compose user-configured Hooks with per-run ReceiptLog hooks
@@ -714,7 +780,7 @@ func (cs *ControlServer) handleOpenRun(w http.ResponseWriter, r *http.Request) {
 
 	var rlog *ReceiptLog
 	if receiptPath != "" {
-		rlog, err = cs.acquireReceiptLogLocked(receiptPath)
+		rlog, err = cs.acquireReceiptLogLocked(receiptAnchor, receiptPath)
 		if err != nil {
 			cs.mu.Unlock()
 			closeUnusedResolver()
@@ -724,13 +790,57 @@ func (cs *ControlServer) handleOpenRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var logHooks Hooks
-	if rlog != nil {
-		logHooks = rlog.Hooks()
+	if rlog != nil || proofStore != nil {
+		runID := effectiveRef.RunID
+		instID := cs.instanceID
+		logHooks = Hooks{
+			OnInventory: func(r InventoryReceipt) error {
+				if rlog != nil {
+					if err := rlog.AppendInventory(r); err != nil {
+						return err
+					}
+				}
+				if proofStore != nil {
+					if err := proofStore.RecordInventory(r, instID); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+			OnCallComplete: func(r CallReceipt) error {
+				if rlog != nil {
+					return rlog.AppendCall(r)
+				}
+				return nil
+			},
+			OnCallDelivered: func(r DeliveryReceipt) error {
+				if rlog != nil {
+					return rlog.AppendDelivery(r)
+				}
+				return nil
+			},
+			OnLaunchRevoked: func(launchID, reason string) {
+				at := time.Now().UTC()
+				if rlog != nil {
+					_ = rlog.AppendLaunchEvent(LaunchEventReceipt{
+						RunID:      runID,
+						LaunchID:   launchID,
+						InstanceID: instID,
+						Event:      "revoked",
+						Reason:     reason,
+						At:         at,
+					})
+				}
+				if proofStore != nil {
+					_ = proofStore.RecordRevoked(runID, launchID, instID, reason, at)
+				}
+			},
+		}
 	}
 	combinedHooks := composeHooks(baseCfg.Hooks, logHooks)
-	runOpts := make([]ServerOption, 0, len(cs.cfg.ServerOptions)+2)
+	runOpts := make([]ServerOption, 0, len(cs.cfg.ServerOptions)+3)
 	runOpts = append(runOpts, cs.cfg.ServerOptions...)
-	runOpts = append(runOpts, WithListenAddr("127.0.0.1:0"), WithHooks(combinedHooks))
+	runOpts = append(runOpts, WithListenAddr("127.0.0.1:0"), withServerInstanceID(cs.instanceID), WithHooks(combinedHooks))
 
 	srv, err := NewServer(resolver, runOpts...)
 	if err != nil {

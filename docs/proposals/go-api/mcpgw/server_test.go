@@ -3,12 +3,15 @@ package mcpgw_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -58,7 +61,6 @@ func sampleServers() []mcpgw.Server {
 			Name:         "alpha.srv",
 			Version:      "2.1.0",
 			Instructions: "alpha instructions",
-			ReadOnlySeed: true,
 			Tools: []mcpgw.Tool{
 				{Name: "t1", Description: "tool 1", InputSchema: schema},
 				{Name: "t2", Description: "tool 2", InputSchema: schema},
@@ -66,8 +68,7 @@ func sampleServers() []mcpgw.Server {
 			},
 		},
 		{
-			Name:         "beta_srv",
-			ReadOnlySeed: false, // tests unconditional IsSeed denial even when ReadOnlySeed is false
+			Name: "beta_srv",
 			Tools: []mcpgw.Tool{
 				{Name: "shared", Description: "beta shared", InputSchema: schema},
 			},
@@ -786,7 +787,7 @@ func TestServerToolsCallIsSeedArgsDigestCancellationAndRevocation(t *testing.T) 
 
 	client := &http.Client{Timeout: 5 * time.Second}
 
-	// 1. Unconditional IsSeed denial on BOTH ReadOnlySeed=true (alpha.srv) AND ReadOnlySeed=false (beta_srv).
+	// 1. Unconditional IsSeed denial across all servers (alpha.srv and beta_srv).
 	seedReg, err := srv.RegisterLaunch(ctx, mcpgw.LaunchMeta{LaunchID: "L-seed", RunID: "R1", IsSeed: true}, mcpgw.ToolFilter{})
 	if err != nil {
 		t.Fatalf("RegisterLaunch seed: %v", err)
@@ -1579,5 +1580,594 @@ func TestGatewayServerCloseTimeoutDefersResolverCloseUntilCatalogReturns(t *test
 				t.Fatalf("second Close after drain = %v, want nil", err)
 			}
 		})
+	}
+}
+
+func TestGatewayStage1WireFidelityAndPerServerPageSize(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Direct MarshalJSON check on empty text ContentBlock vs non-text ContentBlock.
+	emptyTextRaw, err := json.Marshal(mcpgw.TextContent(""))
+	if err != nil {
+		t.Fatalf("Marshal(TextContent(\"\")): %v", err)
+	}
+	if string(emptyTextRaw) != `{"type":"text","text":""}` {
+		t.Fatalf("Marshal(TextContent(\"\")) = %s, want {\"type\":\"text\",\"text\":\"\"}", string(emptyTextRaw))
+	}
+	sizeVal := int64(4096)
+	resLink := mcpgw.ContentBlock{
+		Type:        "resource_link",
+		URI:         "file:///doc.txt",
+		Name:        "doc.txt",
+		Title:       "Document",
+		Description: "Reference document",
+		MIMEType:    "text/plain",
+		Size:        &sizeVal,
+		Annotations: json.RawMessage(`{"audience":["assistant"],"priority":0.8}`),
+	}
+	resLinkRaw, err := json.Marshal(resLink)
+	if err != nil {
+		t.Fatalf("Marshal(resource_link): %v", err)
+	}
+	if strings.Contains(string(resLinkRaw), `"text"`) {
+		t.Fatalf("non-text ContentBlock unexpectedly emitted \"text\": %s", string(resLinkRaw))
+	}
+
+	schema := json.RawMessage(`{"type":"object"}`)
+	catalog := []mcpgw.Server{
+		{
+			Name:     "paged",
+			PageSize: 1, // overrides server-wide WithPageSize(10)
+			Tools: []mcpgw.Tool{
+				{
+					Name:        "empty_text",
+					InputSchema: schema,
+					Meta:        json.RawMessage(`{"ui":{"panel":"compact"}}`),
+				},
+				{
+					Name:        "bad_meta",
+					InputSchema: schema,
+				},
+			},
+		},
+		{
+			Name:     "unpaged",
+			PageSize: 0, // inherits WithPageSize(10)
+			Tools: []mcpgw.Tool{
+				{Name: "a", InputSchema: schema},
+				{Name: "b", InputSchema: schema},
+			},
+		},
+	}
+
+	res := &stubResolver{
+		catalogFn: func(context.Context, mcpgw.LaunchMeta) ([]mcpgw.Server, error) {
+			return catalog, nil
+		},
+		resolveFn: func(_ context.Context, call mcpgw.Call) (mcpgw.Reply, error) {
+			if call.Tool == "bad_meta" {
+				return mcpgw.Reply{
+					Content:    []mcpgw.ContentBlock{mcpgw.TextContent("nope")},
+					ResultMeta: json.RawMessage(`[1,2,3]`), // invalid: _meta must be JSON object
+				}, nil
+			}
+			zero := int64(0)
+			block := mcpgw.TextContent("")
+			block.Annotations = json.RawMessage(`{"audience":["user"]}`)
+			link := mcpgw.ContentBlock{
+				Type:        "resource_link",
+				URI:         "https://example.invalid/item",
+				Name:        "item",
+				Title:       "Item Title",
+				Description: "Item Desc",
+				Size:        &zero,
+			}
+			return mcpgw.Reply{
+				Content:           []mcpgw.ContentBlock{block, link},
+				StructuredContent: json.RawMessage(`{"count":0}`),
+				ResultMeta:        json.RawMessage(`{"progressToken":"tok-1"}`),
+				Meta:              map[string]string{"privateSecret": "do-not-wire"},
+			}, nil
+		},
+	}
+
+	srv, err := mcpgw.NewServer(res, mcpgw.WithListenAddr("127.0.0.1:0"), mcpgw.WithPageSize(10))
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	reg, err := srv.RegisterLaunch(ctx, mcpgw.LaunchMeta{LaunchID: "L-fidelity", RunID: "R-fid"}, mcpgw.ToolFilter{})
+	if err != nil {
+		t.Fatalf("RegisterLaunch: %v", err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. Per-server PageSize: "paged" requires 2 pages despite WithPageSize(10), and serves Tool._meta.
+	_, _, page1Env, _ := doRPC(t, client, http.MethodPost, reg.ServerURLs["paged"], nil, "", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+	})
+	var page1 struct {
+		Tools      []mcpgw.Tool `json:"tools"`
+		NextCursor string       `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(page1Env.Result, &page1); err != nil {
+		t.Fatalf("decode paged tools/list p1: %v", err)
+	}
+	if len(page1.Tools) != 1 || page1.NextCursor == "" || string(page1.Tools[0].Meta) != `{"ui":{"panel":"compact"}}` {
+		t.Fatalf("paged tools/list p1 = %+v (meta=%s)", page1, string(page1.Tools[0].Meta))
+	}
+	_, _, page2Env, _ := doRPC(t, client, http.MethodPost, reg.ServerURLs["paged"], nil, "", map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": map[string]any{"cursor": page1.NextCursor},
+	})
+	var page2 struct {
+		Tools      []mcpgw.Tool `json:"tools"`
+		NextCursor string       `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(page2Env.Result, &page2); err != nil {
+		t.Fatalf("decode paged tools/list p2: %v", err)
+	}
+	if len(page2.Tools) != 1 || page2.NextCursor != "" {
+		t.Fatalf("paged tools/list p2 = %+v", page2)
+	}
+
+	// "unpaged" inherits WithPageSize(10) and serves all 2 tools in 1 page.
+	_, _, unpagedEnv, _ := doRPC(t, client, http.MethodPost, reg.ServerURLs["unpaged"], nil, "", map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/list",
+	})
+	var unpagedList struct {
+		Tools      []mcpgw.Tool `json:"tools"`
+		NextCursor string       `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(unpagedEnv.Result, &unpagedList); err != nil {
+		t.Fatalf("decode unpaged tools/list: %v", err)
+	}
+	if len(unpagedList.Tools) != 2 || unpagedList.NextCursor != "" {
+		t.Fatalf("unpaged tools/list = %+v, want 2 tools and empty cursor", unpagedList)
+	}
+
+	// 2. Wire tools/call emits empty "text":"", ContentBlock 2025-06-18 fields, and ResultMeta as "_meta",
+	// while never exposing private Reply.Meta.
+	_, _, callEnv, callRaw := doRPC(t, client, http.MethodPost, reg.ServerURLs["paged"], nil, "", map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": map[string]any{"name": "empty_text"},
+	})
+	if strings.Contains(callRaw, "privateSecret") || strings.Contains(callRaw, "do-not-wire") {
+		t.Fatalf("private Reply.Meta leaked onto wire: %s", callRaw)
+	}
+	var wireRes struct {
+		Content []map[string]any `json:"content"`
+		Meta    map[string]any   `json:"_meta"`
+	}
+	if err := json.Unmarshal(callEnv.Result, &wireRes); err != nil {
+		t.Fatalf("decode tools/call result: %v", err)
+	}
+	if len(wireRes.Content) != 2 {
+		t.Fatalf("wire content len = %d, want 2", len(wireRes.Content))
+	}
+	txtVal, hasTextKey := wireRes.Content[0]["text"]
+	if !hasTextKey || txtVal != "" {
+		t.Fatalf("text block dropped empty \"text\" key: %+v (raw=%s)", wireRes.Content[0], string(callEnv.Result))
+	}
+	if wireRes.Content[0]["annotations"] == nil {
+		t.Fatalf("text block missing annotations: %+v", wireRes.Content[0])
+	}
+	if wireRes.Content[1]["name"] != "item" || wireRes.Content[1]["title"] != "Item Title" || wireRes.Content[1]["description"] != "Item Desc" {
+		t.Fatalf("resource_link fields missing: %+v", wireRes.Content[1])
+	}
+	if sz, hasSz := wireRes.Content[1]["size"]; !hasSz || sz != float64(0) {
+		t.Fatalf("resource_link zero *int64 size missing: %+v", wireRes.Content[1])
+	}
+	if wireRes.Meta["progressToken"] != "tok-1" {
+		t.Fatalf("wire _meta = %+v, want progressToken=tok-1", wireRes.Meta)
+	}
+
+	// 3. Non-object Reply.ResultMeta fails closed as CallStatusResolverError without leaking raw payload.
+	_, _, badEnv, badRaw := doRPC(t, client, http.MethodPost, reg.ServerURLs["paged"], nil, "", map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": map[string]any{"name": "bad_meta"},
+	})
+	if strings.Contains(badRaw, "[1,2,3]") || !strings.Contains(string(badEnv.Result), "tool temporarily unavailable") {
+		t.Fatalf("invalid ResultMeta response = %s, want masked error", badRaw)
+	}
+	calls := srv.LaunchCalls("L-fidelity")
+	if len(calls) != 2 || calls[0].Meta["privateSecret"] != "do-not-wire" || calls[1].Status != mcpgw.CallStatusResolverError {
+		t.Fatalf("unexpected CallReceipts: %+v", calls)
+	}
+}
+
+func TestGatewayStage2ReceiptRedactionAndLiveProbe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	schema := json.RawMessage(`{"type":"object"}`)
+	res := &stubResolver{
+		catalogFn: func(context.Context, mcpgw.LaunchMeta) ([]mcpgw.Server, error) {
+			return []mcpgw.Server{{
+				Name:  "alpha",
+				Tools: []mcpgw.Tool{{Name: "probe", InputSchema: schema}},
+			}}, nil
+		},
+		resolveFn: func(context.Context, mcpgw.Call) (mcpgw.Reply, error) {
+			return mcpgw.Reply{
+				Content:          []mcpgw.ContentBlock{mcpgw.TextContent("sensitive")},
+				Completeness:     mcpgw.CompletenessUnavailable,
+				UnavailableCause: "secret-backend-cause",
+				CacheHit:         true,
+				CacheEntryID:     "secret-entry-id",
+				Meta:             map[string]string{"secretKey": "secretVal"},
+			}, nil
+		},
+	}
+
+	// 1. Private-only redaction keeps ArgsDigest/ReplyDigest but strips Meta, UnavailableCause, CacheHit, CacheEntryID.
+	srvPriv, err := mcpgw.NewServer(
+		res,
+		mcpgw.WithListenAddr("127.0.0.1:0"),
+		mcpgw.WithReceiptRedaction(mcpgw.ReceiptRedaction{OmitPrivateMeta: true}),
+	)
+	if err != nil {
+		t.Fatalf("NewServer(private): %v", err)
+	}
+	if err := srvPriv.Start(ctx); err != nil {
+		t.Fatalf("Start(private): %v", err)
+	}
+	t.Cleanup(func() { _ = srvPriv.Close(context.Background()) })
+
+	regPriv, err := srvPriv.RegisterLaunch(ctx, mcpgw.LaunchMeta{LaunchID: "L-priv", RunID: "R-red"}, mcpgw.ToolFilter{})
+	if err != nil {
+		t.Fatalf("RegisterLaunch(private): %v", err)
+	}
+	if regPriv.InstanceID != srvPriv.InstanceID() || regPriv.LiveAddr != srvPriv.Addr() {
+		t.Fatalf("LaunchRegistration live metadata = (%q, %q), want (%q, %q)", regPriv.InstanceID, regPriv.LiveAddr, srvPriv.InstanceID(), srvPriv.Addr())
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	doRPC(t, client, http.MethodPost, regPriv.ServerURLs["alpha"], nil, "", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "probe", "arguments": map[string]any{"q": "x"}},
+	})
+	privCalls := srvPriv.LaunchCalls("L-priv")
+	if len(privCalls) != 1 {
+		t.Fatalf("privCalls len = %d, want 1", len(privCalls))
+	}
+	if len(privCalls[0].Meta) != 0 || privCalls[0].UnavailableCause != "" || privCalls[0].CacheHit || privCalls[0].CacheEntryID != "" {
+		t.Fatalf("OmitPrivateMeta left private fields in CallReceipt: %+v", privCalls[0])
+	}
+	if privCalls[0].ArgsDigest == "" || privCalls[0].ReplyDigest == "" {
+		t.Fatalf("OmitPrivateMeta unexpectedly stripped digests: %+v", privCalls[0])
+	}
+
+	// 2. Full redaction strips both private fields and ArgsDigest/ReplyDigest.
+	srvAll, err := mcpgw.NewServer(
+		res,
+		mcpgw.WithListenAddr("127.0.0.1:0"),
+		mcpgw.WithReceiptRedaction(mcpgw.ReceiptRedaction{OmitPrivateMeta: true, OmitDigests: true}),
+	)
+	if err != nil {
+		t.Fatalf("NewServer(all): %v", err)
+	}
+	if err := srvAll.Start(ctx); err != nil {
+		t.Fatalf("Start(all): %v", err)
+	}
+	t.Cleanup(func() { _ = srvAll.Close(context.Background()) })
+
+	regAll, err := srvAll.RegisterLaunch(ctx, mcpgw.LaunchMeta{LaunchID: "L-all", RunID: "R-red"}, mcpgw.ToolFilter{})
+	if err != nil {
+		t.Fatalf("RegisterLaunch(all): %v", err)
+	}
+	doRPC(t, client, http.MethodPost, regAll.ServerURLs["alpha"], nil, "", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "probe", "arguments": map[string]any{"q": "x"}},
+	})
+	allCalls := srvAll.LaunchCalls("L-all")
+	if len(allCalls) != 1 || allCalls[0].ArgsDigest != "" || allCalls[0].ReplyDigest != "" || len(allCalls[0].Meta) != 0 {
+		t.Fatalf("OmitDigests left digests/meta in CallReceipt: %+v", allCalls)
+	}
+
+	// 3. Loopback zero-secret GET /_live probe.
+	checkLive := func(launchID, instanceID string, headers map[string]string, hostOverride string) (int, mcpgw.LiveProbeResponse) {
+		u := fmt.Sprintf("http://%s/_live?launchId=%s&instanceId=%s", srvPriv.Addr(), launchID, instanceID)
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if reqErr != nil {
+			t.Fatalf("NewRequest /_live: %v", reqErr)
+		}
+		if hostOverride != "" {
+			req.Host = hostOverride
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			t.Fatalf("GET /_live: %v", doErr)
+		}
+		defer resp.Body.Close()
+		var out mcpgw.LiveProbeResponse
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	code, liveResp := checkLive("L-priv", regPriv.InstanceID, nil, "")
+	if code != http.StatusOK || !liveResp.Live || liveResp.InstanceID != regPriv.InstanceID {
+		t.Fatalf("/_live active = (%d, %+v), want 200 live=true", code, liveResp)
+	}
+	otherInst, _ := mcpgw.MintToken()
+	code, wrongInst := checkLive("L-priv", otherInst, nil, "")
+	if code != http.StatusOK || wrongInst.Live {
+		t.Fatalf("/_live wrong instanceId = (%d, %+v), want 200 live=false", code, wrongInst)
+	}
+	code, unknownLaunch := checkLive("L-missing", regPriv.InstanceID, nil, "")
+	if code != http.StatusOK || unknownLaunch.Live {
+		t.Fatalf("/_live unknown launchId = (%d, %+v), want 200 live=false", code, unknownLaunch)
+	}
+	if code, _ := checkLive("L-priv", regPriv.InstanceID, nil, "evil.example.com"); code != http.StatusForbidden {
+		t.Fatalf("/_live non-loopback Host = %d, want 403", code)
+	}
+	if code, _ := checkLive("L-priv", regPriv.InstanceID, map[string]string{"Origin": "https://evil.example.com"}, ""); code != http.StatusForbidden {
+		t.Fatalf("/_live non-loopback Origin = %d, want 403", code)
+	}
+
+	if err := srvPriv.RevokeLaunch("L-priv", "done"); err != nil {
+		t.Fatalf("RevokeLaunch: %v", err)
+	}
+	code, afterRevoke := checkLive("L-priv", regPriv.InstanceID, nil, "")
+	if code != http.StatusOK || afterRevoke.Live {
+		t.Fatalf("/_live after RevokeLaunch = (%d, %+v), want 200 live=false", code, afterRevoke)
+	}
+}
+
+type failingResponseWriter struct {
+	hdr        http.Header
+	statusCode int
+	failErr    error
+}
+
+func (w *failingResponseWriter) Header() http.Header {
+	if w.hdr == nil {
+		w.hdr = make(http.Header)
+	}
+	return w.hdr
+}
+
+func (w *failingResponseWriter) WriteHeader(code int) {
+	w.statusCode = code
+}
+
+func (w *failingResponseWriter) Write([]byte) (int, error) {
+	return 0, w.failErr
+}
+
+func TestGatewayCancelSourcesCommitBeforeWriteAndDeliveryReceipts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	startedByMode := map[string]chan struct{}{
+		"server_timeout":    make(chan struct{}),
+		"protocol_cancel":   make(chan struct{}),
+		"client_disconnect": make(chan struct{}),
+		"launch_revoked":    make(chan struct{}),
+		"server_shutdown":   make(chan struct{}),
+	}
+
+	res := &stubResolver{
+		catalogFn: func(context.Context, mcpgw.LaunchMeta) ([]mcpgw.Server, error) {
+			return []mcpgw.Server{{
+				Name: "attr",
+				Tools: []mcpgw.Tool{
+					{Name: "work", InputSchema: json.RawMessage(`{"type":"object"}`)},
+				},
+			}}, nil
+		},
+		resolveFn: func(callCtx context.Context, call mcpgw.Call) (mcpgw.Reply, error) {
+			var args struct {
+				Mode string `json:"mode"`
+			}
+			_ = json.Unmarshal(call.Arguments, &args)
+			if ch, ok := startedByMode[args.Mode]; ok {
+				close(ch)
+				<-callCtx.Done()
+				return mcpgw.Reply{}, callCtx.Err()
+			}
+			return mcpgw.Reply{
+				Content: []mcpgw.ContentBlock{mcpgw.TextContent("delivered-ok")},
+			}, nil
+		},
+	}
+
+	rlogPath := filepath.Join(t.TempDir(), "receipts.jsonl")
+	rlog, err := mcpgw.OpenReceiptLog(rlogPath)
+	if err != nil {
+		t.Fatalf("OpenReceiptLog: %v", err)
+	}
+	t.Cleanup(func() { _ = rlog.Close() })
+
+	var failCommitHook atomic.Bool
+	baseHooks := rlog.Hooks()
+	hooks := mcpgw.Hooks{
+		OnInventory: baseHooks.OnInventory,
+		OnCallComplete: func(r mcpgw.CallReceipt) error {
+			if failCommitHook.Load() {
+				return errors.New("simulated receipt fsync failure")
+			}
+			return baseHooks.OnCallComplete(r)
+		},
+		OnCallDelivered: baseHooks.OnCallDelivered,
+	}
+
+	srv, err := mcpgw.NewServer(
+		res,
+		mcpgw.WithListenAddr("127.0.0.1:0"),
+		mcpgw.WithCallTimeout(120*time.Millisecond),
+		mcpgw.WithHooks(hooks),
+	)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+
+	reg, err := srv.RegisterLaunch(ctx, mcpgw.LaunchMeta{LaunchID: "L-attr", RunID: "R-attr"}, mcpgw.ToolFilter{})
+	if err != nil {
+		t.Fatalf("RegisterLaunch: %v", err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	u := reg.ServerURLs["attr"]
+
+	code, hdrs, _, _ := doRPC(t, client, http.MethodPost, u, nil, "", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"protocolVersion": "2025-06-18"},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("initialize = %d", code)
+	}
+	sid := hdrs.Get("Mcp-Session-Id")
+	sHdr := map[string]string{"Mcp-Session-Id": sid}
+
+	// 1. Server timeout (120ms) fires before client timeout -> timed_out + server_timeout.
+	doRPC(t, client, http.MethodPost, u, sHdr, "", map[string]any{
+		"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+		"params": map[string]any{"name": "work", "arguments": map[string]any{"mode": "server_timeout"}},
+	})
+
+	// 2. Protocol notifications/cancelled with reason -> cancelled + protocol_cancel + reason.
+	protoDone := make(chan struct{})
+	go func() {
+		defer close(protoDone)
+		doRPC(t, client, http.MethodPost, u, sHdr, "", map[string]any{
+			"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+			"params": map[string]any{"name": "work", "arguments": map[string]any{"mode": "protocol_cancel"}},
+		})
+	}()
+	<-startedByMode["protocol_cancel"]
+	doRPC(t, client, http.MethodPost, u, sHdr, "", map[string]any{
+		"jsonrpc": "2.0", "method": "notifications/cancelled",
+		"params": map[string]any{"requestId": 11, "reason": "user hit escape"},
+	})
+	<-protoDone
+
+	// 3. Early client HTTP disconnect -> cancelled + client_disconnect.
+	shortReqCtx, shortReqCancel := context.WithCancel(ctx)
+	reqDisc, _ := http.NewRequestWithContext(shortReqCtx, http.MethodPost, u,
+		strings.NewReader(`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"work","arguments":{"mode":"client_disconnect"}}}`))
+	reqDisc.Header.Set("Content-Type", "application/json")
+	reqDisc.Header.Set("Mcp-Session-Id", sid)
+	discDone := make(chan struct{})
+	go func() {
+		defer close(discDone)
+		resp, _ := client.Do(reqDisc)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-startedByMode["client_disconnect"]
+	shortReqCancel()
+	<-discDone
+	if err := srv.WaitCalls(ctx, "L-attr"); err != nil {
+		t.Fatalf("WaitCalls after disconnect: %v", err)
+	}
+
+	// 4. Commit-before-write preserved: failing OnCallComplete returns -32603, never leaks reply, records neither CallReceipt nor DeliveryReceipt.
+	failCommitHook.Store(true)
+	_, _, failResp, failWire := doRPC(t, client, http.MethodPost, u, sHdr, "", map[string]any{
+		"jsonrpc": "2.0", "id": 13, "method": "tools/call",
+		"params": map[string]any{"name": "work", "arguments": map[string]any{"mode": "fast"}},
+	})
+	failCommitHook.Store(false)
+	if failResp.Error == nil || failResp.Error.Code != -32603 || strings.Contains(failWire, "delivered-ok") {
+		t.Fatalf("failing OnCallComplete response = (%+v, %s), want -32603 without tool reply", failResp, failWire)
+	}
+
+	// 5. Normal call -> wire SHA-256 and byte count match exact HTTP response body.
+	_, _, _, okWire := doRPC(t, client, http.MethodPost, u, sHdr, "", map[string]any{
+		"jsonrpc": "2.0", "id": 14, "method": "tools/call",
+		"params": map[string]any{"name": "work", "arguments": map[string]any{"mode": "fast"}},
+	})
+	wantWireSum := sha256.Sum256([]byte(okWire))
+	wantWireHex := hex.EncodeToString(wantWireSum[:])
+
+	// 6. Post-commit HTTP ResponseWriter error -> CallReceipt durably committed, DeliveryReceipt records WriteOK: false + WriteError.
+	bearerPath := "/mcp/attr"
+	directReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+srv.Addr()+bearerPath,
+		strings.NewReader(`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"work","arguments":{"mode":"fast"}}}`))
+	directReq.Host = srv.Addr()
+	directReq.Header.Set("Authorization", "Bearer "+reg.Token)
+	directReq.Header.Set("Content-Type", "application/json")
+	directReq.Header.Set("Mcp-Session-Id", sid)
+	fw := &failingResponseWriter{failErr: errors.New("broken pipe on response write")}
+	srv.Handler().ServeHTTP(fw, directReq)
+
+	// 7. Launch revocation while call in flight -> cancelled + launch_revoked + reason.
+	revDone := make(chan struct{})
+	go func() {
+		defer close(revDone)
+		doRPC(t, client, http.MethodPost, u, sHdr, "", map[string]any{
+			"jsonrpc": "2.0", "id": 16, "method": "tools/call",
+			"params": map[string]any{"name": "work", "arguments": map[string]any{"mode": "launch_revoked"}},
+		})
+	}()
+	<-startedByMode["launch_revoked"]
+	_ = srv.RevokeLaunch("L-attr", "manual-stop")
+	<-revDone
+	_ = srv.WaitCalls(ctx, "L-attr")
+
+	// 8. Server shutdown while call in flight on a second launch -> cancelled + server_shutdown.
+	srvShut, err := mcpgw.NewServer(res, mcpgw.WithListenAddr("127.0.0.1:0"), mcpgw.WithCallTimeout(5*time.Second))
+	if err != nil {
+		t.Fatalf("NewServer(shut): %v", err)
+	}
+	if err := srvShut.Start(ctx); err != nil {
+		t.Fatalf("Start(shut): %v", err)
+	}
+	regShut, _ := srvShut.RegisterLaunch(ctx, mcpgw.LaunchMeta{LaunchID: "L-shut"}, mcpgw.ToolFilter{})
+	shutDone := make(chan struct{})
+	go func() {
+		defer close(shutDone)
+		reqS, _ := http.NewRequestWithContext(ctx, http.MethodPost, regShut.ServerURLs["attr"],
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"work","arguments":{"mode":"server_shutdown"}}}`))
+		reqS.Header.Set("Content-Type", "application/json")
+		resp, _ := client.Do(reqS)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-startedByMode["server_shutdown"]
+	_ = srvShut.Close(ctx)
+	<-shutDone
+	shutCalls := srvShut.LaunchCalls("L-shut")
+	if len(shutCalls) != 1 || shutCalls[0].Status != mcpgw.CallStatusCancelled || shutCalls[0].CancelSource != mcpgw.CancelSourceServerShutdown {
+		t.Fatalf("server shutdown CallReceipt = %+v", shutCalls)
+	}
+
+	calls := srv.LaunchCalls("L-attr")
+	deliveries := srv.LaunchDeliveries("L-attr")
+	if len(calls) != 6 || len(deliveries) != 6 {
+		t.Fatalf("calls=%d deliveries=%d, want 6 each", len(calls), len(deliveries))
+	}
+	if calls[0].Status != mcpgw.CallStatusTimedOut || calls[0].CancelSource != mcpgw.CancelSourceServerTimeout {
+		t.Errorf("calls[0] (server_timeout) = %+v", calls[0])
+	}
+	if calls[1].Status != mcpgw.CallStatusCancelled || calls[1].CancelSource != mcpgw.CancelSourceProtocolCancel || calls[1].CancelReason != "user hit escape" {
+		t.Errorf("calls[1] (protocol_cancel) = %+v", calls[1])
+	}
+	if calls[2].Status != mcpgw.CallStatusCancelled || calls[2].CancelSource != mcpgw.CancelSourceClientDisconnect {
+		t.Errorf("calls[2] (client_disconnect) = %+v", calls[2])
+	}
+	if calls[3].Status != mcpgw.CallStatusOK || !deliveries[3].WriteOK || deliveries[3].WireBytes != len(okWire) || deliveries[3].WireSHA256 != wantWireHex {
+		t.Errorf("calls[3]/deliveries[3] = (%+v, %+v), want bytes=%d sha=%s", calls[3], deliveries[3], len(okWire), wantWireHex)
+	}
+	if calls[4].Status != mcpgw.CallStatusOK || deliveries[4].WriteOK || !strings.Contains(deliveries[4].WriteError, "broken pipe") {
+		t.Errorf("calls[4]/deliveries[4] (write error) = (%+v, %+v)", calls[4], deliveries[4])
+	}
+	if calls[5].Status != mcpgw.CallStatusCancelled || calls[5].CancelSource != mcpgw.CancelSourceLaunchRevoked || calls[5].CancelReason != "manual-stop" {
+		t.Errorf("calls[5] (launch_revoked) = %+v", calls[5])
+	}
+
+	// Verify ReceiptLog on disk contains all 6 CallReceipts and 6 DeliveryReceipts cleanly.
+	diskRecs, existed, trunc, err := mcpgw.ReadReceiptLog(rlogPath)
+	if err != nil || !existed || trunc || len(diskRecs) != 12 {
+		t.Fatalf("ReadReceiptLog = (len=%d, existed=%v, trunc=%v, err=%v), want 12 records", len(diskRecs), existed, trunc, err)
 	}
 }

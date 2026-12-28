@@ -54,7 +54,7 @@ func bootstrap(rs RunStatus, stateDir, nextLine string) string {
 	if line := labelRoutesLine(rs.Models, segH); line != "" {
 		b.WriteString(line + "\n")
 	}
-	b.WriteString(toolWorkdirAdvice(rs.Workspace))
+	b.WriteString(toolWorkdirAdvice(rs.Harness, rs.Workspace))
 	if adv := harness.For(normalizeHarness(rs.Harness)).Coordinator().BootstrapAdvice; adv != "" {
 		b.WriteString(adv + "\n")
 	}

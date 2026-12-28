@@ -1,6 +1,7 @@
 package mcpgw
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 const (
@@ -21,26 +23,69 @@ const (
 	ReceiptKindInventory = "inventory"
 	// ReceiptKindCall identifies a CallReceipt line in receipts.jsonl.
 	ReceiptKindCall = "call"
+	// ReceiptKindDelivery identifies a DeliveryReceipt line in receipts.jsonl.
+	ReceiptKindDelivery = "delivery"
+	// ReceiptKindLaunchEvent identifies a LaunchEventReceipt line in receipts.jsonl.
+	ReceiptKindLaunchEvent = "launch_event"
 )
 
-// ReceiptRecord is one append-only JSONL record in <runDir>/mcpgw/receipts.jsonl.
+// LaunchEventReceipt records a launch lifecycle transition (such as graceful
+// revocation or run close) in receipts.jsonl.
+type LaunchEventReceipt struct {
+	RunID      string    `json:"runId,omitempty"`
+	LaunchID   string    `json:"launchId"`
+	InstanceID string    `json:"instanceId,omitempty"`
+	Event      string    `json:"event"`
+	Reason     string    `json:"reason,omitempty"`
+	At         time.Time `json:"at,omitzero"`
+}
+
+// LaunchInventoryProofDoc is the public, zero-private-metadata inventory and
+// lifecycle proof persisted at <runDir>/mcpgw/inventory/<launchID>.json.
+// It contains zero CallReceipts, Reply.Meta, UnavailableCause, CacheHit, or
+// ArgsDigest fields, and its InventoryProof preimages are verified against the
+// committed LaunchID ("Lc<32-hex>").
+type LaunchInventoryProofDoc struct {
+	RunID        string                      `json:"runId,omitempty"`
+	LaunchID     string                      `json:"launchId"`
+	InstanceID   string                      `json:"instanceId,omitempty"`
+	Servers      map[string]InventoryReceipt `json:"servers,omitempty"`
+	Revoked      bool                        `json:"revoked,omitempty"`
+	RevokeReason string                      `json:"revokeReason,omitempty"`
+	RevokedAt    time.Time                   `json:"revokedAt,omitzero"`
+	UpdatedAt    time.Time                   `json:"updatedAt,omitzero"`
+}
+
+// ReceiptRecord is one append-only JSONL record in receipts.jsonl.
 type ReceiptRecord struct {
-	Kind      string            `json:"kind"` // "inventory" | "call"
-	At        time.Time         `json:"at"`
-	Inventory *InventoryReceipt `json:"inventory,omitempty"`
-	Call      *CallReceipt      `json:"call,omitempty"`
+	Kind        string              `json:"kind"` // "inventory" | "call" | "delivery" | "launch_event"
+	At          time.Time           `json:"at"`
+	Inventory   *InventoryReceipt   `json:"inventory,omitempty"`
+	Call        *CallReceipt        `json:"call,omitempty"`
+	Delivery    *DeliveryReceipt    `json:"delivery,omitempty"`
+	LaunchEvent *LaunchEventReceipt `json:"launchEvent,omitempty"`
 }
 
 func (r ReceiptRecord) validate() error {
 	switch r.Kind {
 	case ReceiptKindInventory:
-		if r.Inventory == nil || r.Call != nil {
-			return errors.New("mcpgw: inventory receipt record requires non-nil inventory and nil call")
+		if r.Inventory == nil || r.Call != nil || r.Delivery != nil || r.LaunchEvent != nil {
+			return errors.New("mcpgw: inventory receipt record requires non-nil inventory only")
 		}
 		return nil
 	case ReceiptKindCall:
-		if r.Call == nil || r.Inventory != nil {
-			return errors.New("mcpgw: call receipt record requires non-nil call and nil inventory")
+		if r.Call == nil || r.Inventory != nil || r.Delivery != nil || r.LaunchEvent != nil {
+			return errors.New("mcpgw: call receipt record requires non-nil call only")
+		}
+		return nil
+	case ReceiptKindDelivery:
+		if r.Delivery == nil || r.Inventory != nil || r.Call != nil || r.LaunchEvent != nil || r.Delivery.CallID == "" || r.Delivery.LaunchID == "" {
+			return errors.New("mcpgw: delivery receipt record requires non-nil delivery with callId and launchId")
+		}
+		return nil
+	case ReceiptKindLaunchEvent:
+		if r.LaunchEvent == nil || r.Inventory != nil || r.Call != nil || r.Delivery != nil || r.LaunchEvent.LaunchID == "" || r.LaunchEvent.Event == "" {
+			return errors.New("mcpgw: launch_event receipt record requires non-nil launchEvent with launchId and event")
 		}
 		return nil
 	default:
@@ -59,6 +104,7 @@ type receiptFile interface {
 // for gateway inventory and call receipts.
 type ReceiptLog struct {
 	mu                sync.Mutex
+	anchorRoot        string
 	path              string
 	f                 receiptFile
 	offset            int64
@@ -73,6 +119,234 @@ type launchInventoryIndexDoc struct {
 	LineLen    int                                    `json:"lineLen"`
 	LineSHA256 string                                 `json:"lineSha256"`
 	ByRun      map[string]map[string]InventoryReceipt `json:"byRun,omitempty"`
+}
+
+func mcpgwAnchor(p string) string {
+	clean := filepath.Clean(p)
+	dir := filepath.Dir(clean)
+	if (filepath.Base(dir) == "launches" || filepath.Base(dir) == "inventory") && filepath.Base(filepath.Dir(dir)) == "mcpgw" {
+		if r := filepath.Dir(filepath.Dir(dir)); r != "." && r != dir {
+			return r
+		}
+	}
+	if filepath.Base(dir) == "mcpgw" {
+		if r := filepath.Dir(dir); r != "." && r != dir {
+			return r
+		}
+	}
+	return dir
+}
+
+func deriveProofDirMode(fileMode os.FileMode) os.FileMode {
+	dirMode := os.FileMode(0o700)
+	if fileMode&0o070 != 0 {
+		dirMode |= 0o050
+		if fileMode&0o020 != 0 {
+			dirMode |= 0o020
+		}
+	}
+	if fileMode&0o007 != 0 {
+		dirMode |= 0o005
+		if fileMode&0o002 != 0 {
+			dirMode |= 0o002
+		}
+	}
+	return dirMode
+}
+
+// InventoryProofPath formats <inventoryDir>/<launchID>.json when inventoryDir is
+// non-empty and launchID is a safe single path segment.
+func InventoryProofPath(inventoryDir, launchID string) (string, bool) {
+	if inventoryDir == "" || !form.IsSafeSinglePathSegment(launchID) {
+		return "", false
+	}
+	return filepath.Join(filepath.Clean(inventoryDir), launchID+".json"), true
+}
+
+// ReadLaunchInventoryProof reads and validates <inventoryDir>/<launchID>.json
+// beneath anchorRoot without following symlinks. Returns existed=false with nil
+// error when the file is absent.
+func ReadLaunchInventoryProof(anchorRoot, inventoryDir, launchID string) (LaunchInventoryProofDoc, bool, error) {
+	proofPath, ok := InventoryProofPath(inventoryDir, launchID)
+	if !ok {
+		return LaunchInventoryProofDoc{}, false, nil
+	}
+	root := anchorRoot
+	if root == "" {
+		root = mcpgwAnchor(proofPath)
+	} else {
+		root = safefs.AnchorRoot(proofPath, anchorRoot)
+	}
+	raw, err := safefs.ReadFileNoFollow(root, proofPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !errors.Is(err, safefs.ErrUnsafePath) {
+			return LaunchInventoryProofDoc{}, false, nil
+		}
+		return LaunchInventoryProofDoc{}, false, err
+	}
+	if _, err := form.CanonicalJSON(json.RawMessage(raw)); err != nil {
+		return LaunchInventoryProofDoc{}, true, fmt.Errorf("mcpgw: decode inventory proof %s: %w", proofPath, err)
+	}
+	var doc LaunchInventoryProofDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return LaunchInventoryProofDoc{}, true, fmt.Errorf("mcpgw: decode inventory proof %s: %w", proofPath, err)
+	}
+	if doc.LaunchID != launchID {
+		return LaunchInventoryProofDoc{}, true, fmt.Errorf("mcpgw: inventory proof %s launchId %q != %q", proofPath, doc.LaunchID, launchID)
+	}
+	return doc, true, nil
+}
+
+// InventoryProofStore serializes atomic updates to public per-launch inventory
+// proof files (<inventoryDir>/<launchID>.json) via internal/safefs.
+type InventoryProofStore struct {
+	mu         sync.Mutex
+	anchorRoot string
+	dir        string
+	fileMode   os.FileMode
+	dirMode    os.FileMode
+	docs       map[string]*LaunchInventoryProofDoc
+}
+
+// NewInventoryProofStore constructs an InventoryProofStore writing proof files
+// in inventoryDir (defaulting fileMode 0 to 0600).
+func NewInventoryProofStore(anchorRoot, inventoryDir string, fileMode os.FileMode) (*InventoryProofStore, error) {
+	if inventoryDir == "" {
+		return nil, errors.New("mcpgw: empty inventory proof directory")
+	}
+	cleanDir := filepath.Clean(inventoryDir)
+	if fileMode == 0 {
+		fileMode = 0o600
+	}
+	fileMode &= 0o777
+	dirMode := deriveProofDirMode(fileMode)
+	sample := filepath.Join(cleanDir, "proof.json")
+	root := anchorRoot
+	if root == "" {
+		root = mcpgwAnchor(sample)
+	} else {
+		root = safefs.AnchorRoot(sample, anchorRoot)
+	}
+	return &InventoryProofStore{
+		anchorRoot: root,
+		dir:        cleanDir,
+		fileMode:   fileMode,
+		dirMode:    dirMode,
+		docs:       make(map[string]*LaunchInventoryProofDoc),
+	}, nil
+}
+
+func (s *InventoryProofStore) loadOrCreateLocked(launchID string) (*LaunchInventoryProofDoc, string, error) {
+	proofPath, ok := InventoryProofPath(s.dir, launchID)
+	if !ok {
+		return nil, "", fmt.Errorf("mcpgw: invalid launchId %q for inventory proof", launchID)
+	}
+	if doc := s.docs[launchID]; doc != nil {
+		return doc, proofPath, nil
+	}
+	existing, found, err := ReadLaunchInventoryProof(s.anchorRoot, s.dir, launchID)
+	if err != nil && !found {
+		return nil, "", err
+	}
+	var doc *LaunchInventoryProofDoc
+	if err == nil && found {
+		cp := existing
+		if cp.Servers == nil {
+			cp.Servers = make(map[string]InventoryReceipt)
+		} else {
+			cp.Servers = maps.Clone(cp.Servers)
+		}
+		doc = &cp
+	} else {
+		doc = &LaunchInventoryProofDoc{
+			LaunchID: launchID,
+			Servers:  make(map[string]InventoryReceipt),
+		}
+	}
+	s.docs[launchID] = doc
+	return doc, proofPath, nil
+}
+
+func (s *InventoryProofStore) writeDocLocked(proofPath string, doc *LaunchInventoryProofDoc) error {
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return safefs.WriteFileAtomic(s.anchorRoot, proofPath, raw, s.fileMode, s.dirMode, true)
+}
+
+// RecordInventory atomically updates <inventoryDir>/<inv.LaunchID>.json with inv.
+func (s *InventoryProofStore) RecordInventory(inv InventoryReceipt, instanceID string) error {
+	if s == nil || inv.LaunchID == "" || inv.Server == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	doc, proofPath, err := s.loadOrCreateLocked(inv.LaunchID)
+	if err != nil {
+		return err
+	}
+	prevDoc := *doc
+	prevDoc.Servers = maps.Clone(doc.Servers)
+
+	doc.RunID = cmp.Or(inv.RunID, doc.RunID)
+	doc.InstanceID = cmp.Or(instanceID, doc.InstanceID)
+	if doc.Servers == nil {
+		doc.Servers = make(map[string]InventoryReceipt, 1)
+	}
+	doc.Servers[inv.Server] = inv
+	at := inv.CompletedAt
+	if at.IsZero() {
+		at = inv.UpdatedAt
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	doc.UpdatedAt = at
+	if err := s.writeDocLocked(proofPath, doc); err != nil {
+		*doc = prevDoc
+		return err
+	}
+	return nil
+}
+
+// RecordRevoked atomically marks <inventoryDir>/<launchID>.json as revoked.
+func (s *InventoryProofStore) RecordRevoked(runID, launchID, instanceID, reason string, at time.Time) error {
+	if s == nil || launchID == "" {
+		return nil
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hadCached := s.docs[launchID] != nil
+	doc, proofPath, err := s.loadOrCreateLocked(launchID)
+	if err != nil {
+		return err
+	}
+	prevDoc := *doc
+	prevDoc.Servers = maps.Clone(doc.Servers)
+
+	doc.RunID = cmp.Or(runID, doc.RunID)
+	doc.InstanceID = cmp.Or(instanceID, doc.InstanceID)
+	doc.Revoked = true
+	if reason != "" {
+		doc.RevokeReason = reason
+	}
+	if doc.RevokedAt.IsZero() {
+		doc.RevokedAt = at
+	}
+	doc.UpdatedAt = at
+	if err := s.writeDocLocked(proofPath, doc); err != nil {
+		*doc = prevDoc
+		if !hadCached {
+			delete(s.docs, launchID)
+		}
+		return err
+	}
+	return nil
 }
 
 func launchInventoryIndexPath(receiptLogPath, launchID string) (string, bool) {
@@ -99,15 +373,16 @@ func recordLaunchInventoryInMap(dst map[string]map[string]map[string]InventoryRe
 	bySrv[inv.Server] = inv
 }
 
-func writeLaunchInventoryIndex(receiptLogPath, launchID string, lineOffset int64, lineLen int, logOffset int64, lineSHA256 string, byRun map[string]map[string]InventoryReceipt) {
+func writeLaunchInventoryIndex(anchorRoot, receiptLogPath, launchID string, lineOffset int64, lineLen int, logOffset int64, lineSHA256 string, byRun map[string]map[string]InventoryReceipt) {
 	idxPath, ok := launchInventoryIndexPath(receiptLogPath, launchID)
 	if !ok {
 		return
 	}
-	launchesDir := filepath.Dir(idxPath)
-	if err := os.MkdirAll(launchesDir, 0o700); err != nil {
-		_ = os.Remove(idxPath)
-		return
+	root := anchorRoot
+	if root == "" {
+		root = mcpgwAnchor(idxPath)
+	} else {
+		root = safefs.AnchorRoot(idxPath, anchorRoot)
 	}
 	clonedByRun := make(map[string]map[string]InventoryReceipt, len(byRun))
 	for rID, bySrv := range byRun {
@@ -122,47 +397,13 @@ func writeLaunchInventoryIndex(receiptLogPath, launchID string, lineOffset int64
 		ByRun:      clonedByRun,
 	})
 	if err != nil {
-		_ = os.Remove(idxPath)
+		_ = safefs.Remove(root, idxPath)
 		return
 	}
 	raw = append(raw, '\n')
-
-	tmp, err := os.CreateTemp(launchesDir, ".inv-"+launchID+"-*.tmp")
-	if err != nil {
-		_ = os.Remove(idxPath)
-		return
+	if err := safefs.WriteFileAtomic(root, idxPath, raw, 0o600, 0o700, true); err != nil {
+		_ = safefs.Remove(root, idxPath)
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(idxPath)
-		return
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(idxPath)
-		return
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(idxPath)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(idxPath)
-		return
-	}
-	if err := os.Rename(tmpPath, idxPath); err != nil {
-		_ = os.Remove(idxPath)
-		return
-	}
-	cleanup = false
 }
 
 func committedPrefixEnd(data []byte) int64 {
@@ -178,13 +419,21 @@ func committedPrefixEnd(data []byte) int64 {
 // truncating and fsyncing any uncommitted trailing bytes after the last newline
 // left by an interrupted prior writer.
 func OpenReceiptLog(path string) (*ReceiptLog, error) {
+	return OpenReceiptLogAnchored("", path)
+}
+
+// OpenReceiptLogAnchored is OpenReceiptLog anchored beneath anchorRoot (when
+// non-empty) so all directory components beneath anchorRoot are created and
+// traversed without following symlinks.
+func OpenReceiptLogAnchored(anchorRoot, path string) (*ReceiptLog, error) {
 	if path == "" {
 		return nil, errors.New("mcpgw: empty receipt log path")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
+	root := mcpgwAnchor(path)
+	if anchorRoot != "" {
+		root = safefs.AnchorRoot(path, anchorRoot)
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := safefs.OpenFileNoFollow(root, path, os.O_RDWR|os.O_CREATE, 0o600, 0o700)
 	if err != nil {
 		return nil, err
 	}
@@ -193,6 +442,7 @@ func OpenReceiptLog(path string) (*ReceiptLog, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	log.anchorRoot = root
 	return log, nil
 }
 
@@ -290,6 +540,7 @@ func (l *ReceiptLog) Append(rec ReceiptRecord) error {
 		recordLaunchInventoryInMap(l.launchInventories, *rec.Inventory)
 		lineSum := sha256.Sum256(line)
 		writeLaunchInventoryIndex(
+			l.anchorRoot,
 			l.path,
 			rec.Inventory.LaunchID,
 			preOffset,
@@ -347,11 +598,42 @@ func (l *ReceiptLog) AppendCall(r CallReceipt) error {
 	})
 }
 
-// Hooks returns a Hooks struct wired to persist inventory and call receipts to l.
+// AppendDelivery appends a DeliveryReceipt record to l.
+func (l *ReceiptLog) AppendDelivery(r DeliveryReceipt) error {
+	at := r.DeliveredAt
+	if at.IsZero() {
+		at = time.Now().UTC()
+		r.DeliveredAt = at
+	}
+	cp := r
+	return l.Append(ReceiptRecord{
+		Kind:     ReceiptKindDelivery,
+		At:       at,
+		Delivery: &cp,
+	})
+}
+
+// AppendLaunchEvent appends a LaunchEventReceipt record to l.
+func (l *ReceiptLog) AppendLaunchEvent(r LaunchEventReceipt) error {
+	at := r.At
+	if at.IsZero() {
+		at = time.Now().UTC()
+		r.At = at
+	}
+	cp := r
+	return l.Append(ReceiptRecord{
+		Kind:        ReceiptKindLaunchEvent,
+		At:          at,
+		LaunchEvent: &cp,
+	})
+}
+
+// Hooks returns a Hooks struct wired to persist inventory, call, and delivery receipts to l.
 func (l *ReceiptLog) Hooks() Hooks {
 	return Hooks{
-		OnInventory:    l.AppendInventory,
-		OnCallComplete: l.AppendCall,
+		OnInventory:     l.AppendInventory,
+		OnCallComplete:  l.AppendCall,
+		OnCallDelivered: l.AppendDelivery,
 	}
 }
 
@@ -382,9 +664,20 @@ func (l *ReceiptLog) Close() error {
 //   - When any committed non-empty line is malformed JSON or an invalid
 //     ReceiptRecord, returns a non-nil err.
 func ReadReceiptLog(path string) (records []ReceiptRecord, existed bool, truncated bool, err error) {
-	data, err := os.ReadFile(path)
+	return ReadReceiptLogAnchored("", path)
+}
+
+// ReadReceiptLogAnchored is ReadReceiptLog anchored beneath anchorRoot (when
+// non-empty) so all directory components beneath anchorRoot are traversed
+// without following symlinks.
+func ReadReceiptLogAnchored(anchorRoot, path string) (records []ReceiptRecord, existed bool, truncated bool, err error) {
+	root := mcpgwAnchor(path)
+	if anchorRoot != "" {
+		root = safefs.AnchorRoot(path, anchorRoot)
+	}
+	data, err := safefs.ReadFileNoFollow(root, path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) && !errors.Is(err, safefs.ErrUnsafePath) {
 			return nil, false, false, nil
 		}
 		return nil, false, false, err
@@ -495,12 +788,16 @@ func parseCommittedReceiptLines(committed []byte, baseLine int, onRecord func(Re
 	return lineNum, nil
 }
 
-func tryLookupLaunchInventoryIndex(f *os.File, size int64, cleanPath, runID, launchID string, servers []string) (map[string]InventoryReceipt, bool, bool) {
+func tryLookupLaunchInventoryIndex(f *os.File, size int64, anchorRoot, cleanPath, runID, launchID string, servers []string) (map[string]InventoryReceipt, bool, bool) {
 	idxPath, ok := launchInventoryIndexPath(cleanPath, launchID)
 	if !ok {
 		return nil, false, false
 	}
-	rawIdx, err := os.ReadFile(idxPath)
+	idxRoot := mcpgwAnchor(idxPath)
+	if anchorRoot != "" {
+		idxRoot = safefs.AnchorRoot(idxPath, anchorRoot)
+	}
+	rawIdx, err := safefs.ReadFileNoFollow(idxRoot, idxPath)
 	if err != nil {
 		return nil, false, false
 	}
@@ -562,10 +859,21 @@ func tryLookupLaunchInventoryIndex(f *os.File, size int64, cleanPath, runID, lau
 // servers for (runID, launchID), along with existed/truncated/error flags matching
 // ReadReceiptLog.
 func (c *ReceiptInventoryCache) LookupLaunchInventory(path, runID, launchID string, servers []string) (latest map[string]InventoryReceipt, existed bool, truncated bool, err error) {
+	return c.LookupLaunchInventoryAnchored("", path, runID, launchID, servers)
+}
+
+// LookupLaunchInventoryAnchored is LookupLaunchInventory anchored beneath
+// anchorRoot (when non-empty) so all intermediate directories below anchorRoot
+// are traversed without following symlinks.
+func (c *ReceiptInventoryCache) LookupLaunchInventoryAnchored(anchorRoot, path, runID, launchID string, servers []string) (latest map[string]InventoryReceipt, existed bool, truncated bool, err error) {
 	cleanPath := filepath.Clean(path)
-	f, openErr := os.Open(cleanPath)
+	root := mcpgwAnchor(cleanPath)
+	if anchorRoot != "" {
+		root = safefs.AnchorRoot(cleanPath, anchorRoot)
+	}
+	f, openErr := safefs.OpenFileNoFollow(root, cleanPath, os.O_RDONLY, 0, 0)
 	if openErr != nil {
-		if errors.Is(openErr, os.ErrNotExist) {
+		if errors.Is(openErr, os.ErrNotExist) && !errors.Is(openErr, safefs.ErrUnsafePath) {
 			c.mu.Lock()
 			delete(c.files, cleanPath)
 			c.mu.Unlock()
@@ -600,7 +908,7 @@ func (c *ReceiptInventoryCache) LookupLaunchInventory(path, runID, launchID stri
 	}
 	c.mu.Unlock()
 
-	if idxOut, idxTrunc, ok := tryLookupLaunchInventoryIndex(f, size, cleanPath, runID, launchID, servers); ok {
+	if idxOut, idxTrunc, ok := tryLookupLaunchInventoryIndex(f, size, anchorRoot, cleanPath, runID, launchID, servers); ok {
 		return idxOut, true, idxTrunc, nil
 	}
 

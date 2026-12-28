@@ -155,13 +155,21 @@ type RunDriver struct {
 
 	// MCP gateway hosting configuration (Mode A embedded ResolverFactory or
 	// Mode B ExternalGateway).
-	ResolverFactory       mcpgw.ResolverFactory
-	RequireGateway        bool
-	GatewayBinding        json.RawMessage
-	ExternalGateway       GatewayClient
-	GatewayDrainTimeout   time.Duration
-	GatewayToolTimeout    time.Duration
-	GatewayStartupTimeout time.Duration
+	ResolverFactory               mcpgw.ResolverFactory
+	RequireGateway                bool
+	GatewayBinding                json.RawMessage
+	GatewayOmitBindingFromJournal bool
+	ExternalGateway               GatewayClient
+	GatewayDrainTimeout           time.Duration
+	GatewayToolTimeout            time.Duration
+	GatewayStartupTimeout         time.Duration
+	GatewayServerTimeoutMargin    time.Duration
+	GatewayReceiptsDir            string
+	GatewayInventoryProofMode     os.FileMode
+	GatewayReceiptRedaction       mcpgw.ReceiptRedaction
+	GatewayTokenEnvVar            string
+	GatewayLaunchConfigDir        string
+	GatewayLaunchConfigPrefix     string
 
 	ownedGateway       *inProcessGatewayClient
 	explicitGatewayCfg *MCPGatewayRunConfig
@@ -232,10 +240,15 @@ func (e *Engine) peekRunStarted(run RunID) *RunStartedData {
 	return nil
 }
 
-func checkStartedGatewayBinding(run RunID, started *RunStartedData, cfg *MCPGatewayRunConfig) error {
+func checkStartedGatewayBinding(run RunID, started *RunStartedData, cfg *MCPGatewayRunConfig, stateDir string, hasExternalGW bool) error {
 	var jcfg *MCPGatewayJournalConfig
 	if started != nil {
 		jcfg = started.MCPGateway
+	}
+	if cfg != nil {
+		if err := validateGatewayRunConfigOptions(cfg, stateDir); err != nil {
+			return err
+		}
 	}
 	if jcfg == nil {
 		if cfg != nil && (cfg.Required || cfg.explicitBindingSet) {
@@ -262,12 +275,15 @@ func checkStartedGatewayBinding(run RunID, started *RunStartedData, cfg *MCPGate
 	if cfg.explicitRequiredSet && cfg.Required != jcfg.Required {
 		return fmt.Errorf("%w: run %s recorded required=%v, caller supplied required=%v", ErrGatewayBindingChanged, run, jcfg.Required, cfg.Required)
 	}
-	if cfg.explicitBindingSet {
+	if cfg.explicitBindingSet || (jcfg.BindingOmitted && !hasExternalGW) {
 		digest, err := ComputeGatewayBindingDigest(jcfg.Required, cfg.Binding)
 		if err != nil {
 			return fmt.Errorf("%w: invalid MCP gateway binding: %v", ErrRejected, err)
 		}
 		if jcfg.BindingDigest != "" && digest != jcfg.BindingDigest {
+			if jcfg.BindingOmitted && !cfg.explicitBindingSet && isNullOrWhitespaceBinding(cfg.Binding) {
+				return fmt.Errorf("%w: run %s omitted its MCP gateway binding from journal; supply matching binding to reopen", ErrGatewayBindingChanged, run)
+			}
 			return fmt.Errorf("%w: run %s recorded digest %s, caller supplied %s", ErrGatewayBindingChanged, run, jcfg.BindingDigest, digest)
 		}
 	}
@@ -299,7 +315,7 @@ func (d *RunDriver) prepareStepGateway(e *Engine) (GatewayClient, error) {
 	if cfg != nil && cfg.ExplicitDisable {
 		e.opts.MCPGateway = nil
 		e.opts.MCPGatewayConfig = cfg
-		return nil, checkStartedGatewayBinding(d.Run, started, cfg)
+		return nil, checkStartedGatewayBinding(d.Run, started, cfg, e.opts.StateRoot, false)
 	}
 
 	runHasGateway := started != nil && started.MCPGateway != nil
@@ -316,13 +332,21 @@ func (d *RunDriver) prepareStepGateway(e *Engine) (GatewayClient, error) {
 			inheritPolicy = true
 		}
 		cfg = &MCPGatewayRunConfig{
-			Required:             d.RequireGateway || (runHasGateway && started.MCPGateway.Required),
-			Binding:              effBinding,
-			ToolTimeout:          d.GatewayToolTimeout,
-			StartupTimeout:       d.GatewayStartupTimeout,
-			inheritJournalPolicy: inheritPolicy,
-			explicitRequiredSet:  d.RequireGateway,
-			explicitBindingSet:   !isNullOrWhitespaceBinding(d.GatewayBinding) && (!runHasGateway || d.RequireGateway || len(started.MCPGateway.Binding) == 0 || !slices.Equal(d.GatewayBinding, started.MCPGateway.Binding)),
+			Required:               d.RequireGateway || (runHasGateway && started.MCPGateway.Required),
+			Binding:                effBinding,
+			OmitBindingFromJournal: d.GatewayOmitBindingFromJournal,
+			ToolTimeout:            d.GatewayToolTimeout,
+			StartupTimeout:         d.GatewayStartupTimeout,
+			ServerTimeoutMargin:    d.GatewayServerTimeoutMargin,
+			ReceiptsDir:            cmp.Or(d.GatewayReceiptsDir, e.opts.MCPGatewayReceiptsDir),
+			InventoryProofMode:     d.GatewayInventoryProofMode,
+			ReceiptRedaction:       d.GatewayReceiptRedaction,
+			TokenEnvVar:            d.GatewayTokenEnvVar,
+			LaunchConfigDir:        d.GatewayLaunchConfigDir,
+			LaunchConfigPrefix:     d.GatewayLaunchConfigPrefix,
+			inheritJournalPolicy:   inheritPolicy,
+			explicitRequiredSet:    d.RequireGateway,
+			explicitBindingSet:     !isNullOrWhitespaceBinding(d.GatewayBinding) && (!runHasGateway || d.RequireGateway || len(started.MCPGateway.Binding) == 0 || !slices.Equal(d.GatewayBinding, started.MCPGateway.Binding)),
 		}
 		if runHasGateway && !d.RequireGateway && !isNullOrWhitespaceBinding(d.GatewayBinding) {
 			cfg.inheritJournalPolicy = true
@@ -336,12 +360,42 @@ func (d *RunDriver) prepareStepGateway(e *Engine) (GatewayClient, error) {
 		if cfgCopy.StartupTimeout == 0 {
 			cfgCopy.StartupTimeout = d.GatewayStartupTimeout
 		}
+		if cfgCopy.ServerTimeoutMargin == 0 {
+			cfgCopy.ServerTimeoutMargin = d.GatewayServerTimeoutMargin
+		}
+		if cfgCopy.ReceiptsDir == "" {
+			cfgCopy.ReceiptsDir = cmp.Or(d.GatewayReceiptsDir, e.opts.MCPGatewayReceiptsDir)
+		}
+		if cfgCopy.InventoryProofMode == 0 {
+			cfgCopy.InventoryProofMode = d.GatewayInventoryProofMode
+		}
+		if !cfgCopy.ReceiptRedaction.OmitPrivateMeta && !cfgCopy.ReceiptRedaction.OmitDigests {
+			cfgCopy.ReceiptRedaction = d.GatewayReceiptRedaction
+		}
+		if cfgCopy.TokenEnvVar == "" {
+			cfgCopy.TokenEnvVar = d.GatewayTokenEnvVar
+		}
+		if cfgCopy.LaunchConfigDir == "" {
+			cfgCopy.LaunchConfigDir = d.GatewayLaunchConfigDir
+		}
+		if cfgCopy.LaunchConfigPrefix == "" {
+			cfgCopy.LaunchConfigPrefix = d.GatewayLaunchConfigPrefix
+		}
 		cfg = &cfgCopy
 	}
 	e.opts.MCPGatewayConfig = cfg
+	if e.opts.MCPGatewayReceiptsDir == "" && cfg.ReceiptsDir != "" {
+		e.opts.MCPGatewayReceiptsDir = cfg.ReceiptsDir
+	}
+
+	gwCandidate := d.ExternalGateway
+	if gwCandidate == nil && e.opts.MCPGateway != nil {
+		gwCandidate = e.opts.MCPGateway
+	}
+	_, hasExternalGW := gwCandidate.(*httpGatewayClient)
 
 	// Fail closed immediately on policy/binding mismatch without acquiring the run lock.
-	if err := checkStartedGatewayBinding(d.Run, started, cfg); err != nil {
+	if err := checkStartedGatewayBinding(d.Run, started, cfg, e.opts.StateRoot, hasExternalGW); err != nil {
 		return nil, err
 	}
 
@@ -357,11 +411,28 @@ func (d *RunDriver) prepareStepGateway(e *Engine) (GatewayClient, error) {
 		if runHasGateway && (cfg == nil || !cfg.explicitBindingSet) {
 			defaultBinding = slices.Clone(started.MCPGateway.Binding)
 		}
-		var srvOpts []mcpgw.ServerOption
-		if cfg.ToolTimeout > 0 {
-			srvOpts = append(srvOpts, mcpgw.WithCallTimeout(cfg.ToolTimeout))
+		var startedHeadless *HeadlessConfig
+		var startedJCfg *MCPGatewayJournalConfig
+		if started != nil {
+			startedHeadless = started.Headless
+			startedJCfg = started.MCPGateway
 		}
-		inproc, err := newInProcessGatewayClient(d.ResolverFactory, defaultBinding, srvOpts...)
+		var srvOpts []mcpgw.ServerOption
+		if effClientTimeout := effectiveClientToolTimeoutBound(cfg, startedHeadless, startedJCfg); effClientTimeout > 0 {
+			if srvTimeout := ServerCallTimeoutWithMargin(effClientTimeout, effectiveServerTimeoutMargin(cfg, startedJCfg)); srvTimeout > 0 {
+				srvOpts = append(srvOpts, mcpgw.WithCallTimeout(srvTimeout))
+			}
+		}
+		if cfg.ReceiptRedaction.OmitPrivateMeta || cfg.ReceiptRedaction.OmitDigests {
+			srvOpts = append(srvOpts, mcpgw.WithReceiptRedaction(cfg.ReceiptRedaction))
+		}
+		inproc, err := newInProcessGatewayClientWithConfig(inProcGatewayConfig{
+			Factory:            d.ResolverFactory,
+			DefaultBinding:     defaultBinding,
+			ReceiptsDir:        cmp.Or(cfg.ReceiptsDir, e.opts.MCPGatewayReceiptsDir),
+			InventoryProofMode: cfg.InventoryProofMode,
+			ServerOptions:      srvOpts,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -378,10 +449,24 @@ func (d *RunDriver) prepareStepGateway(e *Engine) (GatewayClient, error) {
 	}
 
 	gctx := withGatewayRunID(d.stepCtx(), string(d.Run))
-	if _, herr := gw.Healthy(gctx); herr != nil {
+	health, herr := gw.Healthy(gctx)
+	if herr != nil {
 		e.loseGatewayUnitsOnUnhealthy(gctx, d.Run)
 		if cfg.Required || (runHasGateway && started.MCPGateway.Required) {
 			return nil, fmt.Errorf("MCP gateway unhealthy: %w", herr)
+		}
+		return gw, nil
+	}
+	if hasExternalGW && (cfg.Required || (runHasGateway && started.MCPGateway.Required)) {
+		var startedHeadless *HeadlessConfig
+		var startedJCfg *MCPGatewayJournalConfig
+		if started != nil {
+			startedHeadless = started.Headless
+			startedJCfg = started.MCPGateway
+		}
+		clientBound := effectiveClientToolTimeoutBound(cfg, startedHeadless, startedJCfg)
+		if marginErr := checkExternalGatewayCallTimeoutMargin(health.CallTimeoutMS, clientBound); marginErr != nil {
+			return nil, marginErr
 		}
 	}
 	return gw, nil
@@ -414,13 +499,28 @@ func (d *RunDriver) Close(ctx context.Context, e *Engine) error {
 	var firstErr error
 	if e != nil && d.Run != "" {
 		prevGW := e.opts.MCPGateway
+		prevCfg := e.opts.MCPGatewayConfig
 		e.opts.MCPGateway = owned
+		if d.GatewayLaunchConfigDir != "" || d.GatewayLaunchConfigPrefix != "" {
+			var cfgCopy MCPGatewayRunConfig
+			if prevCfg != nil {
+				cfgCopy = *prevCfg
+			}
+			if cfgCopy.LaunchConfigDir == "" {
+				cfgCopy.LaunchConfigDir = d.GatewayLaunchConfigDir
+			}
+			if cfgCopy.LaunchConfigPrefix == "" {
+				cfgCopy.LaunchConfigPrefix = d.GatewayLaunchConfigPrefix
+			}
+			e.opts.MCPGatewayConfig = &cfgCopy
+		}
 		if err := e.stopGatewayLaunches(drainCtx, d.Run, "driver closed"); err != nil {
 			firstErr = err
 		}
 		if prevGW != owned {
 			e.opts.MCPGateway = prevGW
 		}
+		e.opts.MCPGatewayConfig = prevCfg
 	}
 	if err := owned.Close(drainCtx); err != nil && firstErr == nil {
 		firstErr = err
@@ -913,6 +1013,11 @@ func (c *cli) driveRun(row Subcommand, stateDir string, run RunID, f *flags) int
 		NoUserTurn:         !f.driveSingleShot,
 		ExternalGateway:    gwSetup.external,
 		explicitGatewayCfg: gwSetup.cfg,
+	}
+	if gwSetup.reg != nil {
+		d.GatewayToolTimeout = gwSetup.reg.GatewayToolTimeout
+		d.GatewayStartupTimeout = gwSetup.reg.GatewayStartupTimeout
+		d.GatewayServerTimeoutMargin = gwSetup.reg.GatewayServerTimeoutMargin
 	}
 	if gwSetup.usesEmbedded && gwSetup.reg != nil {
 		d.ResolverFactory = gwSetup.reg.ResolverFactory

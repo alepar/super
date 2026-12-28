@@ -44,13 +44,21 @@ var (
 )
 
 // MCPGatewayRunConfig configures run-level MCP gateway interception policy,
-// opaque resolver binding metadata, and client-side MCP timeouts.
+// opaque resolver binding metadata, privacy separation, and client-side MCP timeouts.
 type MCPGatewayRunConfig struct {
-	Required        bool            `json:"required,omitempty"`
-	Binding         json.RawMessage `json:"binding,omitempty"`
-	ExplicitDisable bool            `json:"explicitDisable,omitempty"`
-	ToolTimeout     time.Duration   `json:"toolTimeout,omitempty"`
-	StartupTimeout  time.Duration   `json:"startupTimeout,omitempty"`
+	Required               bool                   `json:"required,omitempty"`
+	Binding                json.RawMessage        `json:"binding,omitempty"`
+	OmitBindingFromJournal bool                   `json:"omitBindingFromJournal,omitempty"`
+	ExplicitDisable        bool                   `json:"explicitDisable,omitempty"`
+	ToolTimeout            time.Duration          `json:"toolTimeout,omitempty"`
+	StartupTimeout         time.Duration          `json:"startupTimeout,omitempty"`
+	ServerTimeoutMargin    time.Duration          `json:"serverTimeoutMargin,omitempty"`
+	ReceiptsDir            string                 `json:"receiptsDir,omitempty"`
+	InventoryProofMode     os.FileMode            `json:"inventoryProofMode,omitempty"`
+	ReceiptRedaction       mcpgw.ReceiptRedaction `json:"receiptRedaction,omitempty"`
+	TokenEnvVar            string                 `json:"tokenEnvVar,omitempty"`
+	LaunchConfigDir        string                 `json:"launchConfigDir,omitempty"`
+	LaunchConfigPrefix     string                 `json:"launchConfigPrefix,omitempty"`
 
 	inheritJournalPolicy bool
 	explicitRequiredSet  bool
@@ -216,6 +224,9 @@ type EngineOptions struct {
 	MCPGateway GatewayClient
 	// MCPGatewayConfig configures run-level MCP gateway policy, binding, and timeouts.
 	MCPGatewayConfig *MCPGatewayRunConfig
+	// MCPGatewayReceiptsDir overrides the private gateway receipts directory
+	// (<dir>/<runID>/receipts.jsonl) when reading or hosting runs.
+	MCPGatewayReceiptsDir string
 	// ParentLink records opaque linkage metadata on newly created runs.
 	ParentLink *mcpgw.RunLink
 	// Tags records opaque caller-supplied key-value metadata on newly created runs.
@@ -1587,16 +1598,27 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 			}
 		}
 		gwCfg := e.opts.MCPGatewayConfig
+		if gwCfg != nil {
+			if err := validateGatewayRunConfigOptions(gwCfg, e.opts.StateRoot); err != nil {
+				return "", nil, err
+			}
+		}
 		if (gwCfg != nil && !gwCfg.ExplicitDisable) || e.opts.MCPGateway != nil || (pred != nil && pred.MCPGateway != nil && (gwCfg == nil || !gwCfg.ExplicitDisable)) {
 			req := gwCfg != nil && gwCfg.Required
+			if pred != nil && pred.MCPGateway != nil && (gwCfg == nil || (gwCfg.inheritJournalPolicy && !gwCfg.explicitRequiredSet)) {
+				req = pred.MCPGateway.Required
+			}
 			var rawBinding json.RawMessage
 			if gwCfg != nil && (!gwCfg.inheritJournalPolicy || gwCfg.explicitBindingSet || !isNullOrWhitespaceBinding(gwCfg.Binding)) {
 				rawBinding = gwCfg.Binding
 			} else if pred != nil && pred.MCPGateway != nil {
+				if pred.MCPGateway.BindingOmitted {
+					nullDigest, _ := ComputeGatewayBindingDigest(pred.MCPGateway.Required, nil)
+					if pred.MCPGateway.BindingDigest != "" && pred.MCPGateway.BindingDigest != nullDigest {
+						return "", nil, fmt.Errorf("%w: predecessor run omitted its MCP gateway binding from journal; supply matching binding to continue", ErrGatewayBindingChanged)
+					}
+				}
 				rawBinding = pred.MCPGateway.Binding
-			}
-			if pred != nil && pred.MCPGateway != nil && (gwCfg == nil || (gwCfg.inheritJournalPolicy && !gwCfg.explicitRequiredSet)) {
-				req = pred.MCPGateway.Required
 			}
 			canonBinding, cerr := canonicalGatewayBindingBytes(rawBinding)
 			if cerr != nil {
@@ -1626,10 +1648,66 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 					digest = openDigest
 				}
 			}
+			omitBinding := (gwCfg != nil && gwCfg.OmitBindingFromJournal) ||
+				(pred != nil && pred.MCPGateway != nil && pred.MCPGateway.BindingOmitted && (gwCfg == nil || gwCfg.inheritJournalPolicy))
+			journalBinding := canonBinding
+			if omitBinding {
+				journalBinding = nil
+			}
+			var tokVar, cfgDir, cfgPrefix string
+			var toolTimeout, startupTimeout, serverMargin time.Duration
+			if gwCfg != nil {
+				tokVar = gwCfg.TokenEnvVar
+				cfgDir = gwCfg.LaunchConfigDir
+				cfgPrefix = gwCfg.LaunchConfigPrefix
+				toolTimeout = gwCfg.ToolTimeout
+				startupTimeout = gwCfg.StartupTimeout
+				serverMargin = gwCfg.ServerTimeoutMargin
+			}
+			if pred != nil && pred.MCPGateway != nil {
+				if tokVar == "" {
+					tokVar = pred.MCPGateway.TokenEnvVar
+				}
+				if cfgDir == "" {
+					cfgDir = pred.MCPGateway.LaunchConfigDir
+				}
+				if cfgPrefix == "" {
+					cfgPrefix = pred.MCPGateway.LaunchConfigPrefix
+				}
+				if toolTimeout == 0 {
+					toolTimeout = pred.MCPGateway.ToolTimeout
+				}
+				if startupTimeout == 0 {
+					startupTimeout = pred.MCPGateway.StartupTimeout
+				}
+				if serverMargin == 0 {
+					serverMargin = pred.MCPGateway.ServerTimeoutMargin
+				}
+			}
+			if tokVar == MCPGatewayLaunchTokenVar {
+				tokVar = ""
+			}
+			if cfgPrefix == DefaultMCPGatewayLaunchConfigPrefix {
+				cfgPrefix = ""
+			}
+			if cfgDir != "" {
+				if absCfgDir, aerr := filepath.Abs(cfgDir); aerr == nil {
+					cfgDir = filepath.Clean(absCfgDir)
+				} else {
+					cfgDir = filepath.Clean(cfgDir)
+				}
+			}
 			mcpGatewayJournal = &MCPGatewayJournalConfig{
-				Required:      req,
-				Binding:       canonBinding,
-				BindingDigest: digest,
+				Required:            req,
+				Binding:             journalBinding,
+				BindingDigest:       digest,
+				BindingOmitted:      omitBinding,
+				ToolTimeout:         toolTimeout,
+				StartupTimeout:      startupTimeout,
+				ServerTimeoutMargin: serverMargin,
+				TokenEnvVar:         tokVar,
+				LaunchConfigDir:     cfgDir,
+				LaunchConfigPrefix:  cfgPrefix,
 			}
 		}
 	}
@@ -2085,6 +2163,7 @@ func (e *Engine) status(run RunID, strict bool) (RunStatus, error) {
 		rs.Tokens = c.st.tokens
 		rs.Degraded = slices.Clone(c.st.degraded)
 		rs.ForkCacheWarnings = c.st.forkCacheWarnings()
+		rs.CacheResetWarnings = c.st.cacheResetWarnings(run)
 		for i, s := range c.st.segments {
 			v := SegmentView{Start: s.Start, Cause: s.Cause, Harness: s.Harness, Units: len(s.units)}
 			if i+1 < len(c.st.segments) {

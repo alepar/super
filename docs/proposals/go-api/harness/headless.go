@@ -12,6 +12,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -124,10 +125,14 @@ type HeadlessCapabilities struct {
 }
 
 // StreamAccounting describes whether a harness's forked/resumed event stream
-// reports cumulative lineage counters or cumulative cost across parent sessions.
+// reports cumulative lineage counters or cumulative cost across parent sessions,
+// and how its provider caches prompt prefixes across turns.
 type StreamAccounting struct {
-	CumulativeTokens bool
-	CumulativeCost   bool
+	CumulativeTokens   bool
+	CumulativeCost     bool
+	ImplicitCacheWrite bool  // provider caches full prompt without reporting cache_write tokens (Codex, Agy)
+	CacheBlockTokens   int64 // cache block alignment granularity in tokens (default 1024 when <= 0)
+	MinCacheableTokens int64 // minimum prompt size eligible for caching (default 1024 when <= 0)
 }
 
 // HeadlessSpec groups a headless CLI's static metadata and capabilities.
@@ -159,19 +164,21 @@ const (
 // StreamReadContext controls how Headless.ReadStream reads and optionally
 // enriches usage telemetry from a headless child's output stream.
 type StreamReadContext struct {
-	Env             Env
-	SessionID       string
-	Ephemeral       bool
-	AllowDiskEnrich bool
+	Env               Env
+	SessionID         string
+	Ephemeral         bool
+	AllowDiskEnrich   bool
+	ForkParentContext int64 // parent session's LastTurnContextTokens when forked (0 when unforked/unknown)
 }
 
 // HeadlessEnvSpec describes a headless CLI's default binary and environment ownership.
 type HeadlessEnvSpec struct {
-	DefaultBin   string
-	MinVersion   string
-	IdentityVars []string
-	BillingVars  []string
-	LoginHomeVar string
+	DefaultBin          string
+	MinVersion          string
+	IdentityVars        []string
+	BillingVars         []string
+	LoginHomeVar        string
+	TmpDirSocketReserve int
 }
 
 // HeadlessLoginSpec describes a headless CLI's public login and subscription proof checks.
@@ -265,6 +272,44 @@ func ParseHeadlessSandbox(s string) (HeadlessSandbox, error) {
 	}
 }
 
+// ParseHeadlessSeedSandbox parses a bridge-seed sandbox mode value. Only
+// read-only and inherit are accepted so 1-turn bridge seeds can never be
+// configured to run writable or unconfined.
+func ParseHeadlessSeedSandbox(s string) (HeadlessSandbox, error) {
+	switch HeadlessSandbox(s) {
+	case SandboxReadOnly, SandboxInherit:
+		return HeadlessSandbox(s), nil
+	default:
+		return "", fmt.Errorf("unknown headless seed sandbox %q (want: read-only, inherit)", s)
+	}
+}
+
+func pathWithin(child, root string) bool {
+	if child == "" || root == "" {
+		return false
+	}
+	cRoot := filepath.Clean(root)
+	cChild := filepath.Clean(child)
+	if filepath.IsAbs(cRoot) != filepath.IsAbs(cChild) {
+		return false
+	}
+	rel, err := filepath.Rel(cRoot, cChild)
+	return err == nil && (rel == "." || filepath.IsLocal(rel))
+}
+
+func extraTmpDir(tmpDir string, coveredRoots ...string) string {
+	trimmed := strings.TrimSpace(tmpDir)
+	if trimmed == "" {
+		return ""
+	}
+	for _, root := range coveredRoots {
+		if pathWithin(trimmed, strings.TrimSpace(root)) {
+			return ""
+		}
+	}
+	return trimmed
+}
+
 // HeadlessSpawn is what a headless launch needs beyond the brief on stdin.
 type HeadlessSpawn struct {
 	Bin               string
@@ -273,6 +318,7 @@ type HeadlessSpawn struct {
 	Session           string
 	Workspace         string
 	StateDir          string
+	TmpDir            string
 	WF                string
 	Writable          bool
 	Network           bool
@@ -289,6 +335,7 @@ type HeadlessSpawn struct {
 	TraceDir          string
 	MCPToolTimeout    time.Duration
 	MCPStartupTimeout time.Duration
+	MCPTokenEnvVar    string
 }
 
 // Validate checks LaunchMode invariants on req.
@@ -386,10 +433,11 @@ func UnsupportedFor(hl Headless, req HeadlessSpawn) []UnsupportedOption {
 
 // ForkMeta describes static properties of a headless CLI's session fork capability.
 type ForkMeta struct {
-	ProbeArgs          []string
-	CrossModel         bool
-	WritableFork       bool
-	EphemeralLeafForks bool
+	ProbeArgs           []string
+	CrossModel          bool
+	WritableFork        bool
+	EphemeralLeafForks  bool
+	SharedCacheKeyForks bool // ephemeral leaf forks share the parent's sticky cache key (Codex)
 }
 
 // Forker implements headless session forking and optional cross-model bridge driving.
@@ -687,10 +735,11 @@ func (codexBridge) VerifyStream(stdout string) bool { return codexBridgeOK(stdou
 
 func (codexForker) Meta() ForkMeta {
 	return ForkMeta{
-		ProbeArgs:          []string{"exec", "fork", "--help"},
-		CrossModel:         true,
-		WritableFork:       true,
-		EphemeralLeafForks: true,
+		ProbeArgs:           []string{"exec", "fork", "--help"},
+		CrossModel:          true,
+		WritableFork:        true,
+		EphemeralLeafForks:  true,
+		SharedCacheKeyForks: true,
 	}
 }
 
@@ -716,7 +765,7 @@ func (codexHeadless) Spec() HeadlessSpec {
 			LoginHomeVar: "CODEX_HOME",
 		},
 		Capabilities: HeadlessCapabilities{
-			NoMCP:           Native("disables each configured server from codex mcp list --json via -c mcp_servers.<name>.enabled=false"),
+			NoMCP:           Native("with LaunchDir overlay (MCP gateway runs), materializes a launch-private CODEX_HOME stripping mcp_servers/projects/apps/plugins and disabling features.apps and features.plugins (probing codex features list for -c gates); without LaunchDir, disables configured servers from codex mcp list --json via -c mcp_servers.<name>.enabled=false while inheriting ambient CODEX_HOME apps/plugins"),
 			MCPConfig:       Partial("translates stdio and streamable-HTTP servers from MCP JSON into -c mcp_servers.<name>={...} TOML overrides"),
 			AllowedTools:    Partial("supports MCP rules (mcp__<server>__<tool>) via -c mcp_servers.<server>.enabled_tools; built-in tool rules are unsupported"),
 			DisallowedTools: Partial("supports MCP rules (mcp__<server>__<tool> / mcp__<server>__*) via -c mcp_servers.<server>.disabled_tools/enabled=false; built-in tool rules are unsupported"),
@@ -732,8 +781,11 @@ func (codexHeadless) Spec() HeadlessSpec {
 			EarlySettle:     Native("app-server driver interrupts the turn cleanly when the settled marker is present; codex exec falls back to natural turn end"),
 		},
 		Accounting: StreamAccounting{
-			CumulativeTokens: true,
-			CumulativeCost:   false,
+			CumulativeTokens:   true,
+			CumulativeCost:     false,
+			ImplicitCacheWrite: true,
+			CacheBlockTokens:   128,
+			MinCacheableTokens: 1024,
 		},
 	}
 }
@@ -795,8 +847,14 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		}
 		if req.Writable && req.Workspace != "" {
 			argv = append(argv, "-C", req.Workspace, "--add-dir", req.StateDir)
+			if extraTmp := extraTmpDir(req.TmpDir, req.StateDir, req.Workspace); extraTmp != "" {
+				argv = append(argv, "--add-dir", extraTmp)
+			}
 		} else {
 			argv = append(argv, "-C", req.StateDir)
+			if extraTmp := extraTmpDir(req.TmpDir, req.StateDir); extraTmp != "" {
+				argv = append(argv, "--add-dir", extraTmp)
+			}
 		}
 		argv = append(argv, "resume", "--skip-git-repo-check")
 		switch req.Sandbox {
@@ -823,8 +881,14 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		}
 		if req.Writable && req.Workspace != "" {
 			argv = append(argv, "-C", req.Workspace, "--add-dir", req.StateDir)
+			if extraTmp := extraTmpDir(req.TmpDir, req.StateDir, req.Workspace); extraTmp != "" {
+				argv = append(argv, "--add-dir", extraTmp)
+			}
 		} else {
 			argv = append(argv, "-C", req.StateDir)
+			if extraTmp := extraTmpDir(req.TmpDir, req.StateDir); extraTmp != "" {
+				argv = append(argv, "--add-dir", extraTmp)
+			}
 		}
 		argv = append(argv, "fork", "--skip-git-repo-check")
 		switch req.Sandbox {
@@ -853,7 +917,11 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 			if req.Profile != "" {
 				argv = append(argv, "-p", req.Profile)
 			}
-			argv = append(argv, "-C", req.StateDir, "fork", "--skip-git-repo-check")
+			argv = append(argv, "-C", req.StateDir)
+			if extraTmp := extraTmpDir(req.TmpDir, req.StateDir); extraTmp != "" {
+				argv = append(argv, "--add-dir", extraTmp)
+			}
+			argv = append(argv, "fork", "--skip-git-repo-check")
 			if req.Sandbox != SandboxInherit {
 				argv = append(argv, "-c", `sandbox_mode="read-only"`)
 			}
@@ -877,6 +945,9 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		argv = append(argv, "-c", `approval_policy="never"`)
 		argv = append(argv, mcpArgs...)
 		argv = append(argv, "-C", req.StateDir)
+		if extraTmp := extraTmpDir(req.TmpDir, req.StateDir); extraTmp != "" {
+			argv = append(argv, "--add-dir", extraTmp)
+		}
 		if req.Model != "" {
 			argv = append(argv, "-m", req.Model)
 		}
@@ -901,8 +972,14 @@ func (h codexHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (Launch
 		argv = append(argv, mcpArgs...)
 		if req.Writable && req.Workspace != "" {
 			argv = append(argv, "-C", req.Workspace, "--add-dir", req.StateDir)
+			if extraTmp := extraTmpDir(req.TmpDir, req.StateDir, req.Workspace); extraTmp != "" {
+				argv = append(argv, "--add-dir", extraTmp)
+			}
 		} else {
 			argv = append(argv, "-C", req.StateDir)
+			if extraTmp := extraTmpDir(req.TmpDir, req.StateDir); extraTmp != "" {
+				argv = append(argv, "--add-dir", extraTmp)
+			}
 		}
 		if req.Model != "" {
 			argv = append(argv, "-m", req.Model)
@@ -919,10 +996,10 @@ func (codexHeadless) DriveLaunch(ctx context.Context, dio HeadlessDriveIO) error
 }
 
 func (codexHeadless) ReadStream(ctx StreamReadContext, stdout string) HeadlessReading {
-	r := codexHeadlessRead(stdout)
+	r := codexHeadlessReadWith(stdout, ctx.ForkParentContext)
 	if ctx.AllowDiskEnrich && !ctx.Ephemeral {
 		if sid := cmp.Or(ctx.SessionID, r.Session); sid != "" {
-			codexEnrichUsage(ctx.Env, sid, &r)
+			codexEnrichUsage(ctx.Env, sid, ctx.ForkParentContext, &r)
 		}
 	}
 	return r
@@ -977,8 +1054,9 @@ func (claudeHeadless) Spec() HeadlessSpec {
 				"CLAUDE_CODE_MESSAGING_*", "CLAUDE_CODE_CHILD_*",
 				"CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_PID", "CLAUDE_EFFORT",
 			},
-			BillingVars:  []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"},
-			LoginHomeVar: "CLAUDE_CONFIG_DIR",
+			BillingVars:         []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"},
+			LoginHomeVar:        "CLAUDE_CONFIG_DIR",
+			TmpDirSocketReserve: 35,
 		},
 		Capabilities: HeadlessCapabilities{
 			NoMCP:           Native("passes --strict-mcp-config"),
@@ -997,8 +1075,11 @@ func (claudeHeadless) Spec() HeadlessSpec {
 			EarlySettle:     Native("PostToolUse Bash hook stops before the next model turn when the settled marker is present"),
 		},
 		Accounting: StreamAccounting{
-			CumulativeTokens: false,
-			CumulativeCost:   true,
+			CumulativeTokens:   false,
+			CumulativeCost:     true,
+			ImplicitCacheWrite: false,
+			CacheBlockTokens:   1024,
+			MinCacheableTokens: 1024,
 		},
 		PromptDelivery: PromptDeliverySpec{NoReadOnlyHeredoc: true},
 	}
@@ -1239,9 +1320,13 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 		launchEnv = append(launchEnv, form.FormatParamKV("MCP_TIMEOUT", strconv.FormatInt(ms, 10)))
 	}
 	if req.Mode == LaunchBridgeSeed {
+		argv = append(argv, "--settings", claudeSeedSettings, "--include-hook-events", "--input-format", "stream-json",
+			"--permission-mode", "dontAsk", "--add-dir", req.StateDir)
+		if extraTmp := extraTmpDir(req.TmpDir, req.StateDir); extraTmp != "" {
+			argv = append(argv, "--add-dir", extraTmp)
+		}
 		return LaunchPlan{
-			Argv: append(argv, "--settings", claudeSeedSettings, "--include-hook-events", "--input-format", "stream-json",
-				"--permission-mode", "dontAsk", "--add-dir", req.StateDir, "--output-format", "stream-json", "--verbose",
+			Argv: append(argv, "--output-format", "stream-json", "--verbose",
 				"--allowedTools", "Grep("+claudeSeedNowhere+")", "Glob("+claudeSeedNowhere+")"),
 			Env:         launchEnv,
 			Unsupported: unsup,
@@ -1267,7 +1352,11 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 		argv = append(argv, "--settings", claudeSettleSettings)
 		launchEnv = append(launchEnv, form.FormatParamKV(SettleFileVar, req.SettledPath))
 	}
-	argv = append(argv, "--add-dir", req.StateDir, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--allowedTools")
+	argv = append(argv, "--add-dir", req.StateDir)
+	if extraTmp := extraTmpDir(req.TmpDir, req.StateDir); extraTmp != "" {
+		argv = append(argv, "--add-dir", extraTmp)
+	}
+	argv = append(argv, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--allowedTools")
 	if req.WF != "" {
 		argv = append(argv, "Bash("+req.WF+" *)")
 	}
@@ -1290,8 +1379,8 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 func (claudeHeadless) DriveLaunch(context.Context, HeadlessDriveIO) error {
 	return errors.New("claude headless does not use a supervisor protocol driver")
 }
-func (claudeHeadless) ReadStream(_ StreamReadContext, stdout string) HeadlessReading {
-	return claudeHeadlessRead(stdout)
+func (claudeHeadless) ReadStream(ctx StreamReadContext, stdout string) HeadlessReading {
+	return claudeHeadlessReadWith(stdout, ctx.ForkParentContext)
 }
 func (claudeHeadless) ReadTail(stdout string) HeadlessReading { return claudeHeadlessReadTail(stdout) }
 func (claudeHeadless) ReadInit(stdout string) HeadlessInit    { return claudeHeadlessReadInit(stdout) }

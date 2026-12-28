@@ -193,8 +193,6 @@ call	wf/build_stamp.go	ModuleStamp.String	strings.Join	1	seed, unclassified
 call	wf/child_log.go	errLogExcerpt	strings.Split	1	F11 relative paths
 call	wf/child_log.go	errLogPathOK	strings.HasPrefix	1	F11 relative paths
 call	wf/child_log.go	errLogTail	bytes.IndexByte	1	F11 relative paths
-call	wf/child_log.go	makeChildLogDir	strings.HasPrefix	1	F11 relative paths
-call	wf/child_log.go	makeChildLogDir	strings.Split	1	F11 relative paths
 call	wf/cli_identity.go	callerEnv	strings.Cut	1	seed, unclassified
 call	wf/cli_identity.go	mismatchNoSession	strings.Join	1	seed, unclassified
 call	wf/cli_identity.go	mismatchOtherHarness	strings.Join	1	seed, unclassified

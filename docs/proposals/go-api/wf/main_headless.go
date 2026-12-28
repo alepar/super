@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -287,6 +288,21 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		f.headless.RoleSandbox[role] = sb
 		return nil
 	})
+	fs.Func("headless-seed-sandbox", "mode: sandbox policy for 1-turn cross-model/cross-effort bridge seeds (read-only, inherit; default: read-only, or inherit when the unit's effective child sandbox is inherit)", func(v string) error {
+		sb, err := harness.ParseHeadlessSeedSandbox(v)
+		if err != nil {
+			return err
+		}
+		f.headless.SeedSandbox = sb
+		return nil
+	})
+	fs.Func("headless-tmp-dir", "dir|inherit: TMPDIR for headless children (an absolute directory path, or \"inherit\" to preserve the caller's TMPDIR; default: <state-dir>/tmp, falling back to a short temp directory when socket path limits require)", func(v string) error {
+		if err := validateHeadlessTmpDir(v); err != nil {
+			return err
+		}
+		f.headless.TmpDir = v
+		return nil
+	})
 	fs.Func("headless-profile", "name: configuration profile passed to headless children where the harness supports it", func(v string) error {
 		if v == "" {
 			return fmt.Errorf("profile name must not be empty")
@@ -295,6 +311,22 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		return nil
 	})
 	fs.BoolVar(&f.headless.PersistLeafForks, "headless-persist-leaf-forks", false, "persist session files for leaf forked headless children where the harness defaults to ephemeral leaf forks (e.g. Codex), trading Call-1 cache-key preservation for rollout debugging and resume")
+	fs.Func("headless-max-concurrent-forks", "N: maximum concurrently active children per fork parent session (0: no run-level cap; strictest positive cap with wf.MaxConcurrentForks wins)", func(v string) error {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return fmt.Errorf("want non-negative integer, got %q", v)
+		}
+		f.headless.MaxConcurrentForks = n
+		return nil
+	})
+	fs.Func("headless-fork-shard-size", "N: target maximum concurrent forks per parent cache key on sticky-key harnesses via automatic 1-turn shard bridges (0: no run-level sharding; strictest positive cap with wf.ForkShardSize wins)", func(v string) error {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return fmt.Errorf("want non-negative integer, got %q", v)
+		}
+		f.headless.ForkShardSize = n
+		return nil
+	})
 	fs.Func("headless-cmd", "harness=JSON-argv: the launch of that harness's headless children in place of its default; placeholders "+strings.Join(headlessPlaceholders, " "), func(v string) error {
 		h, argv, err := ParseHeadlessCmd(v)
 		if err != nil {
@@ -379,7 +411,10 @@ func (cfg HeadlessConfig) orNil() *HeadlessConfig {
 		!cfg.SubscriptionOnly && cfg.All == "" && cfg.HandleEnv == "" &&
 		cfg.Tools.IsZero() && len(cfg.RoleTools) == 0 && len(cfg.RoleSandbox) == 0 &&
 		!cfg.SkipMCPCheck && !cfg.PersistLeafForks &&
-		cfg.Sandbox == "" && cfg.Profile == "" {
+		cfg.MaxConcurrentForks == 0 && cfg.ForkShardSize == 0 &&
+		cfg.MCPToolTimeout == 0 && cfg.MCPStartupTimeout == 0 &&
+		len(cfg.HarnessMCPToolTimeouts) == 0 && len(cfg.HarnessMCPStartupTimeouts) == 0 &&
+		cfg.Sandbox == "" && cfg.SeedSandbox == "" && cfg.TmpDir == "" && cfg.Profile == "" {
 		return nil
 	}
 	return &cfg

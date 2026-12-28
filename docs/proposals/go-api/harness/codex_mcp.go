@@ -17,6 +17,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
 
@@ -47,16 +48,62 @@ type codexMCPCacheEntry struct {
 	at      time.Time
 }
 
+type codexFeaturesCacheEntry struct {
+	hasApps    bool
+	hasPlugins bool
+	at         time.Time
+}
+
 var (
-	codexMCPCacheMu sync.Mutex
-	codexMCPCache   = map[codexMCPCacheKey]codexMCPCacheEntry{}
+	codexMCPCacheMu    sync.Mutex
+	codexMCPCache      = map[codexMCPCacheKey]codexMCPCacheEntry{}
+	codexFeaturesCache = map[string]codexFeaturesCacheEntry{}
 )
 
-// ResetCodexMCPListCache clears the in-process `codex mcp list --json` cache (used in tests).
+// ResetCodexMCPListCache clears the in-process `codex mcp list --json` and
+// `codex features list` caches (used in tests).
 func ResetCodexMCPListCache() {
 	codexMCPCacheMu.Lock()
 	clear(codexMCPCache)
+	clear(codexFeaturesCache)
 	codexMCPCacheMu.Unlock()
+}
+
+func discoverCodexToolSurfaceFeatures(ctx LaunchContext, workspace, fallbackBin string) (hasApps, hasPlugins bool) {
+	if ctx.RunCheck == nil {
+		return false, false
+	}
+	bin := cmp.Or(ctx.Bin, fallbackBin, "codex")
+	now := time.Now()
+	codexMCPCacheMu.Lock()
+	if ent, ok := codexFeaturesCache[bin]; ok && now.Sub(ent.at) < codexMCPListCacheTTL {
+		codexMCPCacheMu.Unlock()
+		return ent.hasApps, ent.hasPlugins
+	}
+	codexMCPCacheMu.Unlock()
+
+	out, exit := ctx.RunCheck([]string{bin, "features", "list"}, ctx.Env, cmp.Or(ctx.Dir, workspace))
+	if exit != 0 {
+		codexMCPCacheMu.Lock()
+		if len(codexFeaturesCache) >= codexMCPListCacheMax {
+			clear(codexFeaturesCache)
+		}
+		codexFeaturesCache[bin] = codexFeaturesCacheEntry{at: now}
+		codexMCPCacheMu.Unlock()
+		return false, false
+	}
+	hasApps, hasPlugins = form.ParseCodexFeaturesList(out)
+	codexMCPCacheMu.Lock()
+	if len(codexFeaturesCache) >= codexMCPListCacheMax {
+		clear(codexFeaturesCache)
+	}
+	codexFeaturesCache[bin] = codexFeaturesCacheEntry{
+		hasApps:    hasApps,
+		hasPlugins: hasPlugins,
+		at:         now,
+	}
+	codexMCPCacheMu.Unlock()
+	return hasApps, hasPlugins
 }
 
 func envSliceValue(environ []string, name string) string {
@@ -447,18 +494,39 @@ func ceilSeconds(d time.Duration) int64 {
 	return sec
 }
 
+func disableCodexAmbientFeaturesInTOMLMap(m map[string]any) {
+	feats, ok := m["features"].(map[string]any)
+	if !ok || feats == nil {
+		feats = map[string]any{}
+	}
+	feats["apps"] = false
+	feats["plugins"] = false
+	m["features"] = feats
+}
+
 func sanitizeCodexConfigTOML(raw []byte) ([]byte, error) {
 	doc := map[string]any{}
-	if err := toml.Unmarshal(raw, &doc); err != nil {
-		return nil, err
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := toml.Unmarshal(raw, &doc); err != nil {
+			return nil, err
+		}
 	}
 	delete(doc, "mcp_servers")
 	delete(doc, "projects")
+	delete(doc, "apps")
+	delete(doc, "plugins")
+	disableCodexAmbientFeaturesInTOMLMap(doc)
 	if profiles, ok := doc["profiles"].(map[string]any); ok {
 		for _, profVal := range profiles {
 			if profMap, ok := profVal.(map[string]any); ok {
 				delete(profMap, "mcp_servers")
 				delete(profMap, "projects")
+				delete(profMap, "apps")
+				delete(profMap, "plugins")
+				if profFeats, hasFeats := profMap["features"].(map[string]any); hasFeats && profFeats != nil {
+					profFeats["apps"] = false
+					profFeats["plugins"] = false
+				}
 			}
 		}
 	}
@@ -467,6 +535,60 @@ func sanitizeCodexConfigTOML(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func extractShellEnvExcludesFromTOMLMap(m map[string]any) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	pol, ok := m["shell_environment_policy"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	rawList, ok := pol["exclude"].([]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, elem := range rawList {
+		if s, ok := elem.(string); ok && s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func readCodexShellEnvExcludes(codexHome, profile string) []string {
+	if strings.TrimSpace(codexHome) == "" {
+		return nil
+	}
+	var out []string
+	readFromPath := func(path string, checkProfile string) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return
+		}
+		doc := map[string]any{}
+		if err := toml.Unmarshal(raw, &doc); err != nil {
+			return
+		}
+		out = append(out, extractShellEnvExcludesFromTOMLMap(doc)...)
+		if checkProfile != "" {
+			if profiles, ok := doc["profiles"].(map[string]any); ok {
+				if profMap, ok := profiles[checkProfile].(map[string]any); ok {
+					out = append(out, extractShellEnvExcludesFromTOMLMap(profMap)...)
+				}
+			}
+		}
+	}
+	readFromPath(filepath.Join(codexHome, "config.toml"), profile)
+	if profile != "" {
+		profFile := profile + ".config.toml"
+		if filepath.Base(profFile) == profFile && profile != "." && profile != ".." {
+			readFromPath(filepath.Join(codexHome, profFile), "")
+		}
+	}
+	return out
 }
 
 func materializeCodexHomeOverlay(origHome, launchDir, profile string) (string, error) {
@@ -534,26 +656,42 @@ func materializeCodexHomeOverlay(origHome, launchDir, profile string) (string, e
 		}
 	}
 
-	if err := os.RemoveAll(overlayDir); err != nil {
+	if len(sanitizedMainCfg) == 0 {
+		sanitizedMainCfg, err = sanitizeCodexConfigTOML(nil)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	cleanLaunch := filepath.Clean(launchDir)
+	launchRoot := cleanLaunch
+	if filepath.Base(filepath.Dir(cleanLaunch)) == "launches" && filepath.Base(filepath.Dir(filepath.Dir(cleanLaunch))) == "mcpgw" {
+		if r := filepath.Dir(filepath.Dir(filepath.Dir(cleanLaunch))); r != "." && r != cleanLaunch {
+			launchRoot = r
+		}
+	}
+	if err := safefs.RemoveTree(launchRoot, overlayDir); err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(overlayDir, 0o700); err != nil {
+	ovDir, err := safefs.OpenDir(launchRoot, overlayDir, true, 0o700)
+	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(overlayDir, "config.toml"), sanitizedMainCfg, 0o600); err != nil {
+	defer ovDir.Close()
+	if err := ovDir.WriteFileAtomic("config.toml", sanitizedMainCfg, 0o600, false); err != nil {
 		return "", err
 	}
 	if hasProfCfg {
-		if err := os.WriteFile(filepath.Join(overlayDir, profileCfgName), sanitizedProfCfg, 0o600); err != nil {
+		if err := ovDir.WriteFileAtomic(profileCfgName, sanitizedProfCfg, 0o600, false); err != nil {
 			return "", err
 		}
 	}
 	for _, ent := range entries {
 		name := ent.Name()
-		if name == "config.toml" || (profileCfgName != "" && name == profileCfgName) {
+		if name == "config.toml" || name == "plugins" || (profileCfgName != "" && name == profileCfgName) {
 			continue
 		}
-		if err := os.Symlink(filepath.Join(absOrig, name), filepath.Join(overlayDir, name)); err != nil {
+		if err := ovDir.Symlink(filepath.Join(absOrig, name), name); err != nil {
 			return "", err
 		}
 	}
@@ -705,6 +843,7 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 	// credentials pass via LaunchPlan.Env rather than command-line argv.
 	overrides := map[string]string{}
 	assignedEnv := map[string]string{}
+	var mintedHTTPHeaderVars []string
 	takenNames := map[string]bool{}
 	for _, kv := range ctx.Env {
 		if k, _, ok := form.ParseParamKV(kv); ok {
@@ -821,6 +960,9 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 			continue
 		}
 		maps.Copy(assignedEnv, pendingHdrEnv)
+		for k := range pendingHdrEnv {
+			mintedHTTPHeaderVars = append(mintedHTTPHeaderVars, k)
+		}
 		overrides[srv] = tbl
 	}
 	for _, k := range slices.Sorted(maps.Keys(assignedEnv)) {
@@ -856,7 +998,17 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 		}
 	}
 
-	// 1. Disable servers (or emit -c mcp_servers={} when NoMCP has no individual servers to disable).
+	// 1. Disable servers (or emit -c mcp_servers={} when NoMCP has no individual servers to disable),
+	// and disable Codex apps/plugins tool surfaces on isolated overlay launches when supported by the binary.
+	if overlayActive {
+		hasApps, hasPlugins := discoverCodexToolSurfaceFeatures(ctx, req.Workspace, bin)
+		if hasApps {
+			args = append(args, "-c", "features.apps=false")
+		}
+		if hasPlugins {
+			args = append(args, "-c", "features.plugins=false")
+		}
+	}
 	if len(toDisable) > 0 {
 		for _, srv := range slices.Sorted(maps.Keys(toDisable)) {
 			key, err := sink.TOMLKey(srv)
@@ -974,6 +1126,24 @@ func buildCodexMCPAndSkillArgs(ctx LaunchContext, req HeadlessSpawn, bin string,
 				Feature: "skill-isolation",
 				Reason:  fmt.Sprintf("invalid skill path for codex skills.config override: %v", err),
 			})
+		}
+	}
+
+	// 7. Exclude gateway launch bearer token and minted HTTP header env vars from
+	// child shell tool environments when MCPTokenEnvVar is configured.
+	if req.MCPTokenEnvVar != "" {
+		if err := form.CheckEnvVarName(req.MCPTokenEnvVar); err != nil {
+			unsupported = append(unsupported, UnsupportedOption{
+				Feature: "mcp-token-env",
+				Reason:  fmt.Sprintf("invalid MCP token env var %q for codex shell_environment_policy.exclude: %v", req.MCPTokenEnvVar, err),
+			})
+		} else {
+			excludes := readCodexShellEnvExcludes(codexHomeFromEnvSlice(ctx.Env), req.Profile)
+			excludes = append(excludes, req.MCPTokenEnvVar)
+			excludes = append(excludes, mintedHTTPHeaderVars...)
+			if arr, err := sink.TOMLStringArray(canonicalSortedNonEmpty(excludes)); err == nil {
+				args = append(args, "-c", "shell_environment_policy.exclude="+arr.String())
+			}
 		}
 	}
 

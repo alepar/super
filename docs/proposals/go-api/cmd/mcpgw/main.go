@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw/fsstore"
 )
@@ -140,6 +141,7 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	catalogPath := fs.String("catalog", "", "path to JSON catalog file ([]Server or {\"servers\": [...]})")
 	storeDir := fs.String("store-dir", "", "optional fsstore directory for content-addressed caching")
 	receiptsPath := fs.String("receipts", "", "optional JSONL receipt log path")
+	redactReceipts := fs.String("redact-receipts", form.MCPReceiptRedactionNone, "receipt redaction level (none, private, all)")
 	pageSize := fs.Int("page-size", 0, "tools/list pagination slice size (0 serves all tools in one page)")
 	maxBodyBytes := fs.Int64("max-body-bytes", 16<<20, "maximum HTTP JSON-RPC request body bytes")
 	callTimeout := fs.Duration("call-timeout", 0, "optional per-call timeout")
@@ -167,6 +169,11 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if *callTimeout < 0 {
 		fmt.Fprintf(stderr, "mcpgw: --call-timeout must be >= 0 (0 disables per-call timeout), got %s\n", *callTimeout)
+		return 2
+	}
+	omitPrivateMeta, omitDigests, err := form.ParseMCPReceiptRedaction(*redactReceipts)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcpgw: invalid --redact-receipts: %v\n", err)
 		return 2
 	}
 
@@ -213,6 +220,12 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if *callTimeout > 0 {
 		opts = append(opts, mcpgw.WithCallTimeout(*callTimeout))
+	}
+	if omitPrivateMeta || omitDigests {
+		opts = append(opts, mcpgw.WithReceiptRedaction(mcpgw.ReceiptRedaction{
+			OmitPrivateMeta: omitPrivateMeta,
+			OmitDigests:     omitDigests,
+		}))
 	}
 	if rlog != nil {
 		opts = append(opts, mcpgw.WithHooks(rlog.Hooks()))

@@ -1460,3 +1460,227 @@ params = { roast-mode = "base-canon", old-roast-mode = "base-alias" }
 		}
 	})
 }
+
+func TestProfileHeadlessTmpDirAndSeedSandboxPrecedence(t *testing.T) {
+	ws, xdg, state := t.TempDir(), t.TempDir(), t.TempDir()
+	def := buildProfileConfigDef("feat")
+	cfg := wf.MainConfig{Defs: []wf.Registration{{Def: def}}}
+	env := map[string]string{"XDG_CONFIG_HOME": xdg, "CLAUDECODE": "1"}
+
+	// 1. Base profile + workflow override resolution in ResolveProfile.
+	writeProfileTOML(t, filepath.Join(xdg, "super-workflow", "profiles.toml"), `
+default = "ops"
+
+[profiles.ops.headless]
+sandbox = "off"
+seed_sandbox = "inherit"
+tmp_dir = "/tmp/base-wf"
+
+[profiles.ops.workflows.feat.headless]
+tmp_dir = "inherit"
+`)
+
+	rp, err := wf.ResolveProfile("", "feat", wf.ProfileLookupOptions{
+		Workspace: ws,
+		Env:       func(k string) string { return env[k] },
+	})
+	if err != nil || rp == nil || rp.Headless == nil {
+		t.Fatalf("ResolveProfile(feat): (%+v, %v)", rp, err)
+	}
+	if rp.Headless.Sandbox != hn.SandboxOff || rp.Headless.SeedSandbox != hn.SandboxInherit || rp.Headless.TmpDir != wf.HeadlessTmpDirInherit {
+		t.Fatalf("resolved feat headless = %+v, want Sandbox=off SeedSandbox=inherit TmpDir=inherit", rp.Headless)
+	}
+
+	rpOther, err := wf.ResolveProfile("", "other-def", wf.ProfileLookupOptions{
+		Workspace: ws,
+		Env:       func(k string) string { return env[k] },
+	})
+	if err != nil || rpOther == nil || rpOther.Headless == nil || rpOther.Headless.TmpDir != "/tmp/base-wf" {
+		t.Fatalf("ResolveProfile(other-def) = (%+v, %v), want base TmpDir=/tmp/base-wf", rpOther, err)
+	}
+
+	// 2. CLI --headless-seed-sandbox and --headless-tmp-dir override profiles.toml in journaled RunStartedData.
+	code, out, errOut := runProfileCLI(cfg, env, "run", "feat", "--workspace", ws, "--state-dir", state,
+		"--param", "key=k-cli", "--param", "roast-mode=quick",
+		"--headless-seed-sandbox", "read-only",
+		"--headless-tmp-dir", "/tmp/cli-override")
+	if code != 0 {
+		t.Fatalf("CLI override run failed (%d): %s", code, errOut)
+	}
+	recs, err := wf.ReadJournal(state, wf.RunID(strings.TrimSpace(out)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started wf.RunStartedData
+	if err := json.Unmarshal(recs[0].Data, &started); err != nil || started.Headless == nil {
+		t.Fatalf("unmarshal run_started: %v %+v", err, started)
+	}
+	if started.Headless.SeedSandbox != hn.SandboxReadOnly || started.Headless.TmpDir != "/tmp/cli-override" {
+		t.Fatalf("journaled Headless = %+v, want SeedSandbox=read-only TmpDir=/tmp/cli-override", started.Headless)
+	}
+
+	// 3. Invalid seed_sandbox or relative tmp_dir in profiles.toml fails fast with exit 2.
+	for _, tc := range []struct {
+		name string
+		toml string
+		want string
+	}{
+		{
+			name: "invalid seed_sandbox off",
+			toml: "default = \"bad\"\n[profiles.bad.headless]\nseed_sandbox = \"off\"\n",
+			want: "seed_sandbox",
+		},
+		{
+			name: "invalid relative tmp_dir",
+			toml: "default = \"bad\"\n[profiles.bad.headless]\ntmp_dir = \"relative/tmp\"\n",
+			want: "tmp_dir",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badXDG := t.TempDir()
+			writeProfileTOML(t, filepath.Join(badXDG, "super-workflow", "profiles.toml"), tc.toml)
+			badCode, _, badErr := runProfileCLI(cfg, map[string]string{"XDG_CONFIG_HOME": badXDG, "CLAUDECODE": "1"},
+				"run", "feat", "--workspace", ws, "--state-dir", state, "--param", "key=bad-"+tc.want, "--param", "roast-mode=quick")
+			if badCode != 2 || !strings.Contains(badErr, tc.want) {
+				t.Fatalf("expected exit 2 mentioning %q, got %d: %s", tc.want, badCode, badErr)
+			}
+		})
+	}
+}
+
+func TestProfileHeadlessForkConcurrencyAndShardSizePrecedence(t *testing.T) {
+	ws, xdg, state := t.TempDir(), t.TempDir(), t.TempDir()
+	def := buildProfileConfigDef("feat")
+	cfg := wf.MainConfig{Defs: []wf.Registration{{Def: def}}}
+	env := map[string]string{"XDG_CONFIG_HOME": xdg, "CLAUDECODE": "1"}
+
+	// 1. Base profile + workflow override resolution in ResolveProfile.
+	writeProfileTOML(t, filepath.Join(xdg, "super-workflow", "profiles.toml"), `
+default = "ops"
+
+[profiles.ops.headless]
+max_concurrent_forks = 4
+fork_shard_size = 5
+
+[profiles.ops.workflows.feat.headless]
+max_concurrent_forks = 3
+`)
+
+	rp, err := wf.ResolveProfile("", "feat", wf.ProfileLookupOptions{
+		Workspace: ws,
+		Env:       func(k string) string { return env[k] },
+	})
+	if err != nil || rp == nil || rp.Headless == nil {
+		t.Fatalf("ResolveProfile(feat): (%+v, %v)", rp, err)
+	}
+	if rp.Headless.MaxConcurrentForks != 3 || rp.Headless.ForkShardSize != 5 {
+		t.Fatalf("resolved feat headless = %+v, want MaxConcurrentForks=3 ForkShardSize=5", rp.Headless)
+	}
+
+	// 2. CLI --headless-max-concurrent-forks and --headless-fork-shard-size override profiles.toml
+	// (including 0 clearing a profile cap).
+	code, out, errOut := runProfileCLI(cfg, env, "run", "feat", "--workspace", ws, "--state-dir", state,
+		"--param", "key=k-fork-cli", "--param", "roast-mode=quick",
+		"--headless-max-concurrent-forks", "0",
+		"--headless-fork-shard-size", "2")
+	if code != 0 {
+		t.Fatalf("CLI override run failed (%d): %s", code, errOut)
+	}
+	recs, err := wf.ReadJournal(state, wf.RunID(strings.TrimSpace(out)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started wf.RunStartedData
+	if err := json.Unmarshal(recs[0].Data, &started); err != nil || started.Headless == nil {
+		t.Fatalf("unmarshal run_started: %v %+v", err, started)
+	}
+	if started.Headless.MaxConcurrentForks != 0 || started.Headless.ForkShardSize != 2 {
+		t.Fatalf("journaled Headless = %+v, want MaxConcurrentForks=0 ForkShardSize=2", started.Headless)
+	}
+
+	// 3. Runtime minPos(stateVal, runVal) precedence: strictest positive cap wins.
+	type (
+		mpScout struct{}
+		mpChild struct{}
+		mpMap   struct{}
+		mpDone  struct{}
+		mpStop  struct{}
+	)
+	cd := wf.New("mp-c")
+	ca := wf.NewAgent[mpChild, string](cd)
+	cok := wf.NewTerminal[mpDone](cd, wf.Success)
+	cst := wf.NewTerminal[mpStop](cd, wf.Stopped)
+	cd.OnFailure(wf.Blocked, cst)
+	cd.OnFailure(wf.Unavailable, cst)
+	ca.Spec(wf.PromptText("c"), wf.Retry[mpChild](wf.Const(1), ca.To(cst, "x")))
+	ca.Then(ca.To(cok, "ok"))
+	wf.Yield(cok, func(wf.Ctx) string { return "ok" })
+	wf.Yield(cst, func(wf.Ctx) string { return "" })
+
+	fanDef := wf.New("mp-def")
+	sc := wf.NewAgent[mpScout, string](fanDef)
+	mp := wf.NewMap[mpMap](fanDef, wf.FromValues("1", "2", "3", "4"), func(s string) string { return s }, wf.Typed[string, string](cd))
+	fdn := wf.NewTerminal[mpDone](fanDef, wf.Success)
+	fst := wf.NewTerminal[mpStop](fanDef, wf.Stopped)
+	fanDef.OnFailure(wf.Blocked, fst)
+	fanDef.OnFailure(wf.Unavailable, fst)
+	sc.Spec(wf.PromptText("s"), wf.Retry[mpScout](wf.Const(1), sc.To(fst, "x")))
+	sc.Then(sc.To(mp, "fan"))
+	// State declares MaxConcurrentForks(3), while run HeadlessConfig sets MaxConcurrentForks=2 -> minPos(3, 2) = 2!
+	mp.Dispatch(wf.ForkFrom(sc), wf.MaxConcurrentForks(3))
+	mp.Join(wf.AllSettled(), mp.To(fdn, "done"), mp.To(fst, "partial"))
+
+	eng := wf.NewEngine(wf.FileJournal(t.TempDir()), wf.NewAdapters(), wf.EngineOptions{
+		Defs:     []*wf.Def{fanDef},
+		RunID:    "r-minpos",
+		Harness:  "claude",
+		Headless: &wf.HeadlessConfig{MaxConcurrentForks: 2},
+	}).(*wf.Engine)
+	rID, err := eng.Run(fanDef, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := wf.Coordinator{Harness: "claude", Session: "co-mp"}
+	insSc, err := eng.HandOutAs(rID, 1, co)
+	if err != nil || len(insSc) != 1 {
+		t.Fatal(err)
+	}
+	if _, err := eng.PromptClaim(rID, insSc[0].Name, insSc[0].Claim); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Done(rID, insSc[0].Name, wf.Submission{Output: json.RawMessage(`"ok"`)}); err != nil {
+		t.Fatal(err)
+	}
+	insFan, err := eng.HandOutAs(rID, -1, co)
+	if err != nil || len(insFan) != 2 {
+		t.Fatalf("minPos(state=3, run=2) HandOutAs offered %d units, want 2 (%v)", len(insFan), err)
+	}
+
+	// 4. Negative values in profiles.toml fail fast with exit 2.
+	for _, tc := range []struct {
+		name string
+		toml string
+		want string
+	}{
+		{
+			name: "negative max_concurrent_forks",
+			toml: "default = \"bad\"\n[profiles.bad.headless]\nmax_concurrent_forks = -1\n",
+			want: "max_concurrent_forks",
+		},
+		{
+			name: "negative fork_shard_size",
+			toml: "default = \"bad\"\n[profiles.bad.headless]\nfork_shard_size = -2\n",
+			want: "fork_shard_size",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badXDG := t.TempDir()
+			writeProfileTOML(t, filepath.Join(badXDG, "super-workflow", "profiles.toml"), tc.toml)
+			badCode, _, badErr := runProfileCLI(cfg, map[string]string{"XDG_CONFIG_HOME": badXDG, "CLAUDECODE": "1"},
+				"run", "feat", "--workspace", ws, "--state-dir", state, "--param", "key=bad-"+tc.want, "--param", "roast-mode=quick")
+			if badCode != 2 || !strings.Contains(badErr, tc.want) {
+				t.Fatalf("expected exit 2 mentioning %q, got %d: %s", tc.want, badCode, badErr)
+			}
+		})
+	}
+}

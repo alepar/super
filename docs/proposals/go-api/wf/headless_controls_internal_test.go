@@ -303,6 +303,14 @@ func TestHeadlessAdditiveFlagsValidationAndOrNil(t *testing.T) {
 		{"disallow-tool empty", []string{"run", "x", "--headless-disallow-tool", ""}, "headless-disallow-tool"},
 		{"sandbox unknown", []string{"run", "x", "--headless-sandbox", "bogus"}, "headless-sandbox"},
 		{"sandbox empty", []string{"run", "x", "--headless-sandbox", ""}, "headless-sandbox"},
+		{"seed-sandbox unknown", []string{"run", "x", "--headless-seed-sandbox", "bogus"}, "headless-seed-sandbox"},
+		{"seed-sandbox empty", []string{"run", "x", "--headless-seed-sandbox", ""}, "headless-seed-sandbox"},
+		{"seed-sandbox off rejected", []string{"run", "x", "--headless-seed-sandbox", "off"}, "headless-seed-sandbox"},
+		{"seed-sandbox workspace-write rejected", []string{"run", "x", "--headless-seed-sandbox", "workspace-write"}, "headless-seed-sandbox"},
+		{"seed-sandbox danger-full-access rejected", []string{"run", "x", "--headless-seed-sandbox", "danger-full-access"}, "headless-seed-sandbox"},
+		{"tmp-dir empty", []string{"run", "x", "--headless-tmp-dir", ""}, "headless-tmp-dir"},
+		{"tmp-dir relative", []string{"run", "x", "--headless-tmp-dir", "rel/tmp"}, "headless-tmp-dir"},
+		{"tmp-dir leading dash", []string{"run", "x", "--headless-tmp-dir", "-/tmp"}, "headless-tmp-dir"},
 		{"profile empty", []string{"run", "x", "--headless-profile", ""}, "headless-profile"},
 	}
 	for _, tc := range badArgs {
@@ -322,6 +330,10 @@ func TestHeadlessAdditiveFlagsValidationAndOrNil(t *testing.T) {
 		{Tools: ToolPolicy{AllowedTools: []string{"WebSearch"}}},
 		{Tools: ToolPolicy{DisallowedTools: []string{"WebFetch"}}},
 		{Sandbox: harness.SandboxInherit},
+		{SeedSandbox: harness.SandboxInherit},
+		{SeedSandbox: harness.SandboxReadOnly},
+		{TmpDir: HeadlessTmpDirInherit},
+		{TmpDir: "/tmp/wf-custom"},
 		{Profile: "review"},
 	} {
 		if cfg.orNil() == nil {
@@ -336,6 +348,24 @@ func TestHeadlessAdditiveFlagsValidationAndOrNil(t *testing.T) {
 	}
 	if err := (&HeadlessConfig{Sandbox: harness.SandboxInherit}).problem(); err != nil {
 		t.Errorf("valid HeadlessConfig.Sandbox problem() = %v, want nil", err)
+	}
+	for _, badSeedSB := range []harness.HeadlessSandbox{"off", "workspace-write", "danger-full-access", "bogus"} {
+		if err := (&HeadlessConfig{SeedSandbox: badSeedSB}).problem(); !errors.Is(err, ErrRejected) {
+			t.Errorf("HeadlessConfig{SeedSandbox:%q}.problem() = %v, want ErrRejected", badSeedSB, err)
+		}
+	}
+	for _, goodSeedSB := range []harness.HeadlessSandbox{harness.SandboxReadOnly, harness.SandboxInherit} {
+		if err := (&HeadlessConfig{SeedSandbox: goodSeedSB}).problem(); err != nil {
+			t.Errorf("HeadlessConfig{SeedSandbox:%q}.problem() = %v, want nil", goodSeedSB, err)
+		}
+	}
+	if err := (&HeadlessConfig{TmpDir: "relative/dir"}).problem(); !errors.Is(err, ErrRejected) {
+		t.Errorf("relative HeadlessConfig.TmpDir problem() = %v, want ErrRejected", err)
+	}
+	for _, goodTmp := range []string{HeadlessTmpDirInherit, "/tmp/wf-short"} {
+		if err := (&HeadlessConfig{TmpDir: goodTmp}).problem(); err != nil {
+			t.Errorf("HeadlessConfig{TmpDir:%q}.problem() = %v, want nil", goodTmp, err)
+		}
 	}
 }
 
@@ -585,4 +615,234 @@ func TestSeedSharedWrapperNoiseAndFailureDetail(t *testing.T) {
 			t.Fatalf("Codex non-zero exit without session: seeds=%v final=%+v", seeds4, final4)
 		}
 	})
+}
+
+func TestEffectiveSeedSandboxDecoupledFromChildSandbox(t *testing.T) {
+	const (
+		codexScout = `{"type":"thread.started","thread_id":"019d-scout-sb"}` + "\n" +
+			`{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}}` + "\n"
+		codexBridge = `{"type":"thread.started","thread_id":"019d-bridge-sb"}` + "\n" +
+			`{"type":"turn.started"}` + "\n" +
+			`{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"READY"}}` + "\n" +
+			`{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":10,"output_tokens":3}}` + "\n"
+	)
+
+	type seedFlowResult struct {
+		seedRecord   HeadlessSeedData
+		bridgeArgv   []string
+		bridgeDriver *harness.LaunchDriver
+		childArgv    []string
+		childDriver  *harness.LaunchDriver
+		spawnSeed    string
+		warmPreview  map[string]warmKey
+	}
+
+	runCodexSeedFlow := func(t *testing.T, transport string, cfg HeadlessConfig) seedFlowResult {
+		t.Helper()
+		binDir := t.TempDir()
+		binPath := filepath.Join(binDir, "fake-codex")
+		script := "#!/bin/sh\n" +
+			"if [ \"${1:-}\" = \"app-server\" ] && [ \"${2:-}\" = \"--help\" ]; then\n" +
+			"  echo 'Usage: codex app-server --stdio'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"exit 0\n"
+		if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		harness.ResetCodexAppServerProbeCache()
+
+		type scoutStep struct{}
+		d := New("codex-seed-sandbox-" + transport)
+		scout := NewAgent[scoutStep, ssAnswer](d)
+		ask := NewAgent[ssAsk, ssAnswer](d)
+		done := NewTerminal[ssDone](d, Success)
+		gaveUp := NewTerminal[ssGaveUp](d, Stopped)
+		d.OnFailure(Blocked, gaveUp)
+		d.OnFailure(Unavailable, gaveUp)
+		scout.Spec(PromptText("Scout workspace."), Retry[scoutStep](Const(1), scout.To(gaveUp, "gave up")))
+		scout.Dispatch(OnFamily(FamilyNamed("codex")), ModelTier(TierLight))
+		toAsk := scout.To(ask, "scouted")
+		scout.Route(func(ssAnswer, Ctx) Edge[scoutStep] { return toAsk }, toAsk)
+
+		ask.Spec(PromptText("Implement change."), Retry[ssAsk](Const(1), ask.To(gaveUp, "gave up")))
+		ask.Dispatch(OnFamily(FamilyNamed("codex")), ModelTier(TierStrong), Writable(), ForkFrom(scout))
+		toDone := ask.To(done, "ok")
+		ask.Route(func(ssAnswer, Ctx) Edge[ssAsk] { return toDone }, toDone)
+
+		var argvs [][]string
+		var drivers []*harness.LaunchDriver
+		launches := 0
+		proc := &seedOKProcess{onStartStatus: func(argv []string, stdout, status string) {
+			launches++
+			argvs = append(argvs, slices.Clone(argv))
+			var drvPtr *harness.LaunchDriver
+			if status != "" {
+				if drv, err := readLaunchDriver(headlessDriverPath(status)); err == nil {
+					drvCopy := drv
+					drvPtr = &drvCopy
+				}
+			}
+			drivers = append(drivers, drvPtr)
+			switch launches {
+			case 1:
+				_ = os.WriteFile(stdout, []byte(codexScout), 0o600)
+			case 2:
+				_ = os.WriteFile(stdout, []byte(codexBridge), 0o600)
+			}
+			if status != "" {
+				stBytes, _ := json.Marshal(headlessStatus{Exited: true, Code: 0, Quiet: true})
+				_ = os.WriteFile(status, stBytes, 0o600)
+			}
+		}}
+
+		root, ws := t.TempDir(), t.TempDir()
+		cfgCopy := cfg
+		cfgCopy.Bins = map[string]string{"codex": binPath}
+		j := FileJournal(root)
+		e := NewEngine(j, NewAdapters(), EngineOptions{
+			Defs:            []*Def{d},
+			RunID:           RunID("r-seedsb-" + transport),
+			StateRoot:       root,
+			Workspace:       ws,
+			RunDir:          func(id RunID) string { return filepath.Join(root, "runs", string(id)) },
+			Harness:         "claude",
+			Headless:        &cfgCopy,
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
+				return HarnessCheckedData{Available: true}
+			},
+		}).(*Engine)
+		e.skipForkSessionVerify = true
+
+		id, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := Coordinator{Harness: "claude", Session: "s-sb"}
+		env := []string{"PATH=" + binDir, harness.CodexTransportVar + "=" + transport, "CODEX_HOME=" + t.TempDir()}
+
+		scoutIns, err := e.HandOutAs(id, 1, co)
+		if err != nil || len(scoutIns) != 1 {
+			t.Fatalf("scout HandOutAs: %v", err)
+		}
+		if _, err := e.SpawnWith(id, scoutIns[0].Claim, co, env, SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatalf("scout SpawnWith: %v", err)
+		}
+		if _, err := e.Done(id, scoutIns[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatalf("scout Done: %v", err)
+		}
+
+		askIns, err := e.HandOutAs(id, 1, co)
+		if err != nil || len(askIns) != 1 {
+			t.Fatalf("ask HandOutAs: %v", err)
+		}
+		seeds, err := e.SeedShared(id, []string{askIns[0].Claim}, 1, co, env)
+		if err != nil || len(seeds) != 1 {
+			t.Fatalf("SeedShared = (%v, %v), want 1 seed", seeds, err)
+		}
+
+		// previewWarmKeys must match the recorded bridge seed (seeded launches return nil/omitted warmKey).
+		warm := e.previewWarmKeys(id, []string{askIns[0].Claim}, co, env, SpawnOptions{SingleShot: true, Seeds: seeds})
+
+		sr, err := e.SpawnWith(id, askIns[0].Claim, co, env, SpawnOptions{SingleShot: true, Seeds: seeds})
+		if err != nil {
+			t.Fatalf("ask SpawnWith: %v", err)
+		}
+		if len(argvs) != 3 {
+			t.Fatalf("launches = %d, want 3 (scout, bridge, child)", len(argvs))
+		}
+
+		recs, err := ReadJournal(root, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var finalSeed HeadlessSeedData
+		for _, rec := range recs {
+			if rec.Kind == JournalHeadlessSeeded {
+				var sd HeadlessSeedData
+				if err := json.Unmarshal(rec.Data, &sd); err == nil && !sd.Reserved {
+					finalSeed = sd
+				}
+			}
+		}
+		return seedFlowResult{
+			seedRecord:   finalSeed,
+			bridgeArgv:   argvs[1],
+			bridgeDriver: drivers[1],
+			childArgv:    argvs[2],
+			childDriver:  drivers[2],
+			spawnSeed:    sr.Seed,
+			warmPreview:  warm,
+		}
+	}
+
+	// 1. Sandbox: SandboxOff (and SandboxWorkspaceWrite) + SeedSandbox: SandboxInherit
+	//    -> bridge seed inherits (no sandbox override on exec or app-server), working child keeps configured sandbox.
+	for _, childSB := range []harness.HeadlessSandbox{harness.SandboxOff, harness.SandboxWorkspaceWrite} {
+		execRes := runCodexSeedFlow(t, "exec", HeadlessConfig{
+			Sandbox:     childSB,
+			SeedSandbox: harness.SandboxInherit,
+		})
+		if execRes.seedRecord.Sandbox != harness.SandboxInherit || execRes.spawnSeed != "019d-bridge-sb" || len(execRes.warmPreview) != 0 {
+			t.Fatalf("exec childSB=%q SeedSandbox=inherit: seed=%+v spawnSeed=%q warm=%+v", childSB, execRes.seedRecord, execRes.spawnSeed, execRes.warmPreview)
+		}
+		bridgeStr := strings.Join(execRes.bridgeArgv, " ")
+		if strings.Contains(bridgeStr, "sandbox_mode") || slices.Contains(execRes.bridgeArgv, "-s") {
+			t.Fatalf("exec bridge with SeedSandbox=inherit must omit sandbox flags:\n%s", bridgeStr)
+		}
+		wantChildMode := string(harness.SandboxDangerFullAccess)
+		if childSB == harness.SandboxWorkspaceWrite {
+			wantChildMode = string(harness.SandboxWorkspaceWrite)
+		}
+		childStr := strings.Join(execRes.childArgv, " ")
+		if !strings.Contains(childStr, `sandbox_mode="`+wantChildMode+`"`) {
+			t.Fatalf("exec child with childSB=%q lost its sandbox mode:\n%s", childSB, childStr)
+		}
+
+		// Also verify direct BuildLaunch on app-server with the resolved seedRecord.Sandbox vs childSB.
+		cx := harness.HeadlessFor("codex")
+		appCtx := harness.LaunchContext{
+			Dir: t.TempDir(),
+			Env: []string{harness.CodexTransportVar + "=app-server", "CODEX_HOME=" + t.TempDir()},
+		}
+		appBridge, err := cx.BuildLaunch(appCtx, harness.HeadlessSpawn{
+			Mode:          harness.LaunchBridgeSeed,
+			ParentSession: "019d-scout-sb",
+			StateDir:      "/s",
+			Sandbox:       execRes.seedRecord.Sandbox,
+		})
+		if err != nil || appBridge.Driver == nil {
+			t.Fatalf("app-server bridge BuildLaunch: %+v, %v", appBridge, err)
+		}
+		if strings.Contains(string(appBridge.Driver.Config), `"sandboxMode"`) || strings.Contains(string(appBridge.Driver.Config), `"sandboxPolicy"`) {
+			t.Fatalf("app-server bridge with SeedSandbox=inherit must omit sandboxMode/sandboxPolicy: %s", string(appBridge.Driver.Config))
+		}
+	}
+
+	// 2. Sandbox: SandboxInherit + SeedSandbox: SandboxReadOnly
+	//    -> canonicalizes HeadlessSeedData.Sandbox to SandboxDefault ("") so bridge stays clamped to read-only while working children inherit.
+	clampRes := runCodexSeedFlow(t, "exec", HeadlessConfig{
+		Sandbox:     harness.SandboxInherit,
+		SeedSandbox: harness.SandboxReadOnly,
+	})
+	if clampRes.seedRecord.Sandbox != harness.SandboxDefault || clampRes.spawnSeed != "019d-bridge-sb" || len(clampRes.warmPreview) != 0 {
+		t.Fatalf("Sandbox=inherit + SeedSandbox=read-only: seed=%+v spawnSeed=%q warm=%+v", clampRes.seedRecord, clampRes.spawnSeed, clampRes.warmPreview)
+	}
+	if !strings.Contains(strings.Join(clampRes.bridgeArgv, " "), `sandbox_mode="read-only"`) {
+		t.Fatalf("bridge with SeedSandbox=read-only must clamp to read-only: %v", clampRes.bridgeArgv)
+	}
+	if strings.Contains(strings.Join(clampRes.childArgv, " "), "sandbox_mode") || slices.Contains(clampRes.childArgv, "-s") {
+		t.Fatalf("working child with Sandbox=inherit must omit sandbox flags: %v", clampRes.childArgv)
+	}
+
+	// 3. Unset SeedSandbox preserves legacy behavior (SandboxDefault unless effective child sandbox is inherit).
+	defOff := runCodexSeedFlow(t, "exec", HeadlessConfig{Sandbox: harness.SandboxOff})
+	if defOff.seedRecord.Sandbox != harness.SandboxDefault || defOff.spawnSeed != "019d-bridge-sb" {
+		t.Fatalf("unset SeedSandbox + Sandbox=off: seed=%+v spawnSeed=%q", defOff.seedRecord, defOff.spawnSeed)
+	}
+	defInh := runCodexSeedFlow(t, "exec", HeadlessConfig{Sandbox: harness.SandboxInherit})
+	if defInh.seedRecord.Sandbox != harness.SandboxInherit || defInh.spawnSeed != "019d-bridge-sb" {
+		t.Fatalf("unset SeedSandbox + Sandbox=inherit: seed=%+v spawnSeed=%q", defInh.seedRecord, defInh.spawnSeed)
+	}
 }

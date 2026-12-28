@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // The recovery offer (loud-failures B2, coordinator-protocol F1) hands a
@@ -188,22 +189,23 @@ func (c *cycle) offerEnded(in *instance, cause string) error {
 	}
 	d := RecoveryOfferedData{Unit: u.Name, Cause: cause, Transcript: u.Claim.Transcript, LastTool: tool, LastMessage: msg}
 	if hs := headlessOf(u); hs != nil {
+		roots := c.trustedRoots()
 		d.Headless = hs.Harness
 		if hs.Status != "" {
-			if st, err := readHeadlessStatus(hs.Status); err == nil && st.Exited {
+			if st, err := readHeadlessStatusIn(safefs.AnchorRoot(hs.Status, roots...), hs.Status); err == nil && st.Exited {
 				code := st.Code
 				d.ExitCode = &code
 			}
 		}
 		if hs.ErrLog != "" {
-			if _, err := os.Stat(hs.ErrLog); err == nil {
+			if _, _, ok, err := safefs.LstatRegular(safefs.AnchorRoot(hs.ErrLog, roots...), hs.ErrLog); err == nil && ok {
 				d.ErrLog = hs.ErrLog
 			}
 		}
 		if hs.Out != "" {
-			if _, err := os.Stat(hs.Out); err == nil {
+			if _, _, ok, err := safefs.LstatRegular(safefs.AnchorRoot(hs.Out, roots...), hs.Out); err == nil && ok {
 				d.Stream = hs.Out
-				d.StreamTail = errLogExcerpt(hs.Out)
+				d.StreamTail = errLogExcerpt(hs.Out, roots...)
 			}
 		}
 	}
@@ -320,7 +322,7 @@ func (c *cycle) resumableHeadlessSession(u *unit, hs *HeadlessStartedData, r har
 // relaunching an ended headless child session in place.
 func (c *cycle) headlessResumePrompt(in *instance, u *unit, resumeText string) string {
 	var b strings.Builder
-	b.WriteString(toolWorkdirAdvice(c.workspace()))
+	b.WriteString(toolWorkdirAdvice(cmp.Or(c.commandHarness, u.ChildHarness, c.commandHarnessName()), c.workspace()))
 	if resumeText != "" {
 		b.WriteString(attemptNote("Operator resume note", []string{resumeText}, "Continue from where you left off with this guidance."))
 	}

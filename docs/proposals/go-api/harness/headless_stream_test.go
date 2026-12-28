@@ -487,6 +487,7 @@ func TestClaudeHeadlessUsageAndCostR1R2(t *testing.T) {
 				FirstTurnCacheReadTokens:  1000,
 				FirstTurnCacheWriteTokens: 50,
 				LastTurnContextTokens:     1260,
+				CacheComparedTurns:        1,
 				CostUSD:                   0,
 				CostReported:              false,
 				UnpricedTurns:             2,
@@ -1119,23 +1120,23 @@ func TestHeadlessTurnCacheTelemetryAndDropFlagging(t *testing.T) {
 	}
 
 	t.Run("claude multi-turn cache drops, arrival order, synthetic skips, and result-only multi-turn guard", func(t *testing.T) {
-		// 1. Turn-1 cacheWrite -> turn-2 cacheRead bust (>5000), exact 5000 threshold (no drop),
-		// 5001 threshold (drop), non-overlapping drop to 0 across two turns, <synthetic> 0-token
+		// 1. Turn-1 cacheWrite -> turn-2 cacheRead within 1024-token block boundary (no drop),
+		// >1024 shortfall (drop), non-overlapping drop to 0 across two turns, <synthetic> 0-token
 		// message skipped, and interleaved anonymous + deduplicated ID arrival order.
 		p := stream(t,
 			`{"type":"system","subtype":"init","session_id":"c-drop","model":"claude-sonnet-4-6"}`,
 			// Turn 1 (anonymous arrival first): cacheWrite=9000, cacheRead=0 -> prevCached=9000.
 			`{"type":"assistant","message":{"usage":{"input_tokens":50,"cache_creation_input_tokens":9000,"cache_read_input_tokens":0,"output_tokens":10},"content":[{"type":"text","text":"t1"}]}}`,
-			// Turn 2 (id m2, streaming chunk 1 then final chunk 2): cacheRead=4000 -> drop = 9000 - 4000 = 5000 (NOT > 5000, no drop!).
+			// Turn 2 (id m2, streaming chunk 1 then final chunk 2): cacheRead=7976 -> shortfall = 9000 - 7976 = 1024 (NOT > 1024, no drop!).
 			`{"type":"assistant","message":{"id":"m2","usage":{"input_tokens":40,"cache_creation_input_tokens":0,"cache_read_input_tokens":100,"output_tokens":2},"content":[{"type":"text","text":"partial"}]}}`,
 			// Zero-token <synthetic> message between chunks must be skipped without false drop.
 			`{"type":"assistant","message":{"id":"syn","model":"<synthetic>","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0},"content":[{"type":"text","text":"note"}]}}`,
-			`{"type":"assistant","message":{"id":"m2","usage":{"input_tokens":40,"cache_creation_input_tokens":1001,"cache_read_input_tokens":4000,"output_tokens":20},"content":[{"type":"text","text":"t2"}]}}`,
-			// Turn 3 (id m3): prevCached = 4000 + 1001 = 5001, cacheRead = 0 -> drop = 5001 (> 5000 -> drop #1!).
-			`{"type":"assistant","message":{"id":"m3","usage":{"input_tokens":6000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":15},"content":[{"type":"text","text":"t3"}]}}`,
-			// Turn 4 (id m4): prevCached = 0, cacheRead = 0 -> non-overlapping (NOT double-counted!).
+			`{"type":"assistant","message":{"id":"m2","usage":{"input_tokens":40,"cache_creation_input_tokens":1001,"cache_read_input_tokens":7976,"output_tokens":20},"content":[{"type":"text","text":"t2"}]}}`,
+			// Turn 3 (id m3): prevCached = 7976 + 1001 = 8977, cacheRead = 0 -> shortfall = 8977 (> 1024 -> drop #1, bounded by fresh input 9000 -> 8977!).
+			`{"type":"assistant","message":{"id":"m3","usage":{"input_tokens":9000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":15},"content":[{"type":"text","text":"t3"}]}}`,
+			// Turn 4 (id m4): prevCached = 0 (< MinCacheableTokens 1024) -> not compared and NOT double-counted!
 			`{"type":"assistant","message":{"id":"m4","usage":{"input_tokens":6200,"cache_creation_input_tokens":50,"cache_read_input_tokens":0,"output_tokens":25},"content":[{"type":"text","text":"t4"}]}}`,
-			`{"type":"result","subtype":"success","is_error":false,"num_turns":4,"usage":{"input_tokens":12290,"cache_creation_input_tokens":10051,"cache_read_input_tokens":4000,"output_tokens":70},"model_usage_since_last_result":{"claude-sonnet-4-6":{"costUSD":0.25}}}`,
+			`{"type":"result","subtype":"success","is_error":false,"num_turns":4,"usage":{"input_tokens":15290,"cache_creation_input_tokens":10051,"cache_read_input_tokens":7976,"output_tokens":70},"model_usage_since_last_result":{"claude-sonnet-4-6":{"costUSD":0.25}}}`,
 		)
 		got := claudeRead(p)
 		if got.Usage.FirstTurnInputTokens != 50 || got.Usage.FirstTurnCacheWriteTokens != 9000 || got.Usage.FirstTurnCacheReadTokens != 0 {
@@ -1145,8 +1146,9 @@ func TestHeadlessTurnCacheTelemetryAndDropFlagging(t *testing.T) {
 		if got.Usage.LastTurnContextTokens != 6250 {
 			t.Fatalf("LastTurnContextTokens = %d, want 6250", got.Usage.LastTurnContextTokens)
 		}
-		if got.Usage.CacheDropCount != 1 || got.Usage.CacheDropLostTokens != 5001 {
-			t.Fatalf("CacheDrop = (%d, %d), want (1, 5001)", got.Usage.CacheDropCount, got.Usage.CacheDropLostTokens)
+		if got.Usage.CacheComparedTurns != 2 || got.Usage.CacheDropCount != 1 || got.Usage.CacheDropLostTokens != 8977 {
+			t.Fatalf("CacheDrop = (compared=%d, drops=%d, lost=%d), want (2, 1, 8977)",
+				got.Usage.CacheComparedTurns, got.Usage.CacheDropCount, got.Usage.CacheDropLostTokens)
 		}
 
 		// 2. Result-only stream with num_turns > 1 leaves FirstTurn* and LastTurnContextTokens zero
@@ -1163,8 +1165,8 @@ func TestHeadlessTurnCacheTelemetryAndDropFlagging(t *testing.T) {
 	})
 
 	t.Run("codex multi-turn cache drops skip aggregate boundaries and track LastTurnAggregated", func(t *testing.T) {
-		// 1. Comparable single-call turns (no tool items):
-		// Turn 1: cached=12000 -> Turn 2: cached=4000 (drop=8000 > 5000) -> Turn 3: cached=0 (drop=4000 <= 5000, not flagged).
+		// 1. Comparable single-call turns (no tool items; ImplicitCacheWrite=true, CacheBlockTokens=128):
+		// Turn 1: expected=13000 -> Turn 2: cached=4000 (shortfall=9000 > 128) -> Turn 3: cached=13372 (shortfall=13500-13372=128 <= 128, not flagged).
 		p := stream(t,
 			`{"type":"thread.started","thread_id":"cx-drop"}`,
 			`{"type":"turn.started"}`,
@@ -1175,7 +1177,7 @@ func TestHeadlessTurnCacheTelemetryAndDropFlagging(t *testing.T) {
 			`{"type":"turn.completed","usage":{"input_tokens":13500,"cached_input_tokens":4000,"output_tokens":40}}`,
 			`{"type":"turn.started"}`,
 			`{"type":"item.completed","item":{"id":"i3","type":"reasoning","text":"Turn 3 reasoning only."}}`,
-			`{"type":"turn.completed","usage":{"input_tokens":14000,"cached_input_tokens":0,"output_tokens":30}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":14000,"cached_input_tokens":13372,"output_tokens":30}}`,
 		)
 		got := codexRead(p)
 		if got.LastTurnAggregated || got.Usage.FirstTurnAggregated || got.Usage.LastTurnAggregated {
@@ -1187,8 +1189,9 @@ func TestHeadlessTurnCacheTelemetryAndDropFlagging(t *testing.T) {
 		if got.Usage.LastTurnContextTokens != 14000 {
 			t.Fatalf("LastTurnContextTokens = %d, want 14000", got.Usage.LastTurnContextTokens)
 		}
-		if got.Usage.CacheDropCount != 1 || got.Usage.CacheDropLostTokens != 8000 {
-			t.Fatalf("CacheDrop = (%d, %d), want (1, 8000)", got.Usage.CacheDropCount, got.Usage.CacheDropLostTokens)
+		if got.Usage.CacheComparedTurns != 2 || got.Usage.CacheDropCount != 1 || got.Usage.CacheDropLostTokens != 9000 {
+			t.Fatalf("CacheDrop = (compared=%d, drops=%d, lost=%d), want (2, 1, 9000)",
+				got.Usage.CacheComparedTurns, got.Usage.CacheDropCount, got.Usage.CacheDropLostTokens)
 		}
 
 		// 2. Multi-call turn (with tool items) -> single-call turn is an API-call-count
@@ -1445,7 +1448,7 @@ func TestCodexHeadlessReadInitAndAppServerStream(t *testing.T) {
 		}
 		if r.Usage.Model != "gpt-6.3-astra" || r.Usage.FirstTurnInputTokens != 2000 || r.Usage.FirstTurnCacheReadTokens != 12000 ||
 			r.Usage.FirstTurnAggregated || r.Usage.LastTurnContextTokens != 7000 || r.Usage.LastTurnAggregated ||
-			r.Usage.CacheDropCount != 1 || r.Usage.CacheDropLostTokens != 8000 {
+			r.Usage.CacheComparedTurns != 1 || r.Usage.CacheDropCount != 1 || r.Usage.CacheDropLostTokens != 3000 {
 			t.Fatalf("Usage = %+v", r.Usage)
 		}
 		// ReadStream with AllowDiskEnrich must short-circuit without setting CumulativeCacheDrops=true even if a rollout exists.
@@ -1599,28 +1602,28 @@ func TestCodexEnrichUsage(t *testing.T) {
 			}
 			return ""
 		}
-		// Multi-turn stdout without tools already recorded 1 drop on stdout (12000 -> 2000 = 10000 lost).
+		// Multi-turn stdout without tools already recorded 1 drop on stdout (expected 13000 -> 3000 = 10000 lost).
 		out := stream(t,
 			`{"type":"thread.started","thread_id":"thread-drop-1"}`,
 			`{"type":"turn.started"}`,
 			`{"type":"turn.completed","usage":{"input_tokens":13000,"cached_input_tokens":12000,"output_tokens":50}}`,
 			`{"type":"turn.started"}`,
-			`{"type":"turn.completed","usage":{"input_tokens":4000,"cached_input_tokens":2000,"output_tokens":50}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":14000,"cached_input_tokens":3000,"output_tokens":50}}`,
 		)
 		r := hl.ReadStream(harness.StreamReadContext{}, out)
-		if r.Usage.CacheDropCount != 1 || r.Usage.CacheDropLostTokens != 10000 {
-			t.Fatalf("pre-enrich stdout drops = (%d, %d), want (1, 10000)", r.Usage.CacheDropCount, r.Usage.CacheDropLostTokens)
+		if r.Usage.CacheComparedTurns != 1 || r.Usage.CacheDropCount != 1 || r.Usage.CacheDropLostTokens != 10000 {
+			t.Fatalf("pre-enrich stdout drops = (%d, %d, %d), want (1, 1, 10000)", r.Usage.CacheComparedTurns, r.Usage.CacheDropCount, r.Usage.CacheDropLostTokens)
 		}
 		writeCodexRolloutFile(t, codexHome, "thread-drop-1",
 			`{"type":"turn_context","payload":{"model":"rollout-model"}}`,
 			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":13000,"cached_input_tokens":12000,"output_tokens":50,"total_tokens":13050},"last_token_usage":{"input_tokens":13000,"cached_input_tokens":12000,"output_tokens":50,"total_tokens":13050}}}}`,
-			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":17000,"cached_input_tokens":14000,"output_tokens":100,"total_tokens":17100},"last_token_usage":{"input_tokens":4000,"cached_input_tokens":2000,"output_tokens":50,"total_tokens":4050}}}}`,
+			`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":27000,"cached_input_tokens":15000,"output_tokens":100,"total_tokens":27100},"last_token_usage":{"input_tokens":14000,"cached_input_tokens":3000,"output_tokens":50,"total_tokens":14050}}}}`,
 		)
 		r = hl.ReadStream(harness.StreamReadContext{Env: env, SessionID: "thread-drop-1", AllowDiskEnrich: true}, out)
-		// Drop count must be 1 (10000 lost), NOT double-counted to 2 (20000 lost), and rollout model fills empty stdout model.
-		if r.Usage.CacheDropCount != 1 || r.Usage.CacheDropLostTokens != 10000 || r.Usage.Model != "rollout-model" {
-			t.Fatalf("post-enrich drops/model = (count=%d, lost=%d, model=%q), want (1, 10000, rollout-model)",
-				r.Usage.CacheDropCount, r.Usage.CacheDropLostTokens, r.Usage.Model)
+		// Drop count and compared turns must be 1 (10000 lost), NOT double-counted to 2 (20000 lost), and rollout model fills empty stdout model.
+		if r.Usage.CacheComparedTurns != 1 || r.Usage.CacheDropCount != 1 || r.Usage.CacheDropLostTokens != 10000 || r.Usage.Model != "rollout-model" {
+			t.Fatalf("post-enrich drops/model = (compared=%d, count=%d, lost=%d, model=%q), want (1, 1, 10000, rollout-model)",
+				r.Usage.CacheComparedTurns, r.Usage.CacheDropCount, r.Usage.CacheDropLostTokens, r.Usage.Model)
 		}
 	})
 
@@ -1900,7 +1903,7 @@ func TestCodexEnrichUsage(t *testing.T) {
 			)
 			r2 := hl.ReadStream(harness.StreamReadContext{Env: env, SessionID: "thread-resumed-shared", AllowDiskEnrich: true}, launch2Out)
 			if !r2.PerCallTurnUsage || r2.Usage.LastTurnContextTokens != 40000 ||
-				r2.Usage.CacheDropCount != 1 || r2.Usage.CacheDropLostTokens != 19000 ||
+				r2.Usage.CacheComparedTurns != 2 || r2.Usage.CacheDropCount != 1 || r2.Usage.CacheDropLostTokens != 29000 ||
 				r2.Usage.Model != "gpt-6.2-launch2" {
 				t.Fatalf("Launch 2 reading mismatch: %+v", r2.Usage)
 			}
@@ -1936,5 +1939,88 @@ func TestCodexEnrichUsage(t *testing.T) {
 				t.Fatalf("multi-turn mid-turn reading leaked in-flight turn 3: %+v", rMT)
 			}
 		})
+	})
+}
+
+func TestProviderCacheTelemetryAndParentFallback(t *testing.T) {
+	codexHL := harness.HeadlessFor("codex")
+	claudeHL := harness.HeadlessFor("claude")
+	agyHL := harness.HeadlessFor("agy")
+	if codexHL == nil || claudeHL == nil || agyHL == nil {
+		t.Fatalf("missing built-in headless adapters: codex=%v claude=%v agy=%v", codexHL, claudeHL, agyHL)
+	}
+	if acc := codexHL.Spec().Accounting; !acc.ImplicitCacheWrite || acc.CacheBlockTokens != 128 || acc.MinCacheableTokens != 1024 {
+		t.Fatalf("codex accounting = %+v", acc)
+	}
+	if fk := codexHL.Fork(); fk == nil || !fk.Meta().SharedCacheKeyForks {
+		t.Fatalf("codex ForkMeta.SharedCacheKeyForks must be true")
+	}
+	if acc := claudeHL.Spec().Accounting; acc.ImplicitCacheWrite || acc.CacheBlockTokens != 1024 || acc.MinCacheableTokens != 1024 {
+		t.Fatalf("claude accounting = %+v", acc)
+	}
+	if fk := claudeHL.Fork(); fk == nil || fk.Meta().SharedCacheKeyForks {
+		t.Fatalf("claude ForkMeta.SharedCacheKeyForks must be false")
+	}
+	if acc := agyHL.Spec().Accounting; !acc.ImplicitCacheWrite || acc.CacheBlockTokens != 1024 || acc.MinCacheableTokens != 2048 {
+		t.Fatalf("agy accounting = %+v", acc)
+	}
+
+	t.Run("codex implicit cache reset and parent prefix fallback", func(t *testing.T) {
+		// Parent context = 30800.
+		// Call 1: total prompt 34000, cached 30720 (uncached 3280).
+		// Call 2: total prompt 37500, cached 33920 (shortfall 80 <= 128 block -> no reset).
+		// Call 3: total prompt 39000, cached 30720 (evicted back to exact Call-1 parent prefix! shortfall = 37500 - 30720 = 6780, fresh input = 8280 -> lost 6780).
+		// Call 4: total prompt 41000, cached 30848 (evicted within +-128 of ForkParentContext 30800! shortfall = 39000 - 30848 = 8152, fresh input = 10152 -> lost 8152).
+		out := stream(t,
+			`{"type":"thread.started","thread_id":"tid-parent-fb","model":"gpt-6.2-astra"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"token_usage","last":{"input_tokens":34000,"cached_input_tokens":30720,"output_tokens":100},"total":{"input_tokens":34000,"cached_input_tokens":30720,"output_tokens":100}}`,
+			`{"type":"token_usage","last":{"input_tokens":37500,"cached_input_tokens":33920,"output_tokens":110},"total":{"input_tokens":71500,"cached_input_tokens":64640,"output_tokens":210}}`,
+			`{"type":"token_usage","last":{"input_tokens":39000,"cached_input_tokens":30720,"output_tokens":120},"total":{"input_tokens":110500,"cached_input_tokens":95360,"output_tokens":330}}`,
+			`{"type":"token_usage","last":{"input_tokens":41000,"cached_input_tokens":30848,"output_tokens":90},"total":{"input_tokens":151500,"cached_input_tokens":126208,"output_tokens":420}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":151500,"cached_input_tokens":126208,"output_tokens":420}}`,
+		)
+		r := codexHL.ReadStream(harness.StreamReadContext{
+			SessionID:         "tid-parent-fb",
+			Ephemeral:         true,
+			ForkParentContext: 30800,
+		}, out)
+		if r.Usage.CacheComparedTurns != 3 || r.Usage.CacheDropCount != 2 ||
+			r.Usage.CacheDropToParentCount != 2 || r.Usage.CacheDropLostTokens != 6780+8152 {
+			t.Fatalf("codex parent fallback telemetry = %+v, want compared=3 drops=2 toParent=2 lost=%d",
+				r.Usage, 6780+8152)
+		}
+	})
+
+	t.Run("short prompts below MinCacheableTokens skipped from CacheComparedTurns", func(t *testing.T) {
+		out := stream(t,
+			`{"type":"thread.started","thread_id":"tid-short","model":"gpt-6.2-astra"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"token_usage","last":{"input_tokens":700,"cached_input_tokens":0,"output_tokens":40},"total":{"input_tokens":700,"cached_input_tokens":0,"output_tokens":40}}`,
+			`{"type":"token_usage","last":{"input_tokens":950,"cached_input_tokens":0,"output_tokens":50},"total":{"input_tokens":1650,"cached_input_tokens":0,"output_tokens":90}}`,
+			`{"type":"turn.completed","usage":{"input_tokens":1650,"cached_input_tokens":0,"output_tokens":90}}`,
+		)
+		r := codexHL.ReadStream(harness.StreamReadContext{SessionID: "tid-short", Ephemeral: true}, out)
+		if r.Usage.CacheComparedTurns != 0 || r.Usage.CacheDropCount != 0 || r.Usage.CacheDropLostTokens != 0 {
+			t.Fatalf("short codex prompt should skip cache comparison, got %+v", r.Usage)
+		}
+	})
+
+	t.Run("claude explicit cache_write skips uncached turns and bounds compaction loss", func(t *testing.T) {
+		// Turn 1: intentionally uncached (in=5000, cr=0, cw=0) -> expected=0 < 1024 -> skipped!
+		// Turn 2: writes cache (in=200, cr=0, cw=8000) -> expected=8000.
+		// Turn 3: hits cache (in=300, cr=8000, cw=2000) -> compared=1, shortfall=0.
+		// Turn 4: compacted prompt (in=1500, cr=2000, cw=0) -> expected=10000, shortfall=8000, bounded by fresh input 1500!
+		out := stream(t,
+			`{"type":"assistant","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":5000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":50}}}`,
+			`{"type":"assistant","message":{"id":"msg_2","model":"claude-sonnet-4-6","usage":{"input_tokens":200,"cache_read_input_tokens":0,"cache_creation_input_tokens":8000,"output_tokens":60}}}`,
+			`{"type":"assistant","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":300,"cache_read_input_tokens":8000,"cache_creation_input_tokens":2000,"output_tokens":70}}}`,
+			`{"type":"assistant","message":{"id":"msg_4","model":"claude-sonnet-4-6","usage":{"input_tokens":1500,"cache_read_input_tokens":2000,"cache_creation_input_tokens":0,"output_tokens":80}}}`,
+			`{"type":"result","subtype":"success","session_id":"cl-exp-1","total_cost_usd":0.08}`,
+		)
+		r := claudeHL.ReadStream(harness.StreamReadContext{}, out)
+		if r.Usage.CacheComparedTurns != 2 || r.Usage.CacheDropCount != 1 || r.Usage.CacheDropLostTokens != 1500 {
+			t.Fatalf("claude explicit cache telemetry = %+v, want compared=2 drops=1 lost=1500", r.Usage)
+		}
 	})
 }

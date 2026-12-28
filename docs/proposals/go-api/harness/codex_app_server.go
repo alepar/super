@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // CodexTransportVar selects the headless Codex transport: "auto" (default:
@@ -213,10 +214,10 @@ func buildCodexAppServerConfig(req HeadlessSpawn) codexAppServerConfig {
 	var roots []string
 	if req.Writable && req.Workspace != "" {
 		cfg.Cwd = normalizeCodexDirPath(req.Workspace)
-		roots = uniqueCodexRoots(req.Workspace, req.StateDir)
+		roots = uniqueCodexRoots(req.Workspace, req.StateDir, extraTmpDir(req.TmpDir, req.StateDir, req.Workspace))
 	} else {
 		cfg.Cwd = normalizeCodexDirPath(req.StateDir)
-		roots = uniqueCodexRoots(req.StateDir)
+		roots = uniqueCodexRoots(req.StateDir, extraTmpDir(req.TmpDir, req.StateDir))
 	}
 	switch req.Sandbox {
 	case SandboxInherit:
@@ -551,44 +552,22 @@ type codexNormalizedItem struct {
 }
 
 func writeAtomicCodexSpillFile(traceDir, fileName string, data []byte) error {
-	if err := os.MkdirAll(traceDir, 0o700); err != nil {
-		return err
+	cleanTrace := filepath.Clean(traceDir)
+	root := cleanTrace
+	if filepath.Base(cleanTrace) == "mcp" && filepath.Base(filepath.Dir(cleanTrace)) == "traces" {
+		if r := filepath.Dir(filepath.Dir(cleanTrace)); r != "." && r != cleanTrace {
+			root = r
+		}
 	}
-	targetPath := filepath.Join(traceDir, fileName)
-	if st, err := os.Stat(targetPath); err == nil && !st.IsDir() && st.Size() == int64(len(data)) {
-		return nil
-	}
-	tmp, err := os.CreateTemp(traceDir, ".mcp-spill-*.tmp")
+	dir, err := safefs.OpenDir(root, cleanTrace, true, 0o700)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
+	defer dir.Close()
+	if size, _, ok, err := dir.LstatRegular(fileName); err == nil && ok && size == int64(len(data)) {
+		return nil
 	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return dir.WriteFileAtomic(fileName, data, 0o600, true)
 }
 
 func spillOrInlineCodexMCPField(raw json.RawMessage, traceDir string, logf func(string, ...any)) (json.RawMessage, *CodexMCPSpillRef) {
@@ -802,20 +781,20 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 		_, err = w.Write(b)
 		return err
 	}
-	var streamFilePath string
-	if named, ok := dio.StreamOut.(interface{ Name() string }); ok {
-		streamFilePath = named.Name()
+	var streamFile *os.File
+	if f, ok := dio.StreamOut.(*os.File); ok {
+		streamFile = f
 	}
 	var lastStreamTouch time.Time
 	touchStream := func() {
-		if streamFilePath == "" {
+		if streamFile == nil {
 			return
 		}
 		now := time.Now()
 		if !lastStreamTouch.IsZero() && now.Sub(lastStreamTouch) < codexDeltaTouchInterval {
 			return
 		}
-		if os.Chtimes(streamFilePath, now, now) == nil {
+		if safefs.TouchFD(streamFile, now, now) == nil {
 			lastStreamTouch = now
 		}
 	}

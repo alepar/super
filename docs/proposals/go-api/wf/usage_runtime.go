@@ -77,16 +77,22 @@ func mergeLaunchIDLists(lists ...[]string) []string {
 	return out
 }
 
-func summarizeMCPReceipts(receipts []mcpgw.CallReceipt) (calls, timeouts int, waitMS int64) {
+func summarizeMCPReceipts(receipts []mcpgw.CallReceipt) (calls, timeouts, cancels int, waitMS int64) {
 	if len(receipts) == 0 {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
 	for _, r := range receipts {
-		if r.Status == mcpgw.CallStatusTimedOut {
+		switch {
+		case r.Status == mcpgw.CallStatusTimedOut:
 			timeouts++
+		case r.Status == mcpgw.CallStatusCancelled &&
+			(r.CancelSource == mcpgw.CancelSourceClientDisconnect || r.CancelSource == mcpgw.CancelSourceServerTimeout):
+			timeouts++
+		case r.Status == mcpgw.CallStatusCancelled:
+			cancels++
 		}
 	}
-	return len(receipts), timeouts, ComputeMCPWaitMS(receipts)
+	return len(receipts), timeouts, cancels, ComputeMCPWaitMS(receipts)
 }
 
 func (e *Engine) readMCPCallReceiptsByLaunch(run RunID) map[string][]mcpgw.CallReceipt {
@@ -94,10 +100,11 @@ func (e *Engine) readMCPCallReceiptsByLaunch(run RunID) map[string][]mcpgw.CallR
 		return nil
 	}
 	runDir := e.resolveRunDir(run)
-	if runDir == "" {
+	anchor, path := e.mcpGatewayReceiptsPathFor(run, runDir)
+	if path == "" {
 		return nil
 	}
-	recs, existed, _, err := mcpgw.ReadReceiptLog(mcpGatewayReceiptsPath(runDir))
+	recs, existed, _, err := mcpgw.ReadReceiptLogAnchored(anchor, path)
 	if err != nil || !existed || len(recs) == 0 {
 		return nil
 	}
@@ -207,12 +214,16 @@ type foldedUnitUsage struct {
 	Partial            bool                  `json:",omitempty"`
 	ForkCacheStatus    ForkCacheStatus       `json:",omitempty"`
 	ForkParentContext  int64                 `json:",omitempty"`
+	ForkParentSession  string                `json:",omitempty"`
+	ForkParentUnit     string                `json:",omitempty"`
 	Init               *harness.InitSnapshot `json:",omitempty"`
 	LaunchID           string                `json:",omitempty"`
 	LaunchIDs          []string              `json:",omitempty"`
 	MCPCallCount       int                   `json:",omitempty"`
 	MCPTimeoutCount    int                   `json:",omitempty"`
+	MCPCancelCount     int                   `json:",omitempty"`
 	MCPWaitMS          int64                 `json:",omitempty"`
+	StartedAt          time.Time             `json:",omitzero"`
 	EndedAt            time.Time
 }
 
@@ -265,6 +276,16 @@ func headlessHomeEnv(harnessName, homeDir string) harness.Env {
 	}
 }
 
+func forkParentContextOf(hs HeadlessStartedData) int64 {
+	if hs.ForkOf == "" || hs.ForkCrossModel || hs.ForkBaseline == nil || hs.ForkBaseline.LastTurnAggregated {
+		return 0
+	}
+	if hs.ForkBaseline.LastTurnContextTokens < forkParityMinParentContext {
+		return 0
+	}
+	return hs.ForkBaseline.LastTurnContextTokens
+}
+
 func (c *cycle) readEnrichedHeadlessStream(hs HeadlessStartedData, fallbackSession string) harness.HeadlessReading {
 	if h := readHeadlessStreamHook; h != nil {
 		h(hs.Harness, hs.Out)
@@ -275,10 +296,11 @@ func (c *cycle) readEnrichedHeadlessStream(hs HeadlessStartedData, fallbackSessi
 	}
 	allowDisk := c != nil && c.e != nil && !c.e.recordedReplay && (c.e.opts.HeadlessProcess == nil || hs.Home != "")
 	return hl.ReadStream(harness.StreamReadContext{
-		Env:             headlessHomeEnv(hs.Harness, hs.Home),
-		SessionID:       cmp.Or(hs.Session, fallbackSession),
-		Ephemeral:       hs.Ephemeral,
-		AllowDiskEnrich: allowDisk,
+		Env:               headlessHomeEnv(hs.Harness, hs.Home),
+		SessionID:         cmp.Or(hs.Session, fallbackSession),
+		Ephemeral:         hs.Ephemeral,
+		AllowDiskEnrich:   allowDisk,
+		ForkParentContext: forkParentContextOf(hs),
 	}, hs.Out)
 }
 
@@ -440,21 +462,23 @@ func combineResumedUsage(accum *harness.Usage, stepDelta harness.Usage) harness.
 		sum5m, sum1h = 0, 0
 	}
 	out := harness.Usage{
-		InputTokens:         a.InputTokens + stepDelta.InputTokens,
-		OutputTokens:        a.OutputTokens + stepDelta.OutputTokens,
-		CacheReadTokens:     a.CacheReadTokens + stepDelta.CacheReadTokens,
-		CacheWriteTokens:    totalCW,
-		CacheWrite5mTokens:  sum5m,
-		CacheWrite1hTokens:  sum1h,
-		ReasoningTokens:     a.ReasoningTokens + stepDelta.ReasoningTokens,
-		TotalTokens:         a.TotalTokens + stepDelta.TotalTokens,
-		CacheDropCount:      a.CacheDropCount + stepDelta.CacheDropCount,
-		CacheDropLostTokens: a.CacheDropLostTokens + stepDelta.CacheDropLostTokens,
-		CostUSD:             a.CostUSD + stepDelta.CostUSD,
-		CostReported:        a.CostReported && stepDelta.CostReported,
-		UnpricedTurns:       a.UnpricedTurns + stepDelta.UnpricedTurns,
-		Harness:             cmp.Or(stepDelta.Harness, a.Harness),
-		Model:               cmp.Or(stepDelta.Model, a.Model),
+		InputTokens:            a.InputTokens + stepDelta.InputTokens,
+		OutputTokens:           a.OutputTokens + stepDelta.OutputTokens,
+		CacheReadTokens:        a.CacheReadTokens + stepDelta.CacheReadTokens,
+		CacheWriteTokens:       totalCW,
+		CacheWrite5mTokens:     sum5m,
+		CacheWrite1hTokens:     sum1h,
+		ReasoningTokens:        a.ReasoningTokens + stepDelta.ReasoningTokens,
+		TotalTokens:            a.TotalTokens + stepDelta.TotalTokens,
+		CacheComparedTurns:     a.CacheComparedTurns + stepDelta.CacheComparedTurns,
+		CacheDropCount:         a.CacheDropCount + stepDelta.CacheDropCount,
+		CacheDropToParentCount: a.CacheDropToParentCount + stepDelta.CacheDropToParentCount,
+		CacheDropLostTokens:    a.CacheDropLostTokens + stepDelta.CacheDropLostTokens,
+		CostUSD:                a.CostUSD + stepDelta.CostUSD,
+		CostReported:           a.CostReported && stepDelta.CostReported,
+		UnpricedTurns:          a.UnpricedTurns + stepDelta.UnpricedTurns,
+		Harness:                cmp.Or(stepDelta.Harness, a.Harness),
+		Model:                  cmp.Or(stepDelta.Model, a.Model),
 	}
 	if a.FirstTurnInputTokens != 0 || a.FirstTurnCacheReadTokens != 0 || a.FirstTurnCacheWriteTokens != 0 {
 		out.FirstTurnInputTokens = a.FirstTurnInputTokens
@@ -556,7 +580,9 @@ func normalizeHeadlessLaunchUsage(r harness.HeadlessReading, hs HeadlessStartedD
 		stepDelta.ReasoningTokens = sub(curRaw.ReasoningTokens, base.ReasoningTokens)
 		stepDelta.TotalTokens = sub(curRaw.TotalTokens, base.TotalTokens)
 		if r.CumulativeCacheDrops {
+			stepDelta.CacheComparedTurns = int(sub(int64(curRaw.CacheComparedTurns), int64(base.CacheComparedTurns)))
 			stepDelta.CacheDropCount = int(sub(int64(curRaw.CacheDropCount), int64(base.CacheDropCount)))
+			stepDelta.CacheDropToParentCount = int(sub(int64(curRaw.CacheDropToParentCount), int64(base.CacheDropToParentCount)))
 			stepDelta.CacheDropLostTokens = sub(curRaw.CacheDropLostTokens, base.CacheDropLostTokens)
 		}
 		newRaw.InputTokens = base.InputTokens + stepDelta.InputTokens
@@ -565,7 +591,9 @@ func normalizeHeadlessLaunchUsage(r harness.HeadlessReading, hs HeadlessStartedD
 		newRaw.CacheWriteTokens = base.CacheWriteTokens + stepDelta.CacheWriteTokens
 		newRaw.ReasoningTokens = base.ReasoningTokens + stepDelta.ReasoningTokens
 		newRaw.TotalTokens = base.TotalTokens + stepDelta.TotalTokens
+		newRaw.CacheComparedTurns = base.CacheComparedTurns + stepDelta.CacheComparedTurns
 		newRaw.CacheDropCount = base.CacheDropCount + stepDelta.CacheDropCount
+		newRaw.CacheDropToParentCount = base.CacheDropToParentCount + stepDelta.CacheDropToParentCount
 		newRaw.CacheDropLostTokens = base.CacheDropLostTokens + stepDelta.CacheDropLostTokens
 		newRaw.UnpricedTurns = base.UnpricedTurns + stepDelta.UnpricedTurns
 		if r.PerCallTurnUsage {
@@ -622,7 +650,9 @@ func normalizeHeadlessLaunchUsage(r harness.HeadlessReading, hs HeadlessStartedD
 		}
 		newRaw.ReasoningTokens = base.ReasoningTokens + stepDelta.ReasoningTokens
 		newRaw.TotalTokens = base.TotalTokens + stepDelta.TotalTokens
+		newRaw.CacheComparedTurns = base.CacheComparedTurns + stepDelta.CacheComparedTurns
 		newRaw.CacheDropCount = base.CacheDropCount + stepDelta.CacheDropCount
+		newRaw.CacheDropToParentCount = base.CacheDropToParentCount + stepDelta.CacheDropToParentCount
 		newRaw.CacheDropLostTokens = base.CacheDropLostTokens + stepDelta.CacheDropLostTokens
 		newRaw.UnpricedTurns = base.UnpricedTurns + stepDelta.UnpricedTurns
 		if base.FirstTurnInputTokens != 0 || base.FirstTurnCacheReadTokens != 0 || base.FirstTurnCacheWriteTokens != 0 {
@@ -867,13 +897,24 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 	var hasUsage, headlessFinal bool
 	var forkStatus ForkCacheStatus
 	var forkParentCtx int64
+	forkParentSession := u.forkParentSession
+	forkParentUnit := u.forkParentUnit
+	var startedAt string
+	if !u.firstHeadlessAt.IsZero() {
+		startedAt = u.firstHeadlessAt.UTC().Format(time.RFC3339Nano)
+	}
 	var initSnap *harness.InitSnapshot
 	var launchID string
 	var launchIDs []string
-	var mcpCallCount, mcpTimeoutCount int
+	var mcpCallCount, mcpTimeoutCount, mcpCancelCount int
 	var mcpWaitMS int64
 
 	if hs := effectiveHeadlessOf(u); hs != nil {
+		forkParentSession = cmp.Or(forkParentSession, hs.ForkOf)
+		forkParentUnit = cmp.Or(forkParentUnit, hs.ForkParentUnit)
+		if forkParentUnit == "" && forkParentSession != "" {
+			forkParentUnit = c.st.findUnitBySessionID(forkParentSession)
+		}
 		if hs.ResumeOf != "" {
 			launchIDs = c.unitLaunchIDs(u.Name, hs.LaunchID)
 		} else if hs.LaunchID != "" {
@@ -882,7 +923,7 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 		if len(launchIDs) > 0 {
 			launchID = cmp.Or(hs.LaunchID, launchIDs[len(launchIDs)-1])
 			if byLaunch := c.e.readMCPCallReceiptsByLaunch(c.run); len(byLaunch) > 0 {
-				mcpCallCount, mcpTimeoutCount, mcpWaitMS = summarizeMCPReceipts(collectReceiptsForLaunches(byLaunch, launchIDs))
+				mcpCallCount, mcpTimeoutCount, mcpCancelCount, mcpWaitMS = summarizeMCPReceipts(collectReceiptsForLaunches(byLaunch, launchIDs))
 			}
 		}
 		unitHarness = cmp.Or(normalizeHarness(hs.Harness), unitHarness)
@@ -963,11 +1004,15 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 		Partial:           partial,
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
+		ForkParentSession: forkParentSession,
+		ForkParentUnit:    forkParentUnit,
+		StartedAt:         startedAt,
 		Init:              initSnap,
 		LaunchID:          launchID,
 		LaunchIDs:         launchIDs,
 		MCPCallCount:      mcpCallCount,
 		MCPTimeoutCount:   mcpTimeoutCount,
+		MCPCancelCount:    mcpCancelCount,
 		MCPWaitMS:         mcpWaitMS,
 	}
 }
@@ -1043,14 +1088,34 @@ func (c *cycle) captureAttachedTokenUsage(name string, end endedUnit, tokens int
 // partial is true when a drain timeout force-stopped a still-running launch.
 func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, r harness.HeadlessReading, final, partial bool) UnitUsageSnapshot {
 	existing := c.st.usageUnits[name]
+	end := c.st.endedUnits[name]
 	instID, stateName, labels := c.st.pinnedUnitIdentity(nil, name, "")
 	defaultHarness := cmp.Or(normalizeHarness(hs.Harness), existing.Usage.Harness)
 	defaultModel := cmp.Or(existing.Usage.Model, hs.Model)
-	claimAgent := c.st.endedUnits[name].Claim.Agent
-	if claimAgent == "" {
-		if _, uLive, ok := c.st.unitByName(name); ok && uLive.Claim != nil {
+	claimAgent := end.Claim.Agent
+	var liveFirstAt time.Time
+	var liveParentSess, liveParentUnit string
+	if _, uLive, ok := c.st.unitByName(name); ok && uLive != nil {
+		if claimAgent == "" && uLive.Claim != nil {
 			claimAgent = uLive.Claim.Agent
 		}
+		liveFirstAt = uLive.firstHeadlessAt
+		liveParentSess = uLive.forkParentSession
+		liveParentUnit = uLive.forkParentUnit
+	}
+	startedAt := ""
+	switch {
+	case !existing.StartedAt.IsZero():
+		startedAt = existing.StartedAt.UTC().Format(time.RFC3339Nano)
+	case !end.FirstHeadlessAt.IsZero():
+		startedAt = end.FirstHeadlessAt.UTC().Format(time.RFC3339Nano)
+	case !liveFirstAt.IsZero():
+		startedAt = liveFirstAt.UTC().Format(time.RFC3339Nano)
+	}
+	forkParentSession := cmp.Or(hs.ForkOf, existing.ForkParentSession, end.ForkParentSession, liveParentSess)
+	forkParentUnit := cmp.Or(hs.ForkParentUnit, existing.ForkParentUnit, end.ForkParentUnit, liveParentUnit)
+	if forkParentUnit == "" && forkParentSession != "" {
+		forkParentUnit = c.st.findUnitBySessionID(forkParentSession)
 	}
 	effort := cmp.Or(existing.Effort, hs.Effort)
 	attempt := cmp.Or(existing.Attempt, c.st.unitAttempt(nil, name))
@@ -1110,11 +1175,11 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 	if launchID == "" && len(launchIDs) > 0 {
 		launchID = launchIDs[len(launchIDs)-1]
 	}
-	mcpCallCount, mcpTimeoutCount, mcpWaitMS := existing.MCPCallCount, existing.MCPTimeoutCount, existing.MCPWaitMS
+	mcpCallCount, mcpTimeoutCount, mcpCancelCount, mcpWaitMS := existing.MCPCallCount, existing.MCPTimeoutCount, existing.MCPCancelCount, existing.MCPWaitMS
 	if len(launchIDs) > 0 {
 		if byLaunch := c.e.readMCPCallReceiptsByLaunch(c.run); len(byLaunch) > 0 {
 			if recs := collectReceiptsForLaunches(byLaunch, launchIDs); len(recs) > 0 {
-				mcpCallCount, mcpTimeoutCount, mcpWaitMS = summarizeMCPReceipts(recs)
+				mcpCallCount, mcpTimeoutCount, mcpCancelCount, mcpWaitMS = summarizeMCPReceipts(recs)
 			}
 		}
 	}
@@ -1133,11 +1198,15 @@ func (c *cycle) buildFinalHeadlessSnapshot(name string, hs HeadlessStartedData, 
 		Partial:           partial || existing.Partial,
 		ForkCacheStatus:   forkStatus,
 		ForkParentContext: forkParentCtx,
+		ForkParentSession: forkParentSession,
+		ForkParentUnit:    forkParentUnit,
+		StartedAt:         startedAt,
 		Init:              initSnap,
 		LaunchID:          launchID,
 		LaunchIDs:         launchIDs,
 		MCPCallCount:      mcpCallCount,
 		MCPTimeoutCount:   mcpTimeoutCount,
+		MCPCancelCount:    mcpCancelCount,
 		MCPWaitMS:         mcpWaitMS,
 	}
 }
@@ -1382,9 +1451,52 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 	if launchID == "" && len(launchIDs) > 0 {
 		launchID = launchIDs[len(launchIDs)-1]
 	}
-	mcpCallCount, mcpTimeoutCount, mcpWaitMS := snap.MCPCallCount, snap.MCPTimeoutCount, snap.MCPWaitMS
+	mcpCallCount, mcpTimeoutCount, mcpCancelCount, mcpWaitMS := snap.MCPCallCount, snap.MCPTimeoutCount, snap.MCPCancelCount, snap.MCPWaitMS
 	if exists && mcpCallCount == 0 && prev.MCPCallCount > 0 {
-		mcpCallCount, mcpTimeoutCount, mcpWaitMS = prev.MCPCallCount, prev.MCPTimeoutCount, prev.MCPWaitMS
+		mcpCallCount, mcpTimeoutCount, mcpCancelCount, mcpWaitMS = prev.MCPCallCount, prev.MCPTimeoutCount, prev.MCPCancelCount, prev.MCPWaitMS
+	}
+	forkParentSession := snap.ForkParentSession
+	if forkParentSession == "" && exists {
+		forkParentSession = prev.ForkParentSession
+	}
+	if forkParentSession == "" && outcome != UnitOutcomeSeed {
+		if end, ok := st.endedUnits[snap.Unit]; ok {
+			forkParentSession = end.ForkParentSession
+			if forkParentSession == "" && end.Headless != nil {
+				forkParentSession = end.Headless.ForkOf
+			}
+		}
+	}
+	forkParentUnit := snap.ForkParentUnit
+	if forkParentUnit == "" && exists {
+		forkParentUnit = prev.ForkParentUnit
+	}
+	if forkParentUnit == "" && outcome != UnitOutcomeSeed {
+		if end, ok := st.endedUnits[snap.Unit]; ok {
+			forkParentUnit = end.ForkParentUnit
+			if forkParentUnit == "" && end.Headless != nil {
+				forkParentUnit = end.Headless.ForkParentUnit
+			}
+		}
+	}
+	if forkParentUnit == "" && forkParentSession != "" {
+		forkParentUnit = st.findUnitBySessionID(forkParentSession)
+	}
+	var startedAt time.Time
+	if snap.StartedAt != "" {
+		if t, err := time.Parse(time.RFC3339Nano, snap.StartedAt); err == nil {
+			startedAt = t.UTC()
+		}
+	}
+	if startedAt.IsZero() && exists && !prev.StartedAt.IsZero() {
+		startedAt = prev.StartedAt
+	}
+	if startedAt.IsZero() {
+		if end, ok := st.endedUnits[snap.Unit]; ok && !end.FirstHeadlessAt.IsZero() {
+			if t, err := time.Parse(time.RFC3339Nano, end.FirstHeadlessAt.UTC().Format(time.RFC3339Nano)); err == nil {
+				startedAt = t.UTC()
+			}
+		}
 	}
 	st.usageUnits[snap.Unit] = foldedUnitUsage{
 		Unit:               snap.Unit,
@@ -1404,12 +1516,16 @@ func (st *runState) recordUnitUsage(snap UnitUsageSnapshot, at time.Time, preser
 		Partial:            partial,
 		ForkCacheStatus:    forkStatus,
 		ForkParentContext:  forkParentCtx,
+		ForkParentSession:  forkParentSession,
+		ForkParentUnit:     forkParentUnit,
 		Init:               initSnap,
 		LaunchID:           launchID,
 		LaunchIDs:          launchIDs,
 		MCPCallCount:       mcpCallCount,
 		MCPTimeoutCount:    mcpTimeoutCount,
+		MCPCancelCount:     mcpCancelCount,
 		MCPWaitMS:          mcpWaitMS,
+		StartedAt:          startedAt,
 		EndedAt:            endedAt,
 	}
 }
@@ -1444,6 +1560,28 @@ func (st *runState) recordUnitUsageWith(in *instance, u *unit, snap UnitUsageSna
 		if snap.LaunchCause == "" {
 			snap.LaunchCause = cmp.Or(u.launchCause, LaunchCauseInitial)
 		}
+		if snap.StartedAt == "" && !u.firstHeadlessAt.IsZero() {
+			snap.StartedAt = u.firstHeadlessAt.UTC().Format(time.RFC3339Nano)
+		}
+		if snap.ForkParentSession == "" {
+			snap.ForkParentSession = u.forkParentSession
+			if snap.ForkParentSession == "" {
+				if hs := effectiveHeadlessOf(u); hs != nil {
+					snap.ForkParentSession = hs.ForkOf
+				}
+			}
+		}
+		if snap.ForkParentUnit == "" {
+			snap.ForkParentUnit = u.forkParentUnit
+			if snap.ForkParentUnit == "" {
+				if hs := effectiveHeadlessOf(u); hs != nil {
+					snap.ForkParentUnit = hs.ForkParentUnit
+				}
+			}
+			if snap.ForkParentUnit == "" && snap.ForkParentSession != "" {
+				snap.ForkParentUnit = st.findUnitBySessionID(snap.ForkParentSession)
+			}
+		}
 		if hs := effectiveHeadlessOf(u); hs != nil && hs.LaunchID != "" {
 			if snap.LaunchID == "" {
 				snap.LaunchID = hs.LaunchID
@@ -1470,13 +1608,24 @@ func (st *runState) recordLegacyUnitUsage(in *instance, u *unit, fallbackState s
 	sessionID := u.Claim.Agent
 	var launchID string
 	var launchIDs []string
+	startedAt := ""
+	if !u.firstHeadlessAt.IsZero() {
+		startedAt = u.firstHeadlessAt.UTC().Format(time.RFC3339Nano)
+	}
+	forkParentSession := u.forkParentSession
+	forkParentUnit := u.forkParentUnit
 	if hs := effectiveHeadlessOf(u); hs != nil {
 		effort = cmp.Or(effort, hs.Effort)
 		sessionID = cmp.Or(hs.Session, sessionID)
+		forkParentSession = cmp.Or(forkParentSession, hs.ForkOf)
+		forkParentUnit = cmp.Or(forkParentUnit, hs.ForkParentUnit)
 		if hs.LaunchID != "" {
 			launchID = hs.LaunchID
 			launchIDs = []string{hs.LaunchID}
 		}
+	}
+	if forkParentUnit == "" && forkParentSession != "" {
+		forkParentUnit = st.findUnitBySessionID(forkParentSession)
 	}
 	st.recordUnitUsage(UnitUsageSnapshot{
 		Unit:               u.Name,
@@ -1495,9 +1644,12 @@ func (st *runState) recordLegacyUnitUsage(in *instance, u *unit, fallbackState s
 			Harness:       st.usageUnitHarness(u),
 			Model:         st.unitSpawnModel(in, u),
 		},
-		HasUsage:  tokens > 0,
-		LaunchID:  launchID,
-		LaunchIDs: launchIDs,
+		HasUsage:          tokens > 0,
+		ForkParentSession: forkParentSession,
+		ForkParentUnit:    forkParentUnit,
+		StartedAt:         startedAt,
+		LaunchID:          launchID,
+		LaunchIDs:         launchIDs,
 	}, at, false)
 }
 
@@ -2014,6 +2166,10 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 		if len(u.Labels) > 0 {
 			labels = slices.Clone(u.Labels)
 		}
+		startedAt := ""
+		if !u.StartedAt.IsZero() {
+			startedAt = u.StartedAt.UTC().Format(time.RFC3339Nano)
+		}
 		endedAt := ""
 		if !u.EndedAt.IsZero() {
 			endedAt = u.EndedAt.UTC().Format(time.RFC3339Nano)
@@ -2043,14 +2199,19 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			FirstTurnInputTokens:      usage.FirstTurnInputTokens,
 			FirstTurnCacheReadTokens:  usage.FirstTurnCacheReadTokens,
 			FirstTurnCacheWriteTokens: usage.FirstTurnCacheWriteTokens,
+			CacheComparedTurns:        usage.CacheComparedTurns,
 			CacheDropCount:            usage.CacheDropCount,
+			CacheDropToParentCount:    usage.CacheDropToParentCount,
 			CacheDropLostTokens:       usage.CacheDropLostTokens,
 			ForkCacheStatus:           forkStatus,
 			ForkParentContext:         forkParentCtx,
+			ForkParentSession:         u.ForkParentSession,
+			ForkParentUnit:            u.ForkParentUnit,
 			CostUSD:                   usage.CostUSD,
 			CostReported:              usage.CostReported,
 			Partial:                   u.Partial,
 			UsageUnavailable:          !hasUsage,
+			StartedAt:                 startedAt,
 			EndedAt:                   endedAt,
 			LaunchID:                  u.LaunchID,
 			LaunchIDs:                 slices.Clone(u.LaunchIDs),
@@ -2058,6 +2219,7 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			Tags:                      cloneUsageTags(runTags),
 			MCPCallCount:              u.MCPCallCount,
 			MCPTimeoutCount:           u.MCPTimeoutCount,
+			MCPCancelCount:            u.MCPCancelCount,
 			MCPWaitMS:                 u.MCPWaitMS,
 		})
 	}
@@ -2158,31 +2320,33 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 			endedAt = coordEndedAt.UTC().Format(time.RFC3339Nano)
 		}
 		rep.Units = append(rep.Units, UnitUsageRow{
-			RunID:               run,
-			UnitName:            "coordinator",
-			InstanceID:          "",
-			State:               "coordinator",
-			Harness:             coordAgg.Harness,
-			Model:               coordAgg.Model,
-			SessionID:           coordSessionID,
-			Outcome:             UnitOutcomeCoordinator,
-			Labels:              []string{"coordinator"},
-			InputTokens:         coordAgg.InputTokens,
-			OutputTokens:        coordAgg.OutputTokens,
-			CacheReadTokens:     coordAgg.CacheReadTokens,
-			CacheWriteTokens:    coordAgg.CacheWriteTokens,
-			CacheWrite5mTokens:  coordAgg.CacheWrite5mTokens,
-			CacheWrite1hTokens:  coordAgg.CacheWrite1hTokens,
-			ReasoningTokens:     coordAgg.ReasoningTokens,
-			TotalTokens:         coordAgg.TotalTokens,
-			CacheDropCount:      coordAgg.CacheDropCount,
-			CacheDropLostTokens: coordAgg.CacheDropLostTokens,
-			CostUSD:             coordAgg.CostUSD,
-			CostReported:        coordAgg.CostReported,
-			Partial:             anyClamped || anyUnknownBaseline,
-			EndedAt:             endedAt,
-			ParentLink:          runParentLink.Clone(),
-			Tags:                cloneUsageTags(runTags),
+			RunID:                  run,
+			UnitName:               "coordinator",
+			InstanceID:             "",
+			State:                  "coordinator",
+			Harness:                coordAgg.Harness,
+			Model:                  coordAgg.Model,
+			SessionID:              coordSessionID,
+			Outcome:                UnitOutcomeCoordinator,
+			Labels:                 []string{"coordinator"},
+			InputTokens:            coordAgg.InputTokens,
+			OutputTokens:           coordAgg.OutputTokens,
+			CacheReadTokens:        coordAgg.CacheReadTokens,
+			CacheWriteTokens:       coordAgg.CacheWriteTokens,
+			CacheWrite5mTokens:     coordAgg.CacheWrite5mTokens,
+			CacheWrite1hTokens:     coordAgg.CacheWrite1hTokens,
+			ReasoningTokens:        coordAgg.ReasoningTokens,
+			TotalTokens:            coordAgg.TotalTokens,
+			CacheComparedTurns:     coordAgg.CacheComparedTurns,
+			CacheDropCount:         coordAgg.CacheDropCount,
+			CacheDropToParentCount: coordAgg.CacheDropToParentCount,
+			CacheDropLostTokens:    coordAgg.CacheDropLostTokens,
+			CostUSD:                coordAgg.CostUSD,
+			CostReported:           coordAgg.CostReported,
+			Partial:                anyClamped || anyUnknownBaseline,
+			EndedAt:                endedAt,
+			ParentLink:             runParentLink.Clone(),
+			Tags:                   cloneUsageTags(runTags),
 		})
 	}
 
@@ -2202,7 +2366,9 @@ func (st *runState) usageReport(run RunID, phase string, liveCoord map[int]harne
 		}
 		rep.ByLabel = append(rep.ByLabel, lu)
 	}
+	rep.ByForkParent = forkParentUsageFromUnits(rep.Units)
 	rep.ForkCacheWarnings = forkCacheWarningsFromUnits(rep.Units)
+	rep.CacheResetWarnings = cacheResetWarningsFrom(rep.Total, rep.ByForkParent)
 	return rep
 }
 
@@ -2227,10 +2393,16 @@ func accumulateUsageRow(dst *LabelUsage, row UnitUsageRow) {
 	dst.CacheWrite1hTokens += row.CacheWrite1hTokens
 	dst.ReasoningTokens += row.ReasoningTokens
 	dst.TotalTokens += row.TotalTokens
+	dst.CacheComparedTurns += row.CacheComparedTurns
 	dst.CacheDropCount += row.CacheDropCount
+	dst.CacheDropToParentCount += row.CacheDropToParentCount
 	dst.CacheDropLostTokens += row.CacheDropLostTokens
 	dst.CostUSD += row.CostUSD
 	dst.CostReported = dst.UnitCount > 0 && dst.UnreportedCostUnits == 0
+	dst.MCPCallCount += row.MCPCallCount
+	dst.MCPTimeoutCount += row.MCPTimeoutCount
+	dst.MCPCancelCount += row.MCPCancelCount
+	dst.MCPWaitMS += row.MCPWaitMS
 }
 
 // Usage computes the current or final UsageReport of run without mutating the
@@ -2599,10 +2771,42 @@ func (c *cycle) prepareUsageMCPEnrichment(run RunID) usageMCPEnrichment {
 	}
 }
 
+func recomputeLabelMCPTotals(rep *UsageReport) {
+	if rep == nil {
+		return
+	}
+	rep.Total.MCPCallCount = 0
+	rep.Total.MCPTimeoutCount = 0
+	rep.Total.MCPCancelCount = 0
+	rep.Total.MCPWaitMS = 0
+	for _, row := range rep.Units {
+		rep.Total.MCPCallCount += row.MCPCallCount
+		rep.Total.MCPTimeoutCount += row.MCPTimeoutCount
+		rep.Total.MCPCancelCount += row.MCPCancelCount
+		rep.Total.MCPWaitMS += row.MCPWaitMS
+	}
+	for i := range rep.ByLabel {
+		lu := &rep.ByLabel[i]
+		lu.MCPCallCount = 0
+		lu.MCPTimeoutCount = 0
+		lu.MCPCancelCount = 0
+		lu.MCPWaitMS = 0
+		for _, row := range rep.Units {
+			if slices.Contains(row.Labels, lu.Label) {
+				lu.MCPCallCount += row.MCPCallCount
+				lu.MCPTimeoutCount += row.MCPTimeoutCount
+				lu.MCPCancelCount += row.MCPCancelCount
+				lu.MCPWaitMS += row.MCPWaitMS
+			}
+		}
+	}
+}
+
 func applyUsageMCPEnrichment(rep *UsageReport, ctx usageMCPEnrichment) {
 	if rep == nil || len(rep.Units) == 0 || (len(ctx.launchesByUnit) == 0 && len(ctx.receiptsByLaunch) == 0) {
 		return
 	}
+	enrichedAny := false
 	for i := range rep.Units {
 		row := &rep.Units[i]
 		merged := mergeLaunchIDLists(ctx.launchesByUnit[row.UnitName], row.LaunchIDs, []string{row.LaunchID})
@@ -2613,8 +2817,12 @@ func applyUsageMCPEnrichment(rep *UsageReport, ctx usageMCPEnrichment) {
 		row.LaunchID = merged[len(merged)-1]
 		if len(ctx.receiptsByLaunch) > 0 {
 			if recs := collectReceiptsForLaunches(ctx.receiptsByLaunch, row.LaunchIDs); len(recs) > 0 {
-				row.MCPCallCount, row.MCPTimeoutCount, row.MCPWaitMS = summarizeMCPReceipts(recs)
+				row.MCPCallCount, row.MCPTimeoutCount, row.MCPCancelCount, row.MCPWaitMS = summarizeMCPReceipts(recs)
+				enrichedAny = true
 			}
 		}
+	}
+	if enrichedAny {
+		recomputeLabelMCPTotals(rep)
 	}
 }

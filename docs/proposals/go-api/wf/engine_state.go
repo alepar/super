@@ -1282,6 +1282,8 @@ func (st *runState) apply(r JournalRecord) error {
 		for _, fin := range st.insts {
 			if fin != nil && fin.Unit != nil {
 				fin.Unit.Headless, fin.Unit.HeadlessAt = nil, time.Time{}
+				fin.Unit.firstHeadlessAt = time.Time{}
+				fin.Unit.forkParentSession, fin.Unit.forkParentUnit = "", ""
 			}
 		}
 		for _, in := range st.insts {
@@ -1686,6 +1688,12 @@ func (st *runState) nodeDispatchHints(in *instance, hints DispatchHints) Dispatc
 			hints.ForkFrom = up.name
 		}
 	}
+	if hints.MaxConcurrentForks == 0 {
+		hints.MaxConcurrentForks = effectiveIntForkDispatchOption(st, in, dispatchMaxConcurrentForks)
+	}
+	if hints.ForkShardSize == 0 {
+		hints.ForkShardSize = effectiveIntForkDispatchOption(st, in, dispatchForkShardSize)
+	}
 	return hints
 }
 
@@ -1833,6 +1841,24 @@ func (c *cycle) effectiveSandbox(in *instance) harness.HeadlessSandbox {
 		sb = override
 	}
 	return sb
+}
+
+// effectiveSeedSandbox resolves the canonical HeadlessSeedData.Sandbox value
+// for a bridge seed: SandboxInherit when explicitly configured via
+// HeadlessConfig.SeedSandbox or inherited from an effective child
+// SandboxInherit, and SandboxDefault (clamped to read-only / guarded)
+// otherwise.
+func (c *cycle) effectiveSeedSandbox(in *instance) harness.HeadlessSandbox {
+	if cfg := c.headless(); cfg != nil && cfg.SeedSandbox != harness.SandboxDefault {
+		if cfg.SeedSandbox == harness.SandboxInherit {
+			return harness.SandboxInherit
+		}
+		return harness.SandboxDefault
+	}
+	if c.effectiveSandbox(in) == harness.SandboxInherit {
+		return harness.SandboxInherit
+	}
+	return harness.SandboxDefault
 }
 
 // settledRunResult is the RunResult a command settled as applied completed with.

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 	"io"
@@ -64,6 +65,19 @@ type Registration struct {
 	// RequireGateway refuses runs of this registration when MCP gateway
 	// interception is disabled or unavailable.
 	RequireGateway bool
+	// GatewayToolTimeout sets the default client-side per-call MCP tool timeout
+	// passed to gateway-intercepted headless launches when not overridden by CLI
+	// flags or profiles.toml.
+	GatewayToolTimeout time.Duration
+	// GatewayStartupTimeout sets the default client-side MCP server startup
+	// timeout passed to gateway-intercepted headless launches when not overridden
+	// by CLI flags or profiles.toml.
+	GatewayStartupTimeout time.Duration
+	// GatewayServerTimeoutMargin overrides the deadline margin subtracted from
+	// the effective client tool timeout to derive Mode A (or default Mode B
+	// `gateway serve`) server per-call timeouts. Zero uses the adaptive default
+	// margin (ServerCallTimeoutWithMargin).
+	GatewayServerTimeoutMargin time.Duration
 }
 
 // ParamSpec is one run param of a registration: required, or with a default
@@ -340,7 +354,7 @@ var Subcommands = []Subcommand{
 	{Name: "version", Flags: []string{"--json"}, Summary: "print this binary's build stamp: engine and workflow source, Go toolchain, journal format (--json: the BuildStamp)", handle: version},
 	{
 		Name:    "run",
-		Flags:   []string{"--param k=v", "--options file", "--profile name", "--profile-file file", "--no-profile", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--escalate-retries", "--fork-retries", "--halt-before STATE[,STATE]", "--halt-before-launch", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--family-bin harness=path", "--child-env-drop NAME[*]", "--child-handle-env NAME", "--headless harness", "--subscription-only", "--headless-mcp policy", "--headless-skills policy", "--headless-allow-tool rule", "--headless-disallow-tool rule", "--headless-min-mcp-tools server=N", "--headless-builtin-tools tools", "--headless-role-mcp role=policy", "--headless-role-skills role=policy", "--headless-role-allow-tool role=rule", "--headless-role-disallow-tool role=rule", "--headless-role-min-mcp-tools role=server=N", "--headless-role-builtin-tools role=tools", "--headless-skip-mcp-check", "--headless-sandbox mode", "--headless-role-sandbox role=mode", "--headless-profile name", "--headless-persist-leaf-forks", "--headless-cmd harness=JSON-argv", "--mcp-gateway mode", "--mcp-gateway-binding json|@file", "--mcp-gateway-control file"},
+		Flags:   []string{"--param k=v", "--options file", "--profile name", "--profile-file file", "--no-profile", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--escalate-retries", "--fork-retries", "--halt-before STATE[,STATE]", "--halt-before-launch", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--family-bin harness=path", "--child-env-drop NAME[*]", "--child-handle-env NAME", "--headless harness", "--subscription-only", "--headless-mcp policy", "--headless-skills policy", "--headless-allow-tool rule", "--headless-disallow-tool rule", "--headless-min-mcp-tools server=N", "--headless-builtin-tools tools", "--headless-role-mcp role=policy", "--headless-role-skills role=policy", "--headless-role-allow-tool role=rule", "--headless-role-disallow-tool role=rule", "--headless-role-min-mcp-tools role=server=N", "--headless-role-builtin-tools role=tools", "--headless-skip-mcp-check", "--headless-sandbox mode", "--headless-role-sandbox role=mode", "--headless-seed-sandbox mode", "--headless-tmp-dir dir|inherit", "--headless-profile name", "--headless-persist-leaf-forks", "--headless-max-concurrent-forks N", "--headless-fork-shard-size N", "--headless-cmd harness=JSON-argv", "--mcp-gateway mode", "--mcp-gateway-binding json|@file", "--mcp-gateway-redact-binding", "--mcp-gateway-control file", "--mcp-gateway-receipts-dir dir", "--mcp-gateway-tool-timeout d", "--mcp-gateway-startup-timeout d"},
 		Summary: "start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr",
 		handle:  (*cli).drive,
 		subject: "definition name",
@@ -374,6 +388,7 @@ var Subcommands = []Subcommand{
 			fs.Func("continue", "the ended run this call continues as its successor (status's resume command names it): params derive from its recorded assets, and a run key outside its chain is refused", runIDFlag(&f.cont))
 			defineHeadlessFlags(fs, f)
 			defineOwnerGatewayFlags(fs, f)
+			fs.BoolVar(&f.mcpGatewayRedactBinding, "mcp-gateway-redact-binding", false, "omit plaintext MCP gateway binding from journal, recording only its SHA-256 digest")
 		},
 	},
 	{
@@ -524,7 +539,7 @@ var Subcommands = []Subcommand{
 	},
 	{
 		Name:    "resume",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--operator name", "--reason r", "--adopt", "--model-map key=model[,key=model]", "--profile name", "--profile-file file", "--budget turns=N,tokens=N,wall=D", "--mcp-gateway mode", "--mcp-gateway-binding json|@file", "--mcp-gateway-control file"},
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--operator name", "--reason r", "--adopt", "--model-map key=model[,key=model]", "--profile name", "--profile-file file", "--budget turns=N,tokens=N,wall=D", "--mcp-gateway mode", "--mcp-gateway-binding json|@file", "--mcp-gateway-control file", "--mcp-gateway-receipts-dir dir", "--mcp-gateway-tool-timeout d", "--mcp-gateway-startup-timeout d"},
 		Summary: "clear a stop of <run> as its operator (--operator, --reason: journaled; the run's own coordinator session is refused); --adopt carries it onto a changed definition whose live states are unchanged; --model-map sets the models from this resume on; --budget raises the run budget (a budget stop needs it)",
 		handle:  (*cli).drive,
 		subject: "run id",
@@ -547,7 +562,7 @@ var Subcommands = []Subcommand{
 			if err != nil {
 				return c.failf(exitUsage, "%s: %v", row.Name, err)
 			}
-			if code := c.configureResumeGateway(row.Name, workspaceOrDot(c.workspace), f); code != exitOK {
+			if code := c.configureResumeGateway(row.Name, stateDir, workspaceOrDot(c.workspace), f); code != exitOK {
 				return code
 			}
 			return c.withEngine(row, stateDir, func(x Executor) int {
@@ -1088,7 +1103,7 @@ var Subcommands = []Subcommand{
 	},
 	{
 		Name:    "drive",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--children k", "--poll d", "--stagger d", "--seed-fork", "--single-shot", "--fork-min n", "--once", "--json", "--mcp-gateway mode", "--mcp-gateway-binding json|@file", "--mcp-gateway-control file"},
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--children k", "--poll d", "--stagger d", "--seed-fork", "--single-shot", "--fork-min n", "--once", "--json", "--mcp-gateway mode", "--mcp-gateway-binding json|@file", "--mcp-gateway-control file", "--mcp-gateway-receipts-dir dir", "--mcp-gateway-tool-timeout d", "--mcp-gateway-startup-timeout d"},
 		Summary: "coordinate <run> as a program, for a run whose every agent unit is a headless child (run --headless): start each ready unit's child, restart a child that ended without reporting, give delegated gate answers, and stop when the run ends (exit 0 on success, 7 otherwise) or waits on a person (exit 10: answer, then drive again)",
 		handle:  (*cli).drive,
 		subject: "run id",
@@ -1167,13 +1182,14 @@ var Subcommands = []Subcommand{
 	},
 	{
 		Name:    "usage",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--run-id id", "--since-seq N", "--since-rewind", "--json"},
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--run-id id", "--since-seq N", "--since-rewind", "--mcp-gateway-receipts-dir dir", "--json"},
 		Summary: "print token and reported cost usage grouped by label (--since-seq N or --since-rewind scopes to records after that point; --json: the UsageReport as JSON)",
 		handle:  (*cli).driveUsage,
 		subject: "run id",
 		define: func(fs *flag.FlagSet, f *flags) {
 			fs.Func("run-id", "run id to inspect", runIDFlag(&f.runID))
 			defineSinceFlags(fs, f)
+			defineReceiptsGatewayFlag(fs, f)
 			fs.BoolVar(&f.json, "json", false, "print the UsageReport as JSON")
 		},
 		act: (*cli).usageRun,
@@ -1193,12 +1209,13 @@ var Subcommands = []Subcommand{
 	},
 	{
 		Name:    "mcp-report",
-		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--run-id id", "--json"},
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--run-id id", "--mcp-gateway-receipts-dir dir", "--json"},
 		Summary: "print two-state MCP gateway delivery telemetry for <run> (--json: the MCPTelemetryReport as JSON)",
 		handle:  (*cli).driveUsage,
 		subject: "run id",
 		define: func(fs *flag.FlagSet, f *flags) {
 			fs.Func("run-id", "run id to inspect", runIDFlag(&f.runID))
+			defineReceiptsGatewayFlag(fs, f)
 			fs.BoolVar(&f.json, "json", false, "print the MCPTelemetryReport as JSON")
 		},
 		act: (*cli).mcpReportRun,
@@ -1531,10 +1548,11 @@ type cli struct {
 	committed []committedRecord
 	// run is the run this call acts on, once known; verbLine builds its
 	// commands (the engine's VerbLine), once an engine is made.
-	run              RunID
-	verbLine         func(run RunID, verb string, args ...string) string
-	mcpGatewayClient GatewayClient
-	mcpGatewayCfg    *MCPGatewayRunConfig
+	run                   RunID
+	verbLine              func(run RunID, verb string, args ...string) string
+	mcpGatewayClient      GatewayClient
+	mcpGatewayCfg         *MCPGatewayRunConfig
+	mcpGatewayReceiptsDir string
 }
 
 func (c *cli) failf(code int, format string, a ...any) int {
@@ -1642,6 +1660,9 @@ type flags struct {
 	params, delegates, escalated                       multiFlag
 	visit                                              int
 	mcpGateway, mcpGatewayBinding, mcpGatewayControl   string
+	mcpGatewayReceiptsDir                              string
+	mcpGatewayRedactBinding                            bool
+	mcpGatewayToolTimeout, mcpGatewayStartupTimeout    time.Duration
 }
 
 // flagSet is the common flags, then the row's own.
@@ -1875,6 +1896,9 @@ func (c *cli) usageRun(row Subcommand, stateDir string, run RunID, f *flags) int
 	if f.runID != "" && f.runID != run {
 		return c.failf(exitUsage, "%s: positional run id %s conflicts with --run-id %s", row.Name, run, f.runID)
 	}
+	if _, rcode := c.effectiveGatewayReceiptsDir(row.Name, stateDir, f); rcode != exitOK {
+		return rcode
+	}
 	return c.withEngine(row, stateDir, func(x Executor) int {
 		e, ok := x.(*Engine)
 		if !ok {
@@ -1924,6 +1948,9 @@ func (c *cli) outputsRun(row Subcommand, stateDir string, run RunID, f *flags) i
 func (c *cli) mcpReportRun(row Subcommand, stateDir string, run RunID, f *flags) int {
 	if f.runID != "" && f.runID != run {
 		return c.failf(exitUsage, "%s: positional run id %s conflicts with --run-id %s", row.Name, run, f.runID)
+	}
+	if _, rcode := c.effectiveGatewayReceiptsDir(row.Name, stateDir, f); rcode != exitOK {
+		return rcode
 	}
 	return c.withEngine(row, stateDir, func(x Executor) int {
 		e, ok := x.(*Engine)
@@ -2434,6 +2461,9 @@ func (c *cli) engine(stateDir string, opts EngineOptions) (Executor, error) {
 	}
 	if opts.MCPGatewayConfig == nil {
 		opts.MCPGatewayConfig = c.mcpGatewayCfg
+	}
+	if opts.MCPGatewayReceiptsDir == "" {
+		opts.MCPGatewayReceiptsDir = c.mcpGatewayReceiptsDir
 	}
 	if opts.manufactured == nil {
 		opts.manufactured = c.manufactured
@@ -3068,7 +3098,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 	if !f.pagedPromptsSet {
 		paged = reg.PagedPrompts
 	}
-	if code := c.configureStartGateway(reg, workspace, live != "", f); code != exitOK {
+	if code := c.configureStartGateway(reg, stateDir, workspace, live != "", f); code != exitOK {
 		return code
 	}
 	x, err := c.engine(stateDir, EngineOptions{PagedPrompts: paged, HaltBefore: f.haltBefore, HaltBeforeLaunch: f.haltBeforeLaunch, Snapshots: f.snapshots, NoEscalateRetries: !f.escalateRetries, NoForkRetries: !f.forkRetries, Workspace: workspace, Profile: activeProfile, ModelMap: modelMap, LabelRules: labelRules, RunID: f.runID, RunBudget: budget, Delegations: delegations, Harness: runHarness, HarnessFromEnv: fromEnv, GivenParams: givenNames, HarnessHints: hints,
@@ -3113,7 +3143,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		fmt.Fprintf(c.stderr, "run %s options: %s\n", id, st.Options)
 	}
 	if c.cfg.named() {
-		if err := os.WriteFile(filepath.Join(stateDir, runIDFile), []byte(id+"\n"), 0o644); err != nil {
+		if err := writeRunIDFile(stateDir, id); err != nil {
 			return c.failf(exitInfra, "run: recording the run id: %v", err)
 		}
 	}
@@ -3316,6 +3346,29 @@ func parseDelegations(kvs []string) (map[string]string, error) {
 // binary drives.
 const runIDFile = "run-id"
 
+func writeRunIDFile(stateDir string, id RunID) error {
+	return safefs.WriteFileAtomic(stateDir, filepath.Join(stateDir, runIDFile), []byte(string(id)+"\n"), 0o644, 0o755, false)
+}
+
+func updateRunIDFileIfPresent(stateDir string, id RunID) error {
+	d, err := safefs.OpenDir(stateDir, stateDir, false, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrUnsafePath) {
+			return nil
+		}
+		return err
+	}
+	defer d.Close()
+	if err := d.CheckRegularOrAbsent(runIDFile); err != nil {
+		return err
+	}
+	exists, err := d.ExistsNoFollow(runIDFile)
+	if err != nil || !exists {
+		return err
+	}
+	return d.WriteFileAtomic(runIDFile, []byte(string(id)+"\n"), 0o644, false)
+}
+
 // namedCLI is CLI as a named binary: `run` names its definition optionally
 // (the first registration by default), `next` prints the bootstrap and the
 // run-driving verbs sit under `wf`.
@@ -3516,10 +3569,8 @@ var DevSubcommands = []Subcommand{
 					return c.fromError("dev rewind", err)
 				}
 				if f.json {
-					if _, err := os.Stat(filepath.Join(stateDir, runIDFile)); err == nil {
-						if err := os.WriteFile(filepath.Join(stateDir, runIDFile), []byte(string(rep.Run)+"\n"), 0o644); err != nil {
-							return c.failf(exitInfra, "dev rewind: %v", err)
-						}
+					if err := updateRunIDFileIfPresent(stateDir, rep.Run); err != nil {
+						return c.failf(exitInfra, "dev rewind: %v", err)
 					}
 					return c.printJSON(rep)
 				}
@@ -3531,10 +3582,8 @@ var DevSubcommands = []Subcommand{
 				for _, a := range rep.Data.Applied {
 					fmt.Fprintf(c.stderr, "  applied after that point, not undone: %s\n", a)
 				}
-				if _, err := os.Stat(filepath.Join(stateDir, runIDFile)); err == nil {
-					if err := os.WriteFile(filepath.Join(stateDir, runIDFile), []byte(string(rep.Run)+"\n"), 0o644); err != nil {
-						return c.failf(exitInfra, "dev rewind: %v", err)
-					}
+				if err := updateRunIDFileIfPresent(stateDir, rep.Run); err != nil {
+					return c.failf(exitInfra, "dev rewind: %v", err)
 				}
 				lines, err := e.commandLines(rep.Run)
 				if err != nil {
@@ -3704,7 +3753,7 @@ func (c *cli) resolveRun(verb, stateDir, runID string) (RunID, int) {
 	if runID != "" {
 		return parse("--run-id", runID)
 	}
-	if raw, err := os.ReadFile(filepath.Join(stateDir, runIDFile)); err == nil {
+	if raw, err := safefs.ReadFileNoFollow(stateDir, filepath.Join(stateDir, runIDFile)); err == nil {
 		if id := strings.TrimSpace(string(raw)); id != "" {
 			return parse(runIDFile, id)
 		}

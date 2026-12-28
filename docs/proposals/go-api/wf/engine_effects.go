@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // applyExternals applies the chosen edge's external effects in order: bind,
@@ -114,7 +115,7 @@ func (c *cycle) cutResult(rr RunResult, intent int64, idx int) (RunResult, bool)
 		name += "." + strconv.Itoa(idx)
 	}
 	p := filepath.Join(dir, "effects", name+".out")
-	if os.MkdirAll(filepath.Dir(p), 0o755) != nil || os.WriteFile(p, FullOutput(rr.Stdout, rr.Stderr), 0o644) != nil {
+	if safefs.WriteFileAtomic(dir, p, FullOutput(rr.Stdout, rr.Stderr), 0o644, 0o755, false) != nil {
 		return rr, false
 	}
 	rr.Output, rr.Stdout, rr.Stderr = p, out, errs

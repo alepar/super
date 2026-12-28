@@ -59,11 +59,15 @@ type UnitUsageSnapshot struct {
 	Partial            bool                  `json:"partial,omitempty"`
 	ForkCacheStatus    ForkCacheStatus       `json:"forkCacheStatus,omitempty"`
 	ForkParentContext  int64                 `json:"forkParentContext,omitempty"`
+	ForkParentSession  string                `json:"forkParentSession,omitempty"`
+	ForkParentUnit     string                `json:"forkParentUnit,omitempty"`
+	StartedAt          string                `json:"startedAt,omitempty"`
 	Init               *harness.InitSnapshot `json:"init,omitempty"`
 	LaunchID           string                `json:"launchId,omitempty"`
 	LaunchIDs          []string              `json:"launchIds,omitempty"`
 	MCPCallCount       int                   `json:"mcpCallCount,omitempty"`
 	MCPTimeoutCount    int                   `json:"mcpTimeoutCount,omitempty"`
+	MCPCancelCount     int                   `json:"mcpCancelCount,omitempty"`
 	MCPWaitMS          int64                 `json:"mcpWaitMs,omitempty"`
 }
 
@@ -104,14 +108,19 @@ type UnitUsageRow struct {
 	FirstTurnInputTokens      int64             `json:"firstTurnInputTokens,omitempty"`
 	FirstTurnCacheReadTokens  int64             `json:"firstTurnCacheReadTokens,omitempty"`
 	FirstTurnCacheWriteTokens int64             `json:"firstTurnCacheWriteTokens,omitempty"`
+	CacheComparedTurns        int               `json:"cacheComparedTurns,omitempty"`
 	CacheDropCount            int               `json:"cacheDropCount,omitempty"`
+	CacheDropToParentCount    int               `json:"cacheDropToParentCount,omitempty"`
 	CacheDropLostTokens       int64             `json:"cacheDropLostTokens,omitempty"`
 	ForkCacheStatus           ForkCacheStatus   `json:"forkCacheStatus,omitempty"`
 	ForkParentContext         int64             `json:"forkParentContext,omitempty"`
+	ForkParentSession         string            `json:"forkParentSession,omitempty"`
+	ForkParentUnit            string            `json:"forkParentUnit,omitempty"`
 	CostUSD                   float64           `json:"costUSD"`
 	CostReported              bool              `json:"costReported"`
 	Partial                   bool              `json:"partial,omitempty"`
 	UsageUnavailable          bool              `json:"usageUnavailable,omitempty"`
+	StartedAt                 string            `json:"startedAt,omitempty"`
 	EndedAt                   string            `json:"endedAt,omitempty"`
 	LaunchID                  string            `json:"launchId,omitempty"`
 	LaunchIDs                 []string          `json:"launchIds,omitempty"`
@@ -119,45 +128,88 @@ type UnitUsageRow struct {
 	Tags                      map[string]string `json:"tags,omitempty"`
 	MCPCallCount              int               `json:"mcpCallCount,omitempty"`
 	MCPTimeoutCount           int               `json:"mcpTimeoutCount,omitempty"`
+	MCPCancelCount            int               `json:"mcpCancelCount,omitempty"`
 	MCPWaitMS                 int64             `json:"mcpWaitMs,omitempty"`
 }
 
 // LabelUsage holds inclusive token and reported cost totals for one usage label
 // (or the deduped TOTAL row when IsTotal is true).
 type LabelUsage struct {
-	Label               string  `json:"label"`
-	IsTotal             bool    `json:"isTotal,omitempty"`
-	UnitCount           int     `json:"unitCount"`
-	ReportedCostUnits   int     `json:"reportedCostUnits"`
-	UnreportedCostUnits int     `json:"unreportedCostUnits"`
-	UnknownUsageUnits   int     `json:"unknownUsageUnits,omitempty"`
-	PartialUnits        int     `json:"partialUnits,omitempty"`
-	InputTokens         int64   `json:"inputTokens"`
-	OutputTokens        int64   `json:"outputTokens"`
-	CacheReadTokens     int64   `json:"cacheReadTokens"`
-	CacheWriteTokens    int64   `json:"cacheWriteTokens"`
-	CacheWrite5mTokens  int64   `json:"cacheWrite5mTokens,omitempty"`
-	CacheWrite1hTokens  int64   `json:"cacheWrite1hTokens,omitempty"`
-	ReasoningTokens     int64   `json:"reasoningTokens,omitempty"`
-	TotalTokens         int64   `json:"totalTokens"`
-	CacheDropCount      int     `json:"cacheDropCount,omitempty"`
-	CacheDropLostTokens int64   `json:"cacheDropLostTokens,omitempty"`
-	CostUSD             float64 `json:"costUSD"`
-	CostReported        bool    `json:"costReported"`
+	Label                  string  `json:"label"`
+	IsTotal                bool    `json:"isTotal,omitempty"`
+	UnitCount              int     `json:"unitCount"`
+	ReportedCostUnits      int     `json:"reportedCostUnits"`
+	UnreportedCostUnits    int     `json:"unreportedCostUnits"`
+	UnknownUsageUnits      int     `json:"unknownUsageUnits,omitempty"`
+	PartialUnits           int     `json:"partialUnits,omitempty"`
+	InputTokens            int64   `json:"inputTokens"`
+	OutputTokens           int64   `json:"outputTokens"`
+	CacheReadTokens        int64   `json:"cacheReadTokens"`
+	CacheWriteTokens       int64   `json:"cacheWriteTokens"`
+	CacheWrite5mTokens     int64   `json:"cacheWrite5mTokens,omitempty"`
+	CacheWrite1hTokens     int64   `json:"cacheWrite1hTokens,omitempty"`
+	ReasoningTokens        int64   `json:"reasoningTokens,omitempty"`
+	TotalTokens            int64   `json:"totalTokens"`
+	CacheComparedTurns     int     `json:"cacheComparedTurns,omitempty"`
+	CacheDropCount         int     `json:"cacheDropCount,omitempty"`
+	CacheDropToParentCount int     `json:"cacheDropToParentCount,omitempty"`
+	CacheDropLostTokens    int64   `json:"cacheDropLostTokens,omitempty"`
+	CostUSD                float64 `json:"costUSD"`
+	CostReported           bool    `json:"costReported"`
+	MCPCallCount           int     `json:"mcpCallCount,omitempty"`
+	MCPTimeoutCount        int     `json:"mcpTimeoutCount,omitempty"`
+	MCPCancelCount         int     `json:"mcpCancelCount,omitempty"`
+	MCPWaitMS              int64   `json:"mcpWaitMs,omitempty"`
+}
+
+// ForkParentUsage aggregates forked child counts, peak concurrency, and
+// mid-session prompt-cache reset telemetry per parent session.
+type ForkParentUsage struct {
+	ParentSession          string  `json:"parentSession"`
+	ParentUnit             string  `json:"parentUnit,omitempty"`
+	ParentState            string  `json:"parentState,omitempty"`
+	Harness                string  `json:"harness,omitempty"`
+	Model                  string  `json:"model,omitempty"`
+	ForkCount              int     `json:"forkCount"`
+	PeakConcurrentForks    int     `json:"peakConcurrentForks"`
+	CacheComparedTurns     int     `json:"cacheComparedTurns"`
+	CacheDropCount         int     `json:"cacheDropCount"`
+	CacheDropToParentCount int     `json:"cacheDropToParentCount,omitempty"`
+	CacheDropLostTokens    int64   `json:"cacheDropLostTokens"`
+	ResetRate              float64 `json:"resetRate"`
+}
+
+// CacheResetWarning reports a fork parent or run total whose mid-session
+// prompt-cache reset rate reached at least 5% across at least 10 compared turns.
+type CacheResetWarning struct {
+	Scope                  string  `json:"scope"` // "run" | "fork_parent"
+	ParentSession          string  `json:"parentSession,omitempty"`
+	ParentUnit             string  `json:"parentUnit,omitempty"`
+	Harness                string  `json:"harness,omitempty"`
+	Model                  string  `json:"model,omitempty"`
+	ForkCount              int     `json:"forkCount,omitempty"`
+	PeakConcurrentForks    int     `json:"peakConcurrentForks,omitempty"`
+	CacheDropCount         int     `json:"cacheDropCount"`
+	CacheComparedTurns     int     `json:"cacheComparedTurns"`
+	CacheDropToParentCount int     `json:"cacheDropToParentCount,omitempty"`
+	CacheDropLostTokens    int64   `json:"cacheDropLostTokens"`
+	ResetRate              float64 `json:"resetRate"`
 }
 
 // UsageReport is the immutable usage summary of a workflow run.
 type UsageReport struct {
-	Run                RunID              `json:"run"`
-	Phase              string             `json:"phase"`
-	ByLabel            []LabelUsage       `json:"byLabel"`
-	Total              LabelUsage         `json:"total"`
-	Units              []UnitUsageRow     `json:"units"`
-	CoordinatorPartial bool               `json:"coordinatorPartial,omitempty"`
-	ForkCacheWarnings  []ForkCacheWarning `json:"forkCacheWarnings,omitempty"`
-	LabelRules         []LabelRule        `json:"labelRules,omitempty"`
-	ParentLink         *mcpgw.RunLink     `json:"parentLink,omitempty"`
-	Tags               map[string]string  `json:"tags,omitempty"`
+	Run                RunID               `json:"run"`
+	Phase              string              `json:"phase"`
+	ByLabel            []LabelUsage        `json:"byLabel"`
+	Total              LabelUsage          `json:"total"`
+	Units              []UnitUsageRow      `json:"units"`
+	ByForkParent       []ForkParentUsage   `json:"byForkParent,omitempty"`
+	CoordinatorPartial bool                `json:"coordinatorPartial,omitempty"`
+	ForkCacheWarnings  []ForkCacheWarning  `json:"forkCacheWarnings,omitempty"`
+	CacheResetWarnings []CacheResetWarning `json:"cacheResetWarnings,omitempty"`
+	LabelRules         []LabelRule         `json:"labelRules,omitempty"`
+	ParentLink         *mcpgw.RunLink      `json:"parentLink,omitempty"`
+	Tags               map[string]string   `json:"tags,omitempty"`
 }
 
 // canonicalLabels returns a sorted, deduplicated copy of labels, or nil when

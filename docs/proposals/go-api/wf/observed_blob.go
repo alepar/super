@@ -8,9 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // Observed blobs (sw-ta9r).
@@ -72,29 +73,16 @@ func writeObservedBlob(runDir string, value []byte) (ObservedBlob, error) {
 	h := sha256.Sum256(value)
 	b := ObservedBlob{SHA256: hex.EncodeToString(h[:]), Size: len(value)}
 	p := ObservedBlobPath(runDir, b.SHA256)
-	if _, err := os.Stat(p); err == nil {
-		return b, nil
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return b, fmt.Errorf("%w %s: %w", ErrObservedBlob, b.SHA256, err)
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(p), ".tmp-")
+	dir, base, err := safefs.OpenParent(runDir, p, true, 0o755)
 	if err != nil {
 		return b, fmt.Errorf("%w %s: %w", ErrObservedBlob, b.SHA256, err)
 	}
-	_, werr := tmp.Write(value)
-	if serr := tmp.Sync(); werr == nil {
-		werr = serr
+	defer dir.Close()
+	if size, _, ok, err := dir.LstatRegular(base); err == nil && ok && size == int64(len(value)) {
+		return b, nil
 	}
-	if cerr := tmp.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr == nil {
-		werr = os.Rename(tmp.Name(), p)
-	}
-	if werr != nil {
-		_ = os.Remove(tmp.Name())
-		return b, fmt.Errorf("%w %s: %w", ErrObservedBlob, b.SHA256, werr)
+	if err := dir.WriteFileAtomic(base, value, 0o644, true); err != nil {
+		return b, fmt.Errorf("%w %s: %w", ErrObservedBlob, b.SHA256, err)
 	}
 	return b, nil
 }
@@ -109,8 +97,8 @@ func readObservedBlob(runDir string, b ObservedBlob) (json.RawMessage, error) {
 		return nil, fmt.Errorf("%w %s: no run directory to read it from", ErrObservedBlob, b.SHA256)
 	}
 	p := ObservedBlobPath(runDir, b.SHA256)
-	data, err := os.ReadFile(p)
-	if errors.Is(err, fs.ErrNotExist) {
+	data, err := safefs.ReadFileNoFollow(runDir, p)
+	if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnsafePath) {
 		return nil, fmt.Errorf("%w %s is absent: %s", ErrObservedBlob, b.SHA256, p)
 	}
 	if err != nil {

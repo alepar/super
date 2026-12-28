@@ -174,6 +174,7 @@ type CoordinatorSpec struct {
 	SpawnSession               func(claim string) string
 	StartLog                   func(errLog string) string
 	CheckBrief                 func(brief string) error
+	ShellWorkdirAdvice         func(workspace string) string // nil uses default workdir/cwd line; "" omits it
 	StopHook                   *StopHookSpec
 	SpawnPreflight             func(ctx SpawnPreflightContext) (why, fix string)
 }
@@ -502,6 +503,7 @@ func (claude) Coordinator() CoordinatorSpec {
 	return CoordinatorSpec{
 		ChildrenDieWithCoordinator: true,
 		DefaultPeerHarness:         "codex",
+		ShellWorkdirAdvice:         func(string) string { return "" },
 		StopHook: &StopHookSpec{
 			ConfigDir:    ".claude",
 			ConfigFile:   "settings.local.json",

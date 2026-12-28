@@ -26,12 +26,24 @@ func RenderUsage(rep UsageReport) string {
 			}
 		}
 	}
+	showMCP := rep.Total.MCPCallCount > 0
+	if !showMCP {
+		for _, r := range rows {
+			if r.MCPCallCount > 0 {
+				showMCP = true
+				break
+			}
+		}
+	}
 
 	headers := []string{"LABEL", "UNITS", "INPUT", "OUTPUT", "CACHE READ", "CACHE WRITE"}
 	if showReasoning {
 		headers = append(headers, "REASONING")
 	}
 	headers = append(headers, "COST")
+	if showMCP {
+		headers = append(headers, "MCP CALLS", "MCP TIMEOUTS", "MCP WAIT")
+	}
 
 	formatCells := func(r LabelUsage, fallbackLabel string) []string {
 		cells := make([]string, 0, len(headers))
@@ -47,6 +59,13 @@ func RenderUsage(rep UsageReport) string {
 			cells = append(cells, formatUsageTokens(r, r.ReasoningTokens))
 		}
 		cells = append(cells, formatUsageCost(r))
+		if showMCP {
+			cells = append(cells,
+				formatGroupedInt(int64(r.MCPCallCount)),
+				formatGroupedInt(int64(r.MCPTimeoutCount)),
+				formatUsageMCPWait(r.MCPWaitMS),
+			)
+		}
 		return cells
 	}
 
@@ -153,8 +172,53 @@ func RenderUsage(rep UsageReport) string {
 				dropUnits++
 			}
 		}
-		fmt.Fprintf(&b, "Warning: %d mid-session cache drop(s) across %d unit(s) (%s cached tokens lost)\n",
-			rep.Total.CacheDropCount, max(1, dropUnits), formatGroupedInt(rep.Total.CacheDropLostTokens))
+		if rep.Total.CacheComparedTurns > 0 {
+			pct := float64(rep.Total.CacheDropCount) * 100 / float64(rep.Total.CacheComparedTurns)
+			fmt.Fprintf(&b, "Mid-session cache resets: %s/%s requests (%.1f%%",
+				formatGroupedInt(int64(rep.Total.CacheDropCount)),
+				formatGroupedInt(int64(rep.Total.CacheComparedTurns)),
+				pct)
+			if rep.Total.CacheDropToParentCount > 0 {
+				fmt.Fprintf(&b, ", %s to parent prefix", formatGroupedInt(int64(rep.Total.CacheDropToParentCount)))
+			}
+			fmt.Fprintf(&b, ", %s fresh tokens re-read) across %d unit(s)\n",
+				formatGroupedInt(rep.Total.CacheDropLostTokens), max(1, dropUnits))
+		} else {
+			fmt.Fprintf(&b, "Mid-session cache resets: %s requests (%s fresh tokens re-read) across %d unit(s)\n",
+				formatGroupedInt(int64(rep.Total.CacheDropCount)),
+				formatGroupedInt(rep.Total.CacheDropLostTokens),
+				max(1, dropUnits))
+		}
+	}
+	showForkParents := false
+	for _, p := range rep.ByForkParent {
+		if p.CacheComparedTurns > 0 || p.CacheDropCount > 0 {
+			showForkParents = true
+			break
+		}
+	}
+	if showForkParents {
+		b.WriteString("Fork parents:\n")
+		for _, p := range rep.ByForkParent {
+			b.WriteString("  ")
+			b.WriteString(shortSessionLabel(p.ParentUnit, p.ParentSession))
+			fmt.Fprintf(&b, ": %d fork(s), peak %d concurrent", p.ForkCount, p.PeakConcurrentForks)
+			if p.CacheComparedTurns > 0 {
+				pct := float64(p.CacheDropCount) * 100 / float64(p.CacheComparedTurns)
+				fmt.Fprintf(&b, ", resets %s/%s (%.1f%%",
+					formatGroupedInt(int64(p.CacheDropCount)),
+					formatGroupedInt(int64(p.CacheComparedTurns)),
+					pct)
+				if p.CacheDropToParentCount > 0 {
+					fmt.Fprintf(&b, ", %s to parent prefix", formatGroupedInt(int64(p.CacheDropToParentCount)))
+				}
+				if p.CacheDropCount > 0 {
+					fmt.Fprintf(&b, ", %s fresh tokens re-read", formatGroupedInt(p.CacheDropLostTokens))
+				}
+				b.WriteByte(')')
+			}
+			b.WriteByte('\n')
+		}
 	}
 	if rep.Total.CacheWrite5mTokens > 0 || rep.Total.CacheWrite1hTokens > 0 {
 		fmt.Fprintf(&b, "Cache write TTL: 5m %s, 1h %s\n",
@@ -174,12 +238,24 @@ func RenderUsage(rep UsageReport) string {
 		fmt.Fprintf(&b, "Fork cache parity: %d/%d hit on turn 1\n", forkHit, forkEval)
 	}
 	writeForkCacheMissWarnings(&b, rep.ForkCacheWarnings)
+	writeCacheResetWarnings(&b, rep.CacheResetWarnings)
 	if len(rep.LabelRules) > 0 {
 		b.WriteString("Label routing (priority order): ")
 		b.WriteString(labelRoutesText(rep.LabelRules))
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+func shortSessionLabel(parentUnit, parentSession string) string {
+	short := parentSession
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	if parentUnit != "" && short != "" {
+		return parentUnit + " (" + short + ")"
+	}
+	return cmp.Or(parentUnit, short)
 }
 
 func writeForkCacheMissWarnings(b *strings.Builder, list []ForkCacheWarning) {
@@ -191,6 +267,38 @@ func writeForkCacheMissWarnings(b *strings.Builder, list []ForkCacheWarning) {
 		}
 		fmt.Fprintf(b, "Warning: fork cache miss on %s (%s): turn-1 cache_read %s < parent_context/2 (%s)\n",
 			who, target, formatGroupedInt(w.FirstTurnCacheRead), formatGroupedInt(w.ParentContext/2))
+	}
+}
+
+func writeCacheResetWarnings(b *strings.Builder, list []CacheResetWarning) {
+	for _, w := range list {
+		pct := w.ResetRate * 100
+		if pct == 0 && w.CacheComparedTurns > 0 {
+			pct = float64(w.CacheDropCount) * 100 / float64(w.CacheComparedTurns)
+		}
+		switch w.Scope {
+		case "fork_parent":
+			who := shortSessionLabel(w.ParentUnit, w.ParentSession)
+			fmt.Fprintf(b, "Warning: mid-session cache resets on fork parent %s: %s/%s requests (%.1f%%",
+				who,
+				formatGroupedInt(int64(w.CacheDropCount)),
+				formatGroupedInt(int64(w.CacheComparedTurns)),
+				pct)
+			if w.CacheDropToParentCount > 0 {
+				fmt.Fprintf(b, ", %s to parent prefix", formatGroupedInt(int64(w.CacheDropToParentCount)))
+			}
+			fmt.Fprintf(b, ", %s fresh tokens re-read) across %d fork(s) (peak %d concurrent)\n",
+				formatGroupedInt(w.CacheDropLostTokens), w.ForkCount, w.PeakConcurrentForks)
+		default:
+			fmt.Fprintf(b, "Warning: mid-session cache resets across run: %s/%s requests (%.1f%%",
+				formatGroupedInt(int64(w.CacheDropCount)),
+				formatGroupedInt(int64(w.CacheComparedTurns)),
+				pct)
+			if w.CacheDropToParentCount > 0 {
+				fmt.Fprintf(b, ", %s to parent prefix", formatGroupedInt(int64(w.CacheDropToParentCount)))
+			}
+			fmt.Fprintf(b, ", %s fresh tokens re-read)\n", formatGroupedInt(w.CacheDropLostTokens))
+		}
 	}
 }
 
@@ -212,6 +320,21 @@ func formatUsageCost(row LabelUsage) string {
 		return fmt.Sprintf("$%.4f", row.CostUSD)
 	}
 	return fmt.Sprintf("$%.2f", row.CostUSD)
+}
+
+func formatUsageMCPWait(waitMS int64) string {
+	if waitMS <= 0 {
+		return "0ms"
+	}
+	if waitMS < 1000 {
+		return fmt.Sprintf("%dms", waitMS)
+	}
+	if waitMS < 60_000 {
+		return fmt.Sprintf("%.1fs", float64(waitMS)/1000)
+	}
+	mins := waitMS / 60_000
+	remS := float64(waitMS%60_000) / 1000
+	return fmt.Sprintf("%dm%.1fs", mins, remS)
 }
 
 func formatGroupedInt(n int64) string {

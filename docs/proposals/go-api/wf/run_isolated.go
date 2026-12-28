@@ -25,31 +25,42 @@ var ErrIsolatedPaused = errors.New("isolated workflow run paused")
 // IsolatedRunConfig configures a programmatic isolated sub-run executed via
 // RunIsolated.
 type IsolatedRunConfig struct {
-	Def                   *Def
-	Registration          *Registration
-	Workspace             string
-	StateRoot             string
-	ParentStateRoot       string
-	Params                map[string]string
-	Options               any
-	Adapters              *Adapters
-	Headless              *HeadlessConfig
-	HeadlessProcess       HeadlessProcess
-	Environ               []string
-	Binary                string
-	NamedBinary           bool
-	VerbLine              func(run RunID, verb string, args ...string) string
-	Poll                  time.Duration
-	ParentLink            *mcpgw.RunLink
-	Tags                  map[string]string
-	ResolverFactory       mcpgw.ResolverFactory
-	RequireGateway        bool
-	GatewayBinding        json.RawMessage
-	GatewayDrainTimeout   time.Duration
-	GatewayToolTimeout    time.Duration
-	GatewayStartupTimeout time.Duration
-	OnPause               func(ctx context.Context, pauses []DrivePause) error
-	Out                   io.Writer
+	Def                           *Def
+	Registration                  *Registration
+	Workspace                     string
+	StateRoot                     string
+	ParentStateRoot               string
+	Params                        map[string]string
+	Options                       any
+	Budget                        *RunBudget
+	ResumeRunID                   RunID
+	ResumeStopped                 bool
+	Adapters                      *Adapters
+	Headless                      *HeadlessConfig
+	HeadlessProcess               HeadlessProcess
+	Environ                       []string
+	Binary                        string
+	NamedBinary                   bool
+	VerbLine                      func(run RunID, verb string, args ...string) string
+	Poll                          time.Duration
+	ParentLink                    *mcpgw.RunLink
+	Tags                          map[string]string
+	ResolverFactory               mcpgw.ResolverFactory
+	RequireGateway                bool
+	GatewayBinding                json.RawMessage
+	GatewayOmitBindingFromJournal bool
+	GatewayDrainTimeout           time.Duration
+	GatewayToolTimeout            time.Duration
+	GatewayStartupTimeout         time.Duration
+	GatewayServerTimeoutMargin    time.Duration
+	GatewayReceiptsDir            string
+	GatewayInventoryProofMode     os.FileMode
+	GatewayReceiptRedaction       mcpgw.ReceiptRedaction
+	GatewayTokenEnvVar            string
+	GatewayLaunchConfigDir        string
+	GatewayLaunchConfigPrefix     string
+	OnPause                       func(ctx context.Context, pauses []DrivePause) error
+	Out                           io.Writer
 }
 
 // IsolatedRunResult holds the terminal outcome, decoded terminal value, and
@@ -110,8 +121,13 @@ func canonicalPathForContainment(p string) (string, error) {
 	}
 }
 
-func scrubbedIsolatedEnviron(base []string) []string {
-	drop := append(harness.HeadlessScrub(), MCPGatewayControlVar, MCPGatewayLaunchTokenVar, "SUPER_WF_STATE_DIR")
+func scrubbedIsolatedEnviron(base []string, extraDrop ...string) []string {
+	drop := append(harness.HeadlessScrub(), MCPGatewayControlVar, MCPGatewayLaunchTokenVar, MCPGatewayReceiptsDirVar, "SUPER_WF_STATE_DIR")
+	for _, k := range extraDrop {
+		if k != "" {
+			drop = append(drop, k)
+		}
+	}
 	return harness.ScrubbedEnv(base, drop)
 }
 
@@ -189,7 +205,7 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 		return res, err
 	}
 
-	cleanEnv := scrubbedIsolatedEnviron(baseEnv)
+	cleanEnv := scrubbedIsolatedEnviron(baseEnv, cfg.GatewayTokenEnvVar)
 
 	params := maps.Clone(cfg.Params)
 	if params == nil {
@@ -219,10 +235,27 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 		options = cfg.Registration.DefaultOptions
 	}
 	var budget RunBudget
-	if cfg.Registration != nil && cfg.Registration.Budget != nil {
+	if cfg.Budget != nil {
+		budget = *cfg.Budget
+	} else if cfg.Registration != nil && cfg.Registration.Budget != nil {
 		budget = DefaultBudget(def, cfg.Registration.Budget, options)
 	}
 	pagedPrompts := cfg.Registration != nil && cfg.Registration.PagedPrompts
+
+	toolTimeout := cfg.GatewayToolTimeout
+	startupTimeout := cfg.GatewayStartupTimeout
+	serverMargin := cfg.GatewayServerTimeoutMargin
+	if cfg.Registration != nil {
+		if toolTimeout == 0 {
+			toolTimeout = cfg.Registration.GatewayToolTimeout
+		}
+		if startupTimeout == 0 {
+			startupTimeout = cfg.Registration.GatewayStartupTimeout
+		}
+		if serverMargin == 0 {
+			serverMargin = cfg.Registration.GatewayServerTimeoutMargin
+		}
+	}
 
 	bin := cfg.Binary
 	if bin == "" {
@@ -236,13 +269,35 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 		adapters = NewAdapters()
 	}
 
+	var absReceiptsDir string
+	if cfg.GatewayReceiptsDir != "" {
+		absReceiptsDir, err = filepath.Abs(cfg.GatewayReceiptsDir)
+		if err != nil {
+			return res, err
+		}
+		if err := checkGatewayReceiptsDir(absReceiptsDir, absStateRoot); err != nil {
+			return res, err
+		}
+	}
+
 	var gwRunCfg *MCPGatewayRunConfig
 	if cfg.ResolverFactory != nil || cfg.RequireGateway {
 		gwRunCfg = &MCPGatewayRunConfig{
-			Required:       cfg.RequireGateway,
-			Binding:        slices.Clone(cfg.GatewayBinding),
-			ToolTimeout:    cfg.GatewayToolTimeout,
-			StartupTimeout: cfg.GatewayStartupTimeout,
+			Required:               cfg.RequireGateway,
+			Binding:                slices.Clone(cfg.GatewayBinding),
+			OmitBindingFromJournal: cfg.GatewayOmitBindingFromJournal,
+			ToolTimeout:            toolTimeout,
+			StartupTimeout:         startupTimeout,
+			ServerTimeoutMargin:    serverMargin,
+			ReceiptsDir:            absReceiptsDir,
+			InventoryProofMode:     cfg.GatewayInventoryProofMode,
+			ReceiptRedaction:       cfg.GatewayReceiptRedaction,
+			TokenEnvVar:            cfg.GatewayTokenEnvVar,
+			LaunchConfigDir:        cfg.GatewayLaunchConfigDir,
+			LaunchConfigPrefix:     cfg.GatewayLaunchConfigPrefix,
+			inheritJournalPolicy:   cfg.ResumeRunID != "",
+			explicitRequiredSet:    cfg.RequireGateway,
+			explicitBindingSet:     !isNullOrWhitespaceBinding(cfg.GatewayBinding),
 		}
 	}
 
@@ -269,16 +324,17 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 	var runSeq int
 	newIsolatedEngine := func(includeCreateOpts bool) *Engine {
 		opts := EngineOptions{
-			Defs:             []*Def{def},
-			Workspace:        absWS,
-			StateRoot:        absStateRoot,
-			Binary:           bin,
-			RunDir:           runDirFn,
-			VerbLine:         verbLine,
-			ChildLive:        adapterChildLive,
-			HeadlessProcess:  cfg.HeadlessProcess,
-			MCPGatewayConfig: gwRunCfg,
-			env:              cleanEnvFn,
+			Defs:                  []*Def{def},
+			Workspace:             absWS,
+			StateRoot:             absStateRoot,
+			Binary:                bin,
+			RunDir:                runDirFn,
+			VerbLine:              verbLine,
+			ChildLive:             adapterChildLive,
+			HeadlessProcess:       cfg.HeadlessProcess,
+			MCPGatewayConfig:      gwRunCfg,
+			MCPGatewayReceiptsDir: absReceiptsDir,
+			env:                   cleanEnvFn,
 		}
 		if cfg.HeadlessProcess != nil {
 			opts.HeadlessCheck = func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
@@ -314,28 +370,96 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 		return NewEngine(FileJournal(absStateRoot), adapters, opts).(*Engine)
 	}
 
-	createEng := newIsolatedEngine(true)
-	runID, err := createEng.Run(def, params, options)
-	if err != nil {
-		return res, err
+	var runID RunID
+	if cfg.ResumeRunID != "" {
+		if err := validRunID(cfg.ResumeRunID); err != nil {
+			return res, fmt.Errorf("%w: RunIsolated invalid ResumeRunID %q: %v", ErrRejected, cfg.ResumeRunID, err)
+		}
+		if !journalExists(absStateRoot, cfg.ResumeRunID) {
+			return res, fmt.Errorf("%w: %s", ErrUnknownRun, cfg.ResumeRunID)
+		}
+		inspectEng := newIsolatedEngine(false)
+		started := inspectEng.peekRunStarted(cfg.ResumeRunID)
+		if started == nil {
+			return res, fmt.Errorf("%w: %s", ErrUnknownRun, cfg.ResumeRunID)
+		}
+		if started.Def != def.name {
+			return res, fmt.Errorf("%w: RunIsolated ResumeRunID %s belongs to definition %s, want %s", ErrUnknownDef, cfg.ResumeRunID, started.Def, def.name)
+		}
+		runID = cfg.ResumeRunID
+		res.RunID = runID
+		res.StateDir = absStateRoot
+		if cfg.ResumeStopped {
+			st, stErr := inspectEng.Status(runID)
+			if stErr != nil {
+				return res, stErr
+			}
+			if st.Stopped {
+				resumeEng := newIsolatedEngine(false)
+				if cfg.Budget != nil {
+					b := *cfg.Budget
+					resumeEng.opts.ResumeBudget = &BudgetChange{
+						Turns:  &b.Turns,
+						Tokens: &b.Tokens,
+						Wall:   &b.Wall,
+					}
+				}
+				if rerr := resumeEng.Resume(runID); rerr != nil {
+					if urep, uerr := inspectEng.Usage(runID); uerr == nil {
+						res.Usage = urep
+					}
+					return res, rerr
+				}
+			}
+		}
+	} else {
+		createEng := newIsolatedEngine(true)
+		var cerr error
+		runID, cerr = createEng.Run(def, params, options)
+		if cerr != nil {
+			return res, cerr
+		}
+		res.RunID = runID
+		res.StateDir = absStateRoot
 	}
-	res.RunID = runID
-	res.StateDir = absStateRoot
 
 	outWriter := cmp.Or(cfg.Out, io.Discard)
 	driver := &RunDriver{
-		Run:                   runID,
-		Coordinator:           Coordinator{Program: true},
-		Environ:               cleanEnv,
-		SingleShot:            headlessGroupVerified || cfg.HeadlessProcess != nil,
-		Out:                   outWriter,
-		Ctx:                   ctx,
-		ResolverFactory:       cfg.ResolverFactory,
-		RequireGateway:        cfg.RequireGateway,
-		GatewayBinding:        slices.Clone(cfg.GatewayBinding),
-		GatewayDrainTimeout:   cfg.GatewayDrainTimeout,
-		GatewayToolTimeout:    cfg.GatewayToolTimeout,
-		GatewayStartupTimeout: cfg.GatewayStartupTimeout,
+		Run:                           runID,
+		Coordinator:                   Coordinator{Program: true},
+		Environ:                       cleanEnv,
+		SingleShot:                    headlessGroupVerified || cfg.HeadlessProcess != nil,
+		Out:                           outWriter,
+		Ctx:                           ctx,
+		ResolverFactory:               cfg.ResolverFactory,
+		RequireGateway:                cfg.RequireGateway,
+		GatewayBinding:                slices.Clone(cfg.GatewayBinding),
+		GatewayOmitBindingFromJournal: cfg.GatewayOmitBindingFromJournal,
+		GatewayDrainTimeout:           cfg.GatewayDrainTimeout,
+		GatewayToolTimeout:            toolTimeout,
+		GatewayStartupTimeout:         startupTimeout,
+		GatewayServerTimeoutMargin:    serverMargin,
+		GatewayReceiptsDir:            absReceiptsDir,
+		GatewayInventoryProofMode:     cfg.GatewayInventoryProofMode,
+		GatewayReceiptRedaction:       cfg.GatewayReceiptRedaction,
+		GatewayTokenEnvVar:            cfg.GatewayTokenEnvVar,
+		GatewayLaunchConfigDir:        cfg.GatewayLaunchConfigDir,
+		GatewayLaunchConfigPrefix:     cfg.GatewayLaunchConfigPrefix,
+	}
+
+	populateIsolatedResult := func() {
+		if runID == "" {
+			return
+		}
+		readEng := newIsolatedEngine(false)
+		if urep, uerr := readEng.Usage(runID); uerr == nil {
+			res.Usage = urep
+		}
+		if res.Outcome == "" {
+			if st, stErr := readEng.Status(runID); stErr == nil {
+				res.Outcome = st.Outcome
+			}
+		}
 	}
 
 	drainTimeout := driver.effectiveDrainTimeout()
@@ -367,6 +491,7 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 		if err := ctx.Err(); err != nil {
 			closed = true
 			teardown("isolated run context cancelled")
+			populateIsolatedResult()
 			return res, err
 		}
 		stepEng := newIsolatedEngine(false)
@@ -375,9 +500,11 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 			closed = true
 			if ctx.Err() != nil {
 				teardown("isolated run context cancelled")
+				populateIsolatedResult()
 				return res, ctx.Err()
 			}
 			teardown("isolated run driver error")
+			populateIsolatedResult()
 			return res, serr
 		}
 
@@ -388,11 +515,13 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 			j := FileJournal(absStateRoot)
 			unlock, lerr := j.Lock(runID)
 			if lerr != nil {
+				populateIsolatedResult()
 				return res, lerr
 			}
 			records, rerr := j.Records(runID)
 			unlock()
 			if rerr != nil {
+				populateIsolatedResult()
 				return res, rerr
 			}
 			var ended *RunEndedData
@@ -400,6 +529,7 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 				if records[i].Kind == JournalRunEnded && records[i].Instance == "" {
 					var ed RunEndedData
 					if uerr := json.Unmarshal(records[i].Data, &ed); uerr != nil {
+						populateIsolatedResult()
 						return res, uerr
 					}
 					ended = &ed
@@ -411,6 +541,7 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 				res.Terminal = ended.Terminal
 				if len(ended.Result) > 0 {
 					if derr := DecodeRunValue(records, runDirFn(runID), ended.Result, &res.Value); derr != nil {
+						populateIsolatedResult()
 						return res, derr
 					}
 					res.HasValue = true
@@ -418,21 +549,20 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 			} else if st, stErr := stepEng.Status(runID); stErr == nil {
 				res.Outcome = st.Outcome
 			}
-			usageEng := newIsolatedEngine(false)
-			if urep, uerr := usageEng.Usage(runID); uerr == nil {
-				res.Usage = urep
-			}
+			populateIsolatedResult()
 			return res, nil
 
 		case DrivePaused:
 			if cfg.OnPause == nil {
 				closed = true
 				teardown("isolated run paused without OnPause handler")
+				populateIsolatedResult()
 				return res, ErrIsolatedPaused
 			}
 			if perr := cfg.OnPause(ctx, slices.Clone(driver.Paused)); perr != nil {
 				closed = true
 				teardown("isolated run aborted by OnPause")
+				populateIsolatedResult()
 				return res, perr
 			}
 			// Keep embedded Mode A listener alive and immediately step again.
@@ -446,6 +576,7 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 			t.Stop()
 			closed = true
 			teardown("isolated run context cancelled")
+			populateIsolatedResult()
 			return res, ctx.Err()
 		}
 	}

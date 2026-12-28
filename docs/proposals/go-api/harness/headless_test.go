@@ -1391,3 +1391,210 @@ func TestClaudeMCPServerNormalizationAndTimeoutEnv(t *testing.T) {
 		}
 	})
 }
+
+func TestParseHeadlessSeedSandboxAndTmpDirLaunch(t *testing.T) {
+	for _, valid := range []harness.HeadlessSandbox{harness.SandboxReadOnly, harness.SandboxInherit} {
+		got, err := harness.ParseHeadlessSeedSandbox(string(valid))
+		if err != nil || got != valid {
+			t.Errorf("ParseHeadlessSeedSandbox(%q) = (%q, %v), want (%q, nil)", valid, got, err, valid)
+		}
+	}
+	for _, invalid := range []string{"", "off", "workspace-write", "danger-full-access", "bogus"} {
+		if got, err := harness.ParseHeadlessSeedSandbox(invalid); err == nil {
+			t.Errorf("ParseHeadlessSeedSandbox(%q) = (%q, nil), want error", invalid, got)
+		}
+	}
+
+	cl := harness.HeadlessFor("claude")
+	cx := harness.HeadlessFor("codex")
+	ag := harness.HeadlessFor("agy")
+	if got := cl.Spec().Env.TmpDirSocketReserve; got != 35 {
+		t.Errorf("claude TmpDirSocketReserve = %d, want 35", got)
+	}
+	if got := cx.Spec().Env.TmpDirSocketReserve; got != 0 {
+		t.Errorf("codex TmpDirSocketReserve = %d, want 0", got)
+	}
+	if got := ag.Spec().Env.TmpDirSocketReserve; got != 0 {
+		t.Errorf("agy TmpDirSocketReserve = %d, want 0", got)
+	}
+
+	if fn := harness.For("claude").Coordinator().ShellWorkdirAdvice; fn == nil || fn("/ws") != "" {
+		t.Errorf("claude ShellWorkdirAdvice = %v, want non-nil returning empty string", fn != nil)
+	}
+	for _, h := range []string{"codex", "agy", "hermes", "pi", "opencode", "generic"} {
+		if fn := harness.For(h).Coordinator().ShellWorkdirAdvice; fn != nil {
+			t.Errorf("%s ShellWorkdirAdvice != nil, want nil (default advice)", h)
+		}
+	}
+
+	countAddDir := func(argv []string) []string {
+		var dirs []string
+		for i := 0; i+1 < len(argv); i++ {
+			if argv[i] == "--add-dir" {
+				dirs = append(dirs, argv[i+1])
+			}
+		}
+		return dirs
+	}
+
+	// Claude: adds --add-dir for TmpDir only when non-empty and outside StateDir.
+	for _, inStateTmp := range []string{"", "/s", "/s/tmp", "/s/sub/tmp"} {
+		plan, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			TmpDir:    inStateTmp,
+		})
+		if err != nil {
+			t.Fatalf("claude BuildLaunch(TmpDir=%q): %v", inStateTmp, err)
+		}
+		if dirs := countAddDir(plan.Argv); !slices.Equal(dirs, []string{"/s"}) {
+			t.Errorf("claude BuildLaunch(TmpDir=%q) --add-dir = %v, want [/s]", inStateTmp, dirs)
+		}
+	}
+	for _, outTmp := range []string{"/tmp/wf-short", "/s-sibling/tmp"} {
+		plan, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			TmpDir:    outTmp,
+		})
+		if err != nil {
+			t.Fatalf("claude BuildLaunch(TmpDir=%q): %v", outTmp, err)
+		}
+		if dirs := countAddDir(plan.Argv); !slices.Equal(dirs, []string{"/s", outTmp}) {
+			t.Errorf("claude BuildLaunch(TmpDir=%q) --add-dir = %v, want [/s %s]", outTmp, dirs, outTmp)
+		}
+	}
+
+	// Codex exec: adds --add-dir for TmpDir outside StateDir (and outside Workspace when writable) across fresh, fork, and resume.
+	execCtx := harness.LaunchContext{Env: []string{harness.CodexTransportVar + "=exec"}}
+	for _, mode := range []harness.LaunchMode{harness.LaunchFresh, harness.LaunchFork, harness.LaunchResume} {
+		parent := ""
+		if mode != harness.LaunchFresh {
+			parent = "thread-1"
+		}
+		wPlan, err := cx.BuildLaunch(execCtx, harness.HeadlessSpawn{
+			Mode:          mode,
+			ParentSession: parent,
+			Workspace:     "/w",
+			StateDir:      "/s",
+			TmpDir:        "/tmp/wf-short",
+			Writable:      true,
+			Sandbox:       harness.SandboxWorkspaceWrite,
+		})
+		if err != nil {
+			t.Fatalf("codex exec writable mode=%q: %v", mode, err)
+		}
+		if dirs := countAddDir(wPlan.Argv); !slices.Equal(dirs, []string{"/s", "/tmp/wf-short"}) {
+			t.Errorf("codex exec writable mode=%q --add-dir = %v, want [/s /tmp/wf-short]", mode, dirs)
+		}
+
+		roPlan, err := cx.BuildLaunch(execCtx, harness.HeadlessSpawn{
+			Mode:          mode,
+			ParentSession: parent,
+			Workspace:     "/w",
+			StateDir:      "/s",
+			TmpDir:        "/tmp/wf-short",
+			Writable:      false,
+			Sandbox:       harness.SandboxWorkspaceWrite,
+		})
+		if err != nil {
+			t.Fatalf("codex exec non-writable mode=%q: %v", mode, err)
+		}
+		if dirs := countAddDir(roPlan.Argv); !slices.Equal(dirs, []string{"/tmp/wf-short"}) {
+			t.Errorf("codex exec non-writable mode=%q --add-dir = %v, want [/tmp/wf-short]", mode, dirs)
+		}
+
+		inStatePlan, err := cx.BuildLaunch(execCtx, harness.HeadlessSpawn{
+			Mode:          mode,
+			ParentSession: parent,
+			Workspace:     "/w",
+			StateDir:      "/s",
+			TmpDir:        "/s/tmp",
+			Writable:      true,
+			Sandbox:       harness.SandboxWorkspaceWrite,
+		})
+		if err != nil {
+			t.Fatalf("codex exec in-state mode=%q: %v", mode, err)
+		}
+		if dirs := countAddDir(inStatePlan.Argv); !slices.Equal(dirs, []string{"/s"}) {
+			t.Errorf("codex exec in-state mode=%q --add-dir = %v, want [/s]", mode, dirs)
+		}
+	}
+
+	// Codex app-server: includes external TmpDir in WritableRoots under workspace-write.
+	appCtx := harness.LaunchContext{
+		Dir: t.TempDir(),
+		Env: []string{harness.CodexTransportVar + "=app-server", "CODEX_HOME=" + t.TempDir()},
+	}
+	appPlan, err := cx.BuildLaunch(appCtx, harness.HeadlessSpawn{
+		Workspace: "/w",
+		StateDir:  "/s",
+		TmpDir:    "/tmp/wf-short",
+		Writable:  true,
+		Sandbox:   harness.SandboxWorkspaceWrite,
+	})
+	if err != nil || appPlan.Driver == nil {
+		t.Fatalf("codex app-server BuildLaunch: %+v, %v", appPlan, err)
+	}
+	var appCfg struct {
+		SandboxPolicy struct {
+			WritableRoots []string `json:"writableRoots"`
+		} `json:"sandboxPolicy"`
+	}
+	if err := json.Unmarshal(appPlan.Driver.Config, &appCfg); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(appCfg.SandboxPolicy.WritableRoots, []string{"/w", "/s", "/tmp/wf-short"}) {
+		t.Errorf("app-server WritableRoots = %v, want [/w /s /tmp/wf-short]", appCfg.SandboxPolicy.WritableRoots)
+	}
+
+	// LaunchBridgeSeed: Claude and Codex exec (with and without ParentSession) include external TmpDir via --add-dir.
+	clSeedExt, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+		Mode:     harness.LaunchBridgeSeed,
+		StateDir: "/s",
+		TmpDir:   "/tmp/wf-short",
+	})
+	if err != nil {
+		t.Fatalf("claude LaunchBridgeSeed external TmpDir: %v", err)
+	}
+	if dirs := countAddDir(clSeedExt.Argv); !slices.Equal(dirs, []string{"/s", "/tmp/wf-short"}) {
+		t.Errorf("claude LaunchBridgeSeed external TmpDir --add-dir = %v, want [/s /tmp/wf-short]", dirs)
+	}
+	clSeedIn, err := cl.BuildLaunch(harness.LaunchContext{}, harness.HeadlessSpawn{
+		Mode:     harness.LaunchBridgeSeed,
+		StateDir: "/s",
+		TmpDir:   "/s/tmp",
+	})
+	if err != nil {
+		t.Fatalf("claude LaunchBridgeSeed in-state TmpDir: %v", err)
+	}
+	if dirs := countAddDir(clSeedIn.Argv); !slices.Equal(dirs, []string{"/s"}) {
+		t.Errorf("claude LaunchBridgeSeed in-state TmpDir --add-dir = %v, want [/s]", dirs)
+	}
+	for _, parent := range []string{"thread-seed-parent", ""} {
+		cxSeedExt, err := cx.BuildLaunch(execCtx, harness.HeadlessSpawn{
+			Mode:          harness.LaunchBridgeSeed,
+			ParentSession: parent,
+			StateDir:      "/s",
+			TmpDir:        "/tmp/wf-short",
+		})
+		if err != nil {
+			t.Fatalf("codex LaunchBridgeSeed(parent=%q) external TmpDir: %v", parent, err)
+		}
+		if dirs := countAddDir(cxSeedExt.Argv); !slices.Equal(dirs, []string{"/tmp/wf-short"}) {
+			t.Errorf("codex LaunchBridgeSeed(parent=%q) external TmpDir --add-dir = %v, want [/tmp/wf-short]", parent, dirs)
+		}
+		cxSeedIn, err := cx.BuildLaunch(execCtx, harness.HeadlessSpawn{
+			Mode:          harness.LaunchBridgeSeed,
+			ParentSession: parent,
+			StateDir:      "/s",
+			TmpDir:        "/s/tmp",
+		})
+		if err != nil {
+			t.Fatalf("codex LaunchBridgeSeed(parent=%q) in-state TmpDir: %v", parent, err)
+		}
+		if dirs := countAddDir(cxSeedIn.Argv); len(dirs) != 0 {
+			t.Errorf("codex LaunchBridgeSeed(parent=%q) in-state TmpDir --add-dir = %v, want []", parent, dirs)
+		}
+	}
+}

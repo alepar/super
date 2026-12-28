@@ -65,9 +65,8 @@ func TestMCPGatewayCrossFeatureSmoke(t *testing.T) {
 	resolver := &gwTestResolver{
 		servers: []mcpgw.Server{
 			{
-				Name:         "sub.wf",
-				Version:      "1.0.0",
-				ReadOnlySeed: true,
+				Name:    "sub.wf",
+				Version: "1.0.0",
 				Tools: []mcpgw.Tool{
 					{
 						Name:        "compute",

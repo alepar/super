@@ -844,3 +844,253 @@ func TestMCPTelemetryUnobservableStreamsAndAmbiguousDuplicates(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPTelemetryRedactedDigestsAndGatewayLost(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+
+	stateDir := t.TempDir()
+	privateReceiptsDir := t.TempDir()
+	const run wf.RunID = "r-redacted-and-lost"
+
+	outLost := filepath.Join(stateDir, "lost.stdout")
+	outClean := filepath.Join(stateDir, "clean.stdout")
+	stream := strings.Join([]string{
+		`{"type":"thread.started","thread_id":"t-red"}`,
+		`{"type":"item.completed","item":{"id":"it_1","type":"mcp_tool_call","server":"gw","tool":"search","arguments":{"query":"non-empty-arg"},"result":{"content":[{"type":"text","text":"found"}]},"error":null,"status":"completed"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(outLost, []byte(stream), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outClean, []byte(stream), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	inst1, _ := mcpgw.MintToken()
+	inst2, _ := mcpgw.MintToken()
+
+	j := wf.FileJournal(stateDir)
+	recs := []wf.JournalRecord{
+		{Seq: 1, Run: run, Kind: wf.JournalRunStarted, At: base, Data: mustTelJSON(t, wf.RunStartedData{Def: "mcp-telemetry-test", Version: 1})},
+		{Seq: 2, Run: run, Kind: wf.JournalHeadlessStarted, State: "mcpTelAskStep", Attempt: 1, At: base.Add(time.Second), Data: mustTelJSON(t, wf.HeadlessStartedData{
+			Name: "mcpTelAskStep#1", Harness: "codex", Pid: 41, Out: outLost, LaunchID: "L-lost", GatewayServers: []string{"gw"}, GatewayInstanceID: inst1,
+		})},
+		{Seq: 3, Run: run, Kind: wf.JournalSubmitted, State: "mcpTelAskStep", Attempt: 1, At: base.Add(10 * time.Second), Data: mustTelJSON(t, wf.SubmittedData{Token: "t1"})},
+		{Seq: 4, Run: run, Kind: wf.JournalHeadlessStarted, State: "mcpTelAskStep", Attempt: 2, At: base.Add(11 * time.Second), Data: mustTelJSON(t, wf.HeadlessStartedData{
+			Name: "mcpTelAskStep#2", Harness: "codex", Pid: 42, Out: outClean, LaunchID: "L-clean", GatewayServers: []string{"gw"}, GatewayInstanceID: inst2,
+		})},
+		{Seq: 5, Run: run, Kind: wf.JournalSubmitted, State: "mcpTelAskStep", Attempt: 2, At: base.Add(20 * time.Second), Data: mustTelJSON(t, wf.SubmittedData{Token: "t2"})},
+	}
+	unlock, err := j.Lock(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if err := j.Append(r); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+	}
+	unlock()
+
+	privLogPath := filepath.Join(privateReceiptsDir, string(run), "receipts.jsonl")
+	rlog, err := mcpgw.OpenReceiptLogAnchored(privateReceiptsDir, privLogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Redacted CallReceipts have ArgsDigest == "" and ReplyDigest == "" while stream had {"query":"non-empty-arg"}.
+	if err := rlog.AppendCall(mcpgw.CallReceipt{
+		CallID:      "C-lost",
+		RunID:       string(run),
+		LaunchID:    "L-lost",
+		Server:      "gw",
+		Tool:        "search",
+		ArgsDigest:  "",
+		ReplyDigest: "",
+		Status:      mcpgw.CallStatusOK,
+		StartedAt:   base.Add(2 * time.Second),
+		CompletedAt: base.Add(3 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-commit non-GC revocation marks L-lost as GatewayLost.
+	if err := rlog.AppendLaunchEvent(mcpgw.LaunchEventReceipt{
+		RunID:      string(run),
+		LaunchID:   "L-lost",
+		InstanceID: inst1,
+		Event:      "revoked",
+		Reason:     "control server closed",
+		At:         base.Add(5 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rlog.AppendCall(mcpgw.CallReceipt{
+		CallID:      "C-clean",
+		RunID:       string(run),
+		LaunchID:    "L-clean",
+		Server:      "gw",
+		Tool:        "search",
+		ArgsDigest:  "",
+		ReplyDigest: "",
+		Status:      mcpgw.CallStatusOK,
+		StartedAt:   base.Add(12 * time.Second),
+		CompletedAt: base.Add(13 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Normal post-settlement GC revocation ("unreferenced launch cleanup") must NOT mark L-clean as GatewayLost.
+	if err := rlog.AppendLaunchEvent(mcpgw.LaunchEventReceipt{
+		RunID:      string(run),
+		LaunchID:   "L-clean",
+		InstanceID: inst2,
+		Event:      "revoked",
+		Reason:     "unreferenced launch cleanup",
+		At:         base.Add(25 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rlog.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := wf.NewEngine(j, wf.NewAdapters(), wf.EngineOptions{
+		StateRoot:             stateDir,
+		MCPGatewayReceiptsDir: privateReceiptsDir,
+	}).(*wf.Engine)
+
+	rep, err := eng.MCPTelemetry(run)
+	if err != nil {
+		t.Fatalf("MCPTelemetry: %v", err)
+	}
+	if !rep.TelemetryComplete || !rep.GatewayLost || len(rep.Calls) != 2 {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+	if rep.Calls[0].DeliveryState != wf.DeliveryReceived || !rep.Calls[0].GatewayLost {
+		t.Fatalf("Calls[0] = %+v, want DeliveryReceived with GatewayLost=true", rep.Calls[0])
+	}
+	if rep.Calls[1].DeliveryState != wf.DeliveryReceived || rep.Calls[1].GatewayLost {
+		t.Fatalf("Calls[1] = %+v, want DeliveryReceived with GatewayLost=false", rep.Calls[1])
+	}
+	rendered := wf.RenderMCPTelemetry(rep)
+	if !strings.Contains(rendered, "Gateway lost: true") {
+		t.Fatalf("RenderMCPTelemetry missing 'Gateway lost: true':\n%s", rendered)
+	}
+}
+
+func TestMCPTelemetryRejectsSymlinkedStdoutAndSymlinkedRunDir(t *testing.T) {
+	base := time.Date(2026, 6, 15, 13, 0, 0, 0, time.UTC)
+	stateDir := t.TempDir()
+	journalDir := t.TempDir()
+	outsideDir := t.TempDir()
+	privateReceiptsDir := t.TempDir()
+	const run wf.RunID = "r-sym-telem"
+
+	// Plant a valid Claude stream OUTSIDE stateDir and symlink the launch's stdout inside stateDir to it.
+	outsideStream := filepath.Join(outsideDir, "outside.stdout")
+	stream := strings.Join([]string{
+		`{"type":"system","subtype":"init","session_id":"s1","mcp_servers":[{"name":"gw","status":"connected"}]}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"mcp__gw__search","input":{"q":"x"}}]}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok","is_error":false}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(outsideStream, []byte(stream), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logDir := filepath.Join(stateDir, "child-logs", string(run))
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symStdout := filepath.Join(logDir, "wf-c1.stdout")
+	if err := os.Symlink(outsideStream, symStdout); err != nil {
+		t.Fatal(err)
+	}
+
+	j := wf.FileJournal(journalDir)
+	recs := []wf.JournalRecord{
+		{Seq: 1, Run: run, Kind: wf.JournalRunStarted, At: base, Data: mustTelJSON(t, wf.RunStartedData{Def: "mcp-telemetry-test", Version: 1})},
+		{Seq: 2, Run: run, Kind: wf.JournalHeadlessStarted, Instance: "root", State: "mcpTelAskStep", Attempt: 1, At: base.Add(time.Second), Data: mustTelJSON(t, wf.HeadlessStartedData{
+			Name:           "mcpTelAskStep#1",
+			LaunchID:       "L-sym-out",
+			Pid:            501,
+			Harness:        "claude",
+			Out:            symStdout,
+			GatewayServers: []string{"gw"},
+		})},
+		{Seq: 3, Run: run, Kind: wf.JournalSubmitted, Instance: "root", State: "mcpTelAskStep", Attempt: 1, At: base.Add(5 * time.Second), Data: mustTelJSON(t, wf.SubmittedData{Token: "t1"})},
+	}
+	unlock, err := j.Lock(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if err := j.Append(r); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+	}
+	unlock()
+
+	rlogPath := filepath.Join(privateReceiptsDir, string(run), "receipts.jsonl")
+	rlog, err := mcpgw.OpenReceiptLogAnchored(privateReceiptsDir, rlogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rlog.AppendCall(mcpgw.CallReceipt{
+		CallID:      "C-sym-1",
+		RunID:       string(run),
+		LaunchID:    "L-sym-out",
+		Server:      "gw",
+		Tool:        "search",
+		Status:      mcpgw.CallStatusOK,
+		StartedAt:   base.Add(2 * time.Second),
+		CompletedAt: base.Add(3 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rlog.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	runDirFn := func(id wf.RunID) string { return filepath.Join(stateDir, "runs", string(id)) }
+	eng := wf.NewEngine(j, wf.NewAdapters(), wf.EngineOptions{
+		StateRoot:             stateDir,
+		RunDir:                runDirFn,
+		MCPGatewayReceiptsDir: privateReceiptsDir,
+	}).(*wf.Engine)
+
+	rep, err := eng.MCPTelemetry(run)
+	if err != nil {
+		t.Fatalf("MCPTelemetry(symlinked stdout): %v", err)
+	}
+	if rep.TelemetryComplete || len(rep.Calls) != 1 || rep.Calls[0].DeliveryState != wf.DeliveryUnobservable || !strings.Contains(rep.Calls[0].UnobservableReason, "unreadable") {
+		t.Fatalf("expected symlinked stdout to be rejected as unobservable, got %+v", rep)
+	}
+
+	// Replace <stateDir>/runs/<run> with a symlink to outsideDir and check legacy receipts + inventory proof rejection.
+	if err := os.MkdirAll(filepath.Join(stateDir, "runs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(outsideDir, "mcpgw"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideReceipts := filepath.Join(outsideDir, "mcpgw", "receipts.jsonl")
+	outsideLog, err := mcpgw.OpenReceiptLog(outsideReceipts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = outsideLog.Close()
+	if err := os.Symlink(outsideDir, filepath.Join(stateDir, "runs", string(run))); err != nil {
+		t.Fatal(err)
+	}
+
+	engLegacy := wf.NewEngine(j, wf.NewAdapters(), wf.EngineOptions{
+		StateRoot: stateDir,
+		RunDir:    runDirFn,
+	}).(*wf.Engine)
+	repLegacy, err := engLegacy.MCPTelemetry(run)
+	if err != nil {
+		t.Fatalf("MCPTelemetry(symlinked runDir): %v", err)
+	}
+	if repLegacy.TelemetryComplete || !slices.ContainsFunc(repLegacy.IncompleteReasons, func(s string) bool { return strings.Contains(s, "unsafe path") }) {
+		t.Fatalf("expected symlinked <stateRoot>/runs/<run> to be rejected with unsafe path, got %+v", repLegacy)
+	}
+}

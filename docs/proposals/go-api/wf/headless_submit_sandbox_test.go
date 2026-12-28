@@ -1,6 +1,7 @@
 package wf_test
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -687,4 +688,380 @@ EOF
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+type failingStartProc struct {
+	envCaptureProc
+}
+
+func (p *failingStartProc) Start(argv, env []string, dir, stdin, stdout, stderr, status string) (int, uint64, error) {
+	_, _, _ = p.envCaptureProc.Start(argv, env, dir, stdin, stdout, stderr, status)
+	return 0, 0, errors.New("simulated start failure")
+}
+
+func TestSpawnShortTmpDirFallbackOverrideAndCleanup(t *testing.T) {
+	bin := makeAllStubBins(t)
+	co := wf.Coordinator{Harness: "codex", Session: "c-short-tmp"}
+	claudeCo := wf.Coordinator{Harness: "claude", Session: "c-short-tmp"}
+
+	extractTmpDir := func(t *testing.T, env []string) (string, bool) {
+		t.Helper()
+		var vals []string
+		for _, kv := range env {
+			if after, ok := strings.CutPrefix(kv, "TMPDIR="); ok {
+				vals = append(vals, after)
+			}
+		}
+		if len(vals) == 0 {
+			return "", false
+		}
+		if len(vals) > 1 {
+			t.Fatalf("multiple TMPDIR entries in child env: %v", vals)
+		}
+		return vals[0], true
+	}
+
+	deepStateFor := func(t *testing.T, tag string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), tag, strings.Repeat("deep-state-segment-", 6))
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("deep StateRoot targeting Claude allocates short 0o700 TMPDIR and passes --add-dir", func(t *testing.T) {
+		state := deepStateFor(t, "cl-deep")
+		ws := t.TempDir()
+		d := buildHSSDef(t, "hss-cl-deep", false, wf.FamilyNamed("claude"), false)
+		proc := &envCaptureProc{}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-cl-deep",
+			StateRoot:       state,
+			Workspace:       ws,
+			Binary:          "/bin/wf",
+			Harness:         "codex",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("HandOutAs: %v", err)
+		}
+		environ := []string{"PATH=" + bin, "TMPDIR=/inherited/caller/tmp", "HOME=" + state}
+		if _, err := e.SpawnWith(run, ins[0].Claim, co, environ, wf.SpawnOptions{}); err != nil {
+			t.Fatalf("SpawnWith: %v", err)
+		}
+		gotTmp, ok := extractTmpDir(t, proc.envs[0])
+		if !ok {
+			t.Fatal("missing TMPDIR in child env")
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(gotTmp) })
+		maxBytes := 103 - 35
+		if runtime.GOOS == "linux" {
+			maxBytes = 107 - 35
+		}
+		if gotTmp == filepath.Join(state, "tmp") || len(gotTmp) > maxBytes {
+			t.Fatalf("Claude child TMPDIR = %q (%d bytes), want short fallback <= %d bytes", gotTmp, len(gotTmp), maxBytes)
+		}
+		st, err := os.Lstat(gotTmp)
+		if err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 {
+			t.Fatalf("Lstat(%q) = %v, %v; want real 0o700 dir", gotTmp, st, err)
+		}
+		argvStr := strings.Join(proc.argvs[0], " ")
+		if !strings.Contains(argvStr, "--add-dir "+state+" --add-dir "+gotTmp) {
+			t.Fatalf("Claude argv missing --add-dir for short TMPDIR:\n%s", argvStr)
+		}
+	})
+
+	t.Run("pre-start failure removes allocated short fallback TMPDIR immediately", func(t *testing.T) {
+		state := deepStateFor(t, "cl-fail")
+		ws := t.TempDir()
+		d := buildHSSDef(t, "hss-cl-fail", false, wf.FamilyNamed("claude"), false)
+		proc := &failingStartProc{}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-cl-fail",
+			StateRoot:       state,
+			Workspace:       ws,
+			Binary:          "/bin/wf",
+			Harness:         "codex",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("HandOutAs: %v", err)
+		}
+		environ := []string{"PATH=" + bin, "HOME=" + state}
+		if _, err := e.SpawnWith(run, ins[0].Claim, co, environ, wf.SpawnOptions{}); err == nil {
+			t.Fatal("expected SpawnWith start failure")
+		}
+		gotTmp, ok := extractTmpDir(t, proc.envs[0])
+		if !ok || gotTmp == "" {
+			t.Fatal("expected short fallback TMPDIR before start failed")
+		}
+		if _, statErr := os.Lstat(gotTmp); !os.IsNotExist(statErr) {
+			_ = os.RemoveAll(gotTmp)
+			t.Fatalf("short fallback TMPDIR %q leaked after failed start: %v", gotTmp, statErr)
+		}
+	})
+
+	t.Run("deep StateRoot targeting Codex continues using <StateRoot>/tmp", func(t *testing.T) {
+		state := deepStateFor(t, "cx-deep")
+		ws := t.TempDir()
+		d := buildHSSDef(t, "hss-cx-deep", false, wf.FamilyNamed("codex"), false)
+		proc := &envCaptureProc{}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-cx-deep",
+			StateRoot:       state,
+			Workspace:       ws,
+			Binary:          "/bin/wf",
+			Harness:         "claude",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins, err := e.HandOutAs(run, 1, claudeCo)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("HandOutAs: %v", err)
+		}
+		environ := []string{"PATH=" + bin, "SUPER_WF_CODEX_TRANSPORT=exec", "HOME=" + state}
+		if _, err := e.SpawnWith(run, ins[0].Claim, claudeCo, environ, wf.SpawnOptions{}); err != nil {
+			t.Fatalf("SpawnWith: %v", err)
+		}
+		gotTmp, ok := extractTmpDir(t, proc.envs[0])
+		if !ok || gotTmp != filepath.Join(state, "tmp") {
+			t.Fatalf("Codex child TMPDIR = %q, want %q", gotTmp, filepath.Join(state, "tmp"))
+		}
+	})
+
+	t.Run("TmpDir inherit preserves caller TMPDIR without creating <StateRoot>/tmp", func(t *testing.T) {
+		state := deepStateFor(t, "cl-inh")
+		ws := t.TempDir()
+		d := buildHSSDef(t, "hss-cl-inh", false, wf.FamilyNamed("claude"), false)
+		proc := &envCaptureProc{}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-cl-inh",
+			StateRoot:       state,
+			Workspace:       ws,
+			Binary:          "/bin/wf",
+			Harness:         "codex",
+			Headless:        &wf.HeadlessConfig{TmpDir: wf.HeadlessTmpDirInherit},
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("HandOutAs: %v", err)
+		}
+		const callerTmp = "/caller/ambient/tmp"
+		environ := []string{"PATH=" + bin, "TMPDIR=" + callerTmp, "HOME=" + state}
+		if _, err := e.SpawnWith(run, ins[0].Claim, co, environ, wf.SpawnOptions{}); err != nil {
+			t.Fatalf("SpawnWith: %v", err)
+		}
+		gotTmp, ok := extractTmpDir(t, proc.envs[0])
+		if !ok || gotTmp != callerTmp {
+			t.Fatalf("inherited TMPDIR = (%q, %v), want (%q, true)", gotTmp, ok, callerTmp)
+		}
+		if _, statErr := os.Lstat(filepath.Join(state, "tmp")); !os.IsNotExist(statErr) {
+			t.Fatalf("inherit unexpectedly created <state>/tmp: %v", statErr)
+		}
+	})
+
+	t.Run("explicit short TmpDir is passed to child and overly long explicit TmpDir is refused on Claude", func(t *testing.T) {
+		shortParent, err := os.MkdirTemp("/tmp", "wfe-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(shortParent) })
+		shortExplicit := filepath.Join(shortParent, "t")
+
+		state := deepStateFor(t, "cl-exp")
+		ws := t.TempDir()
+		d := buildHSSDef(t, "hss-cl-exp", false, wf.FamilyNamed("claude"), false)
+		proc := &envCaptureProc{}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-cl-exp",
+			StateRoot:       state,
+			Workspace:       ws,
+			Binary:          "/bin/wf",
+			Harness:         "codex",
+			Headless:        &wf.HeadlessConfig{TmpDir: shortExplicit},
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("HandOutAs: %v", err)
+		}
+		environ := []string{"PATH=" + bin, "HOME=" + state}
+		if _, err := e.SpawnWith(run, ins[0].Claim, co, environ, wf.SpawnOptions{}); err != nil {
+			t.Fatalf("SpawnWith(short explicit): %v", err)
+		}
+		gotTmp, ok := extractTmpDir(t, proc.envs[0])
+		if !ok || gotTmp != shortExplicit {
+			t.Fatalf("explicit TMPDIR = (%q, %v), want (%q, true)", gotTmp, ok, shortExplicit)
+		}
+		if !strings.Contains(strings.Join(proc.argvs[0], " "), "--add-dir "+shortExplicit) {
+			t.Fatalf("Claude argv missing --add-dir %s: %v", shortExplicit, proc.argvs[0])
+		}
+
+		// Overly long explicit TmpDir is refused with ErrRejected naming path, length, and limit.
+		longExplicit := filepath.Join(state, "explicit-over-socket-limit")
+		badState := deepStateFor(t, "cl-exp-bad")
+		badProc := &envCaptureProc{}
+		eBad := wf.NewEngine(wf.FileJournal(badState), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-cl-exp-bad",
+			StateRoot:       badState,
+			Workspace:       ws,
+			Binary:          "/bin/wf",
+			Harness:         "codex",
+			Headless:        &wf.HeadlessConfig{TmpDir: longExplicit},
+			HeadlessProcess: badProc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(badState, "runs", string(r)) },
+		}).(*wf.Engine)
+		badRun, err := eBad.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badIns, err := eBad.HandOutAs(badRun, 1, co)
+		if err != nil || len(badIns) != 1 {
+			t.Fatalf("HandOutAs(bad): %v", err)
+		}
+		_, err = eBad.SpawnWith(badRun, badIns[0].Claim, co, environ, wf.SpawnOptions{})
+		if !errors.Is(err, wf.ErrRejected) || !strings.Contains(err.Error(), longExplicit) {
+			t.Fatalf("SpawnWith(too-long explicit) = %v, want ErrRejected naming %s", err, longExplicit)
+		}
+		if badProc.starts != 0 {
+			t.Fatalf("badProc.starts = %d, want 0", badProc.starts)
+		}
+	})
+
+	t.Run("supervised short fallback TMPDIR is removed when Claude child exits", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("real osProcess supervisor liveness reads /proc on linux")
+		}
+		state := deepStateFor(t, "cl-sup")
+		ws := t.TempDir()
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		recordFile := filepath.Join(state, "observed-tmpdir.txt")
+		fakeClaude := filepath.Join(t.TempDir(), "fake-claude")
+		script := "#!/bin/sh\n" +
+			"set -eu\n" +
+			"if [ \"${1:-}\" = \"auth\" ] && [ \"${2:-}\" = \"status\" ]; then\n" +
+			"  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}\\n'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"cat >/dev/null\n" +
+			"probe=\"$(mktemp)\"\n" +
+			"rm -f \"$probe\"\n" +
+			"printf '%s\\n' \"${TMPDIR:-}\" > '" + recordFile + "'\n" +
+			"printf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-tmp\"}\\n'\n" +
+			"printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}\\n'\n"
+		if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		d := buildHSSDef(t, "hss-cl-sup", false, wf.FamilyNamed("claude"), false)
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:      []*wf.Def{d},
+			RunID:     "r-cl-sup",
+			StateRoot: state,
+			Workspace: ws,
+			Binary:    exe,
+			Harness:   "codex",
+			Headless: &wf.HeadlessConfig{
+				Bins:         map[string]string{"claude": fakeClaude},
+				SkipMCPCheck: true,
+			},
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("HandOutAs: %v", err)
+		}
+		sr, err := e.SpawnWith(run, ins[0].Claim, co, os.Environ(), wf.SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatalf("SpawnWith supervised Claude: %v", err)
+		}
+
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			rawStatus, rerr := os.ReadFile(sr.Status)
+			if rerr == nil && strings.Contains(string(rawStatus), `"Quiet":true`) {
+				break
+			}
+			if time.Now().After(deadline) {
+				errBytes, _ := os.ReadFile(sr.ErrLog)
+				t.Fatalf("timed out waiting for supervisor Quiet=true; status=%q stderr=%q", string(rawStatus), string(errBytes))
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+
+		observedBytes, err := os.ReadFile(recordFile)
+		if err != nil {
+			t.Fatalf("read observed TMPDIR: %v", err)
+		}
+		observedTmp := strings.TrimSpace(string(observedBytes))
+		if observedTmp == "" || len(observedTmp) > 107-35 {
+			t.Fatalf("observed supervised TMPDIR = %q (%d bytes), want non-empty <= 72 bytes", observedTmp, len(observedTmp))
+		}
+		if _, statErr := os.Lstat(observedTmp); !os.IsNotExist(statErr) {
+			_ = os.RemoveAll(observedTmp)
+			t.Fatalf("supervisor did not remove short fallback TMPDIR %q on quiet exit: %v", observedTmp, statErr)
+		}
+	})
 }

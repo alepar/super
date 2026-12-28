@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // Assets is the asset root an extra verb (MainConfig.Extra) runs shipped
@@ -156,7 +158,7 @@ func (cfg MainConfig) assetsDef(name string) (*Def, error) {
 // is an error, as it is for the driving verbs; so is any discovery error but
 // a missing pointer or runs directory.
 func selectRun(stateDir string) (RunID, error) {
-	raw, err := os.ReadFile(filepath.Join(stateDir, runIDFile))
+	raw, err := safefs.ReadFileNoFollow(stateDir, filepath.Join(stateDir, runIDFile))
 	switch {
 	case err == nil:
 		if id := strings.TrimSpace(string(raw)); id != "" {

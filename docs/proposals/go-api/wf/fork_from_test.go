@@ -3143,14 +3143,14 @@ func TestCodexMultiCallRolloutEnrichmentForkParity(t *testing.T) {
 			}
 		case idx == 5:
 			// Wave 2 multi-call child: rollout also contains an extra future call (with a huge 32k cache drop!)
-			// beyond completed stdout (54913+73000, 36000+62500, 420+260) -> must bound to Call 2 (0 drops),
+			// beyond completed stdout (54913+73000, 36000+62900, 420+260) -> must bound to Call 2 (0 drops),
 			// and keep running across Done to verify pre-drain == post-drain Usage()!
 			writeSyntheticCodexRollout(t, childCodexHome, "tid-mc-w2", "gpt-6.2-astra", [3]int64{54913, 36000, 420}, [][3]int64{
 				{34000, 29000, 120},
-				{39000, 33500, 140},
+				{39000, 33900, 140},
 				{45000, 1000, 90},
 			})
-			_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-mc-w2", 54913+73000, 36000+62500, 420+260)), 0o600)
+			_ = os.WriteFile(out, []byte(codexMultiCallToolStream("tid-mc-w2", 54913+73000, 36000+62900, 420+260)), 0o600)
 			proc.mu.Lock()
 			w2Pid = pid
 			proc.states[pid] = wf.HeadlessRunning
@@ -3245,7 +3245,7 @@ func TestCodexMultiCallRolloutEnrichmentForkParity(t *testing.T) {
 	hitRow := byUnit["ffWave1/hit/ffReview#1"]
 	if hitRow.ForkCacheStatus != wf.ForkCacheHit || hitRow.ForkParentContext != 30913 ||
 		hitRow.FirstTurnInputTokens != 5189 || hitRow.FirstTurnCacheReadTokens != 30720 ||
-		hitRow.CacheDropCount != 1 || hitRow.CacheDropLostTokens != 10720 {
+		hitRow.CacheComparedTurns != 1 || hitRow.CacheDropCount != 1 || hitRow.CacheDropLostTokens != 6000 {
 		t.Fatalf("hitRow = %+v", hitRow)
 	}
 	missRow := byUnit["ffWave1/miss/ffReview#1"]
@@ -4146,6 +4146,893 @@ func TestForkFromLabelRoutingMismatchFallbacks(t *testing.T) {
 		dgs := forkSkippedRecords(t, state, run)
 		if len(dgs) != 1 || !strings.Contains(dgs[0].Cause, "retry parent ffReview#1 ran on claude, child targets codex") {
 			t.Fatalf("DegradedForkSkipped = %+v, want retry parent claude -> codex record", dgs)
+		}
+	})
+}
+
+func codexPerCallAppServerStream(threadID, model string, calls [][3]int64) string {
+	var b strings.Builder
+	b.WriteString(`{"type":"thread.started","thread_id":"` + threadID + `","model":"` + model + `"}` + "\n")
+	b.WriteString(`{"type":"turn.started"}` + "\n")
+	var totIn, totCR, totOut int64
+	for _, c := range calls {
+		totIn += c[0]
+		totCR += c[1]
+		totOut += c[2]
+		b.WriteString(`{"type":"token_usage","last":{"input_tokens":` + jsonNumber(c[0]) + `,"cached_input_tokens":` + jsonNumber(c[1]) + `,"output_tokens":` + jsonNumber(c[2]) + `},"total":{"input_tokens":` + jsonNumber(totIn) + `,"cached_input_tokens":` + jsonNumber(totCR) + `,"output_tokens":` + jsonNumber(totOut) + `}}` + "\n")
+	}
+	b.WriteString(`{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"READY"}}` + "\n")
+	b.WriteString(`{"type":"turn.completed","usage":{"input_tokens":` + jsonNumber(totIn) + `,"cached_input_tokens":` + jsonNumber(totCR) + `,"output_tokens":` + jsonNumber(totOut) + `}}` + "\n")
+	return b.String()
+}
+
+func TestForkFanOutLintRules(t *testing.T) {
+	t.Parallel()
+
+	mkChild := func(name string, opts ...wf.DispatchOption) wf.Child[string, ffOut] {
+		cd := wf.New(name)
+		a := wf.NewAgent[ffReview, ffOut](cd)
+		okT := wf.NewTerminal[ffDone](cd, wf.Success)
+		stopT := wf.NewTerminal[ffStop](cd, wf.Stopped)
+		cd.OnFailure(wf.Blocked, stopT)
+		cd.OnFailure(wf.Unavailable, stopT)
+		a.Spec(wf.PromptText("child"), wf.Retry[ffReview](wf.Const(1), a.To(stopT, "x")))
+		if len(opts) > 0 {
+			a.Dispatch(opts...)
+		}
+		a.Then(a.To(okT, "ok"))
+		wf.Yield(okT, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+		wf.Yield(stopT, func(wf.Ctx) ffOut { return ffOut{} })
+		return wf.Typed[string, ffOut](cd)
+	}
+
+	// Valid: MaxConcurrentForks and ForkShardSize on Map with ForkFrom, and inherited ForkFrom on child Agent.
+	dValid := wf.New("ff-fanout-valid")
+	scout := wf.NewAgent[ffScout, ffOut](dValid)
+	done := wf.NewTerminal[ffDone](dValid, wf.Success)
+	stop := wf.NewTerminal[ffStop](dValid, wf.Stopped)
+	dValid.OnFailure(wf.Blocked, stop)
+	dValid.OnFailure(wf.Unavailable, stop)
+	m := wf.NewMap[ffMap](dValid, wf.FromValues("a", "b"), func(s string) string { return s },
+		mkChild("child-inheriting-fork", wf.MaxConcurrentForks(2)))
+	m.Dispatch(wf.ForkFrom(scout), wf.ForkShardSize(3))
+	scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+	scout.Then(scout.To(m, "fan"))
+	m.Join(wf.AllSettled(), m.To(done, "done"), m.To(stop, "partial"))
+
+	if ps := dValid.Lint(); len(ps) != 0 {
+		t.Fatalf("expected valid fan-out definition to pass Lint, got %v", ps)
+	}
+	if !strings.Contains(dValid.Render(), "fork-from=ffScout fork-shard-size=3") {
+		t.Fatalf("Render missing fork-shard-size:\n%s", dValid.Render())
+	}
+
+	rejectCases := map[string]func() *wf.Def{
+		"MaxConcurrentForks(0)": func() *wf.Def {
+			d := wf.New("bad-mcf-0")
+			s := wf.NewAgent[ffScout, ffOut](d)
+			r := wf.NewAgent[ffReview, ffOut](d)
+			dn := wf.NewTerminal[ffDone](d, wf.Success)
+			st := wf.NewTerminal[ffStop](d, wf.Stopped)
+			d.OnFailure(wf.Blocked, st)
+			s.Spec(wf.PromptText("s"), wf.Retry[ffScout](wf.Const(1), s.To(st, "x")))
+			s.Then(s.To(r, "next"))
+			r.Spec(wf.PromptText("r"), wf.Retry[ffReview](wf.Const(1), r.To(st, "x")))
+			r.Dispatch(wf.ForkFrom(s), wf.MaxConcurrentForks(0))
+			r.Then(r.To(dn, "ok"))
+			return d
+		},
+		"ForkShardSize(-1)": func() *wf.Def {
+			d := wf.New("bad-fss-neg")
+			s := wf.NewAgent[ffScout, ffOut](d)
+			r := wf.NewAgent[ffReview, ffOut](d)
+			dn := wf.NewTerminal[ffDone](d, wf.Success)
+			st := wf.NewTerminal[ffStop](d, wf.Stopped)
+			d.OnFailure(wf.Blocked, st)
+			s.Spec(wf.PromptText("s"), wf.Retry[ffScout](wf.Const(1), s.To(st, "x")))
+			s.Then(s.To(r, "next"))
+			r.Spec(wf.PromptText("r"), wf.Retry[ffReview](wf.Const(1), r.To(st, "x")))
+			r.Dispatch(wf.ForkFrom(s), wf.ForkShardSize(-1))
+			r.Then(r.To(dn, "ok"))
+			return d
+		},
+		"MaxConcurrentForks without ForkFrom on Agent": func() *wf.Def {
+			d := wf.New("bad-mcf-nofork")
+			s := wf.NewAgent[ffScout, ffOut](d)
+			dn := wf.NewTerminal[ffDone](d, wf.Success)
+			st := wf.NewTerminal[ffStop](d, wf.Stopped)
+			d.OnFailure(wf.Blocked, st)
+			s.Spec(wf.PromptText("s"), wf.Retry[ffScout](wf.Const(1), s.To(st, "x")))
+			s.Dispatch(wf.MaxConcurrentForks(2))
+			s.Then(s.To(dn, "ok"))
+			return d
+		},
+		"ForkShardSize on Map without ForkFrom": func() *wf.Def {
+			d := wf.New("bad-fss-map-nofork")
+			dn := wf.NewTerminal[ffDone](d, wf.Success)
+			st := wf.NewTerminal[ffStop](d, wf.Stopped)
+			mp := wf.NewMap[ffMap](d, wf.FromValues("a"), func(s string) string { return s }, mkChild("plain-c"))
+			mp.Dispatch(wf.ForkShardSize(2))
+			mp.Join(wf.AllSettled(), mp.To(dn, "ok"), mp.To(st, "p"))
+			return d
+		},
+		"child MaxConcurrentForks under unforked Map": func() *wf.Def {
+			d := wf.New("bad-child-mcf-nofork")
+			dn := wf.NewTerminal[ffDone](d, wf.Success)
+			st := wf.NewTerminal[ffStop](d, wf.Stopped)
+			mp := wf.NewMap[ffMap](d, wf.FromValues("a"), func(s string) string { return s }, mkChild("orphan-c", wf.MaxConcurrentForks(2)))
+			mp.Join(wf.AllSettled(), mp.To(dn, "ok"), mp.To(st, "p"))
+			return d
+		},
+	}
+	for name, mk := range rejectCases {
+		t.Run(name, func(t *testing.T) {
+			ps := mk().Lint()
+			if !hasProblemRule(ps, wf.RuleDispatchHint) {
+				t.Fatalf("expected RuleDispatchHint for %s, got %v", name, ps)
+			}
+		})
+	}
+}
+
+func TestByForkParentConcurrencyAndCacheResetWarnings(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+
+	buildWaveDef := func(name string) *wf.Def {
+		cd := wf.New(name + "-child")
+		rev := wf.NewAgent[ffReview, ffOut](cd)
+		cok := wf.NewTerminal[ffDone](cd, wf.Success)
+		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+		cd.OnFailure(wf.Blocked, cstop)
+		cd.OnFailure(wf.Unavailable, cstop)
+		rev.Spec(wf.PromptText("review"), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+		rev.Dispatch(wf.OnFamily(wf.FamilyNamed("codex")))
+		rev.Then(rev.To(cok, "ok"))
+		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+		wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+
+		d := wf.New(name)
+		scout := wf.NewAgent[ffScout, ffOut](d)
+		fan := wf.NewMap[ffMap](d, wf.FromValues("c1", "c2", "c3"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.OnFamily(wf.FamilyNamed("codex")))
+		scout.Then(scout.To(fan, "fan"))
+		fan.Dispatch(wf.ForkFrom(scout))
+		fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
+		return d
+	}
+
+	runScenario := func(t *testing.T, childStreams map[int][][3]int64) (*wf.Engine, wf.RunID, string, wf.UsageReport, wf.RunStatus) {
+		t.Helper()
+		def := buildWaveDef("ff-reset-warn")
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		proc := newFFProc()
+		proc.onStart = func(idx, _ int, _ []string, out string) {
+			if idx == 1 {
+				// Scout ends with 20480 context tokens.
+				_ = os.WriteFile(out, []byte(codexPerCallAppServerStream("tid-parent-01", "gpt-6.2-astra", [][3]int64{
+					{20480, 16384, 100},
+				})), 0o600)
+				return
+			}
+			calls := childStreams[idx-1]
+			tid := "tid-child-0" + jsonNumber(int64(idx-1))
+			_ = os.WriteFile(out, []byte(codexPerCallAppServerStream(tid, "gpt-6.2-astra", calls)), 0o600)
+		}
+
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{def},
+			RunID:           "r-warn",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "claude",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
+		run, err := e.Run(def, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "claude", Session: "co-warn"}
+		env := []string{"PATH=" + bin}
+
+		// 1. Run Scout.
+		insS, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(insS) != 1 {
+			t.Fatalf("Scout HandOutAs = %+v, %v", insS, err)
+		}
+		if _, err := e.SpawnWith(run, insS[0].Claim, co, env, wf.SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(run, insS[0].Name, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. Hand out all 3 children; spawn c1 & c2 concurrently (peak = 2), settle c1, then spawn & settle c3!
+		insW, err := e.HandOutAs(run, -1, co)
+		if err != nil || len(insW) != 3 {
+			t.Fatalf("Wave HandOutAs = %+v, %v", insW, err)
+		}
+		if _, err := e.SpawnWith(run, insW[0].Claim, co, env, wf.SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Millisecond)
+		if _, err := e.SpawnWith(run, insW[1].Claim, co, env, wf.SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Millisecond)
+		if _, err := e.Done(run, insW[0].Name, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Millisecond)
+		if _, err := e.SpawnWith(run, insW[2].Claim, co, env, wf.SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Millisecond)
+		if _, err := e.Done(run, insW[1].Name, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(run, insW[2].Name, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		e.DrainEndedHeadless(run, time.Second)
+
+		rep, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := e.Status(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e, run, state, rep, st
+	}
+
+	t.Run("below_threshold_emits_no_warning", func(t *testing.T) {
+		// 3 children x 3 calls = 6 compared turns total (< 10), even with 1 drop -> 0 warnings!
+		noResetCalls := [][3]int64{
+			{24000, 20480, 50},
+			{26000, 24000, 50},
+			{28000, 26000, 50},
+		}
+		oneResetCalls := [][3]int64{
+			{24000, 20480, 50},
+			{26000, 20480, 50}, // drop of 3520 back to parent prefix
+			{28000, 26000, 50},
+		}
+		_, _, _, rep, st := runScenario(t, map[int][][3]int64{
+			1: oneResetCalls,
+			2: noResetCalls,
+			3: noResetCalls,
+		})
+		if len(rep.ByForkParent) != 1 {
+			t.Fatalf("ByForkParent = %+v, want 1 parent", rep.ByForkParent)
+		}
+		p := rep.ByForkParent[0]
+		if p.ParentSession != "tid-parent-01" || p.ParentUnit != "ffScout#1" ||
+			p.ForkCount != 3 || p.PeakConcurrentForks != 2 ||
+			p.CacheComparedTurns != 6 || p.CacheDropCount != 1 || p.CacheDropToParentCount != 1 {
+			t.Fatalf("ByForkParent[0] = %+v", p)
+		}
+		if len(rep.CacheResetWarnings) != 0 || len(st.CacheResetWarnings) != 0 {
+			t.Fatalf("expected 0 warnings below 10 compared turns, got usage=%+v status=%+v", rep.CacheResetWarnings, st.CacheResetWarnings)
+		}
+	})
+
+	t.Run("at_threshold_emits_warnings_and_upgrades_sqlite", func(t *testing.T) {
+		// 3 children x 5 calls = 12 compared turns total (>= 10), 2 resets (16.7% >= 5%), 1 to parent prefix!
+		clean5 := [][3]int64{
+			{24000, 20480, 50},
+			{26000, 24000, 50},
+			{28000, 26000, 50},
+			{30000, 28000, 50},
+			{32000, 30000, 50},
+		}
+		twoResets5 := [][3]int64{
+			{24000, 20480, 50},
+			{26000, 20480, 50}, // drop #1: fallback to parent prefix 20480 (lost 3520)
+			{28000, 26000, 50},
+			{30000, 12000, 50}, // drop #2: eviction to 12000 (not parent prefix; lost 16000)
+			{32000, 30000, 50},
+		}
+		e, run, stateDir, rep, st := runScenario(t, map[int][][3]int64{
+			1: twoResets5,
+			2: clean5,
+			3: clean5,
+		})
+		if len(rep.ByForkParent) != 1 {
+			t.Fatalf("ByForkParent = %+v", rep.ByForkParent)
+		}
+		p := rep.ByForkParent[0]
+		if p.ForkCount != 3 || p.PeakConcurrentForks != 2 ||
+			p.CacheComparedTurns != 12 || p.CacheDropCount != 2 || p.CacheDropToParentCount != 1 ||
+			p.CacheDropLostTokens != 3520+16000 || math.Abs(p.ResetRate-(2.0/12.0)) > 1e-6 {
+			t.Fatalf("ByForkParent[0] = %+v", p)
+		}
+		if len(rep.CacheResetWarnings) != 2 || rep.CacheResetWarnings[0].Scope != "fork_parent" || rep.CacheResetWarnings[1].Scope != "run" {
+			t.Fatalf("UsageReport.CacheResetWarnings = %+v, want [fork_parent, run]", rep.CacheResetWarnings)
+		}
+		if !slices.Equal(st.CacheResetWarnings, rep.CacheResetWarnings) {
+			t.Fatalf("RunStatus.CacheResetWarnings = %+v, want %+v", st.CacheResetWarnings, rep.CacheResetWarnings)
+		}
+		renderedUsage := wf.RenderUsage(rep)
+		for _, want := range []string{
+			"Mid-session cache resets: 2/12 requests (16.7%, 1 to parent prefix, 19,520 fresh tokens re-read) across 1 unit(s)\n",
+			"Fork parents:\n  ffScout#1 (tid-pare): 3 fork(s), peak 2 concurrent, resets 2/12 (16.7%, 1 to parent prefix, 19,520 fresh tokens re-read)\n",
+			"Warning: mid-session cache resets on fork parent ffScout#1 (tid-pare): 2/12 requests (16.7%, 1 to parent prefix, 19,520 fresh tokens re-read) across 3 fork(s) (peak 2 concurrent)\n",
+			"Warning: mid-session cache resets across run: 2/12 requests (16.7%, 1 to parent prefix, 19,520 fresh tokens re-read)\n",
+		} {
+			if !strings.Contains(renderedUsage, want) {
+				t.Fatalf("RenderUsage missing %q:\n%s", want, renderedUsage)
+			}
+		}
+		renderedStatus := wf.RenderStatus(st)
+		if !strings.Contains(renderedStatus, "Warning: mid-session cache resets on fork parent ffScout#1 (tid-pare):") ||
+			!strings.Contains(renderedStatus, "Warning: mid-session cache resets across run:") {
+			t.Fatalf("RenderStatus missing cache reset warnings:\n%s", renderedStatus)
+		}
+
+		// Simulate pre-v0.45 SQLite usage tables lacking the new columns, then re-open and verify auto-rebuild!
+		dbPath := filepath.Join(stateDir, "runs", string(run), "run.db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`
+			DROP TABLE usage_units;
+			DROP TABLE usage_by_label;
+			CREATE TABLE usage_units (run_id TEXT NOT NULL, unit_name TEXT NOT NULL, ord INTEGER NOT NULL, PRIMARY KEY (run_id, unit_name));
+			CREATE TABLE usage_by_label (run_id TEXT NOT NULL, label TEXT NOT NULL, PRIMARY KEY (run_id, label));
+		`); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		db.Close()
+
+		repRebuilt, err := e.Usage(run)
+		if err != nil {
+			t.Fatalf("Usage after pre-v0.45 table downgrade: %v", err)
+		}
+		if !slices.Equal(repRebuilt.ByForkParent, rep.ByForkParent) {
+			t.Fatalf("rebuilt ByForkParent = %+v, want %+v", repRebuilt.ByForkParent, rep.ByForkParent)
+		}
+		db2, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db2.Close()
+		var parentSess, parentUnit, startedAt string
+		var compTurns, dropToParent int
+		if err := db2.QueryRow(`SELECT cache_compared_turns, cache_drop_to_parent_count, fork_parent_session, fork_parent_unit, started_at FROM usage_units WHERE run_id = ? AND unit_name = 'ffMap/c1/ffReview#1'`, string(run)).
+			Scan(&compTurns, &dropToParent, &parentSess, &parentUnit, &startedAt); err != nil {
+			t.Fatalf("query rebuilt usage_units new columns: %v", err)
+		}
+		if compTurns != 4 || dropToParent != 1 || parentSess != "tid-parent-01" || parentUnit != "ffScout#1" || startedAt == "" {
+			t.Fatalf("rebuilt c1 usage_units = (comp=%d, toParent=%d, sess=%q, unit=%q, startedAt=%q)",
+				compTurns, dropToParent, parentSess, parentUnit, startedAt)
+		}
+	})
+}
+
+func TestMaxConcurrentForksThrottlesPerParentWithoutBlockingUnrelated(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+
+	mkChild := func(name string, opts ...wf.DispatchOption) *wf.Def {
+		cd := wf.New(name)
+		a := wf.NewAgent[ffReview, ffOut](cd)
+		okT := wf.NewTerminal[ffDone](cd, wf.Success)
+		stopT := wf.NewTerminal[ffStop](cd, wf.Stopped)
+		cd.OnFailure(wf.Blocked, stopT)
+		cd.OnFailure(wf.Unavailable, stopT)
+		a.Spec(wf.PromptText("work"), wf.Retry[ffReview](wf.Const(1), a.To(stopT, "x")))
+		a.Dispatch(append([]wf.DispatchOption{wf.OnFamily(wf.FamilyNamed("codex"))}, opts...)...)
+		a.Then(a.To(okT, "ok"))
+		wf.Yield(okT, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+		wf.Yield(stopT, func(wf.Ctx) ffOut { return ffOut{} })
+		return wf.Typed[string, ffOut](cd).Def()
+	}
+
+	d := wf.New("ff-max-conc")
+	scout := wf.NewAgent[ffScout, ffOut](d)
+	done := wf.NewTerminal[ffDone](d, wf.Success)
+	stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+	d.OnFailure(wf.Blocked, stop)
+	d.OnFailure(wf.Unavailable, stop)
+
+	g := wf.NewSpawnGraph[ffGraph](d, func(wf.Ctx) (wf.GraphSpec, error) {
+		var nodes []wf.NodeSpec
+		for _, id := range []string{"f1", "f2", "f3", "f4", "f5", "f6"} {
+			nodes = append(nodes, wf.NodeSpec{ID: id, Template: "forked", Input: id})
+		}
+		for _, id := range []string{"u1", "u2"} {
+			nodes = append(nodes, wf.NodeSpec{ID: id, Template: "unforked", Input: id})
+		}
+		return wf.GraphSpec{Nodes: nodes}, nil
+	})
+	g.Template("forked", mkChild("forked-tpl", wf.ForkFrom(scout), wf.MaxConcurrentForks(2)))
+	g.Template("unforked", mkChild("unforked-tpl"))
+	g.Bounds(wf.GraphBounds{MaxNodes: 10, MaxDepth: 2})
+
+	scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+	scout.Dispatch(wf.OnFamily(wf.FamilyNamed("codex")))
+	scout.Then(scout.To(g, "fanout"))
+	g.Join(wf.AllSettled(), g.To(done, "done"), g.To(stop, "partial"))
+
+	if ps := d.Lint(); len(ps) != 0 {
+		t.Fatalf("Lint: %v", ps)
+	}
+
+	state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+	proc := newFFProc()
+	pidByUnit := map[string]int{}
+	proc.onStart = func(idx, pid int, _ []string, out string) {
+		proc.mu.Lock()
+		proc.states[pid] = wf.HeadlessRunning
+		proc.mu.Unlock()
+		tid := "tid-mcf-" + jsonNumber(int64(idx))
+		_ = os.WriteFile(out, []byte(codexTurnStream(tid, 5000, 4000, 50)), 0o600)
+	}
+
+	e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+		Defs:            []*wf.Def{d},
+		RunID:           "r-mcf",
+		StateRoot:       state,
+		Workspace:       ws,
+		Harness:         "claude",
+		HeadlessProcess: proc,
+		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+			return wf.HarnessCheckedData{Available: true}
+		},
+		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+	}).(*wf.Engine)
+	wf.SkipForkSessionVerify(e)
+
+	run, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishUnit := func(unitName string) {
+		if pid, ok := pidByUnit[unitName]; ok {
+			proc.mu.Lock()
+			proc.states[pid] = wf.HeadlessExited
+			proc.mu.Unlock()
+		}
+		if _, err := e.Done(run, unitName, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	co := wf.Coordinator{Harness: "claude", Session: "co-mcf"}
+	env := []string{"PATH=" + bin}
+
+	// Complete Scout.
+	insS, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(insS) != 1 {
+		t.Fatal(err)
+	}
+	srS, err := e.SpawnWith(run, insS[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidByUnit[insS[0].Name] = srS.Pid
+	finishUnit(insS[0].Name)
+
+	// HandOutAs(-1) must admit ONLY 2 forked units PLUS all 2 unforked units (4 total).
+	batch1, err := e.HandOutAs(run, -1, co)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var activeForked, activeUnforked []wf.Instruction
+	for _, in := range batch1 {
+		if strings.Contains(in.Name, "/u") {
+			activeUnforked = append(activeUnforked, in)
+		} else {
+			activeForked = append(activeForked, in)
+		}
+	}
+	if len(activeForked) != 2 || len(activeUnforked) != 2 {
+		t.Fatalf("batch1 offered %d forked and %d unforked, want 2 forked + 2 unforked: %+v",
+			len(activeForked), len(activeUnforked), batch1)
+	}
+	for _, in := range batch1 {
+		sr, err := e.SpawnWith(run, in.Claim, co, env, wf.SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pidByUnit[in.Name] = sr.Pid
+	}
+
+	// While 2 forked units are active, HandOutAs offers 0 additional units, even after unforked units finish!
+	for _, uIn := range activeUnforked {
+		finishUnit(uIn.Name)
+	}
+	blockedBatch, err := e.HandOutAs(run, -1, co)
+	if err != nil || len(blockedBatch) != 0 {
+		t.Fatalf("expected 0 handed units while 2 forks remain active, got %+v (%v)", blockedBatch, err)
+	}
+
+	// Drain remaining 4 forked units strictly <= 2 concurrent at every step.
+	completedForks := 0
+	for len(activeForked) > 0 {
+		fin := activeForked[0]
+		activeForked = activeForked[1:]
+		time.Sleep(2 * time.Millisecond)
+		finishUnit(fin.Name)
+		completedForks++
+		nextBatch, err := e.HandOutAs(run, -1, co)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, in := range nextBatch {
+			if in.Kind != wf.InstructionAgent {
+				continue
+			}
+			sr, err := e.SpawnWith(run, in.Claim, co, env, wf.SpawnOptions{SingleShot: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pidByUnit[in.Name] = sr.Pid
+			activeForked = append(activeForked, in)
+		}
+		if len(activeForked) > 2 {
+			t.Fatalf("active concurrent forks = %d, exceeded MaxConcurrentForks(2)", len(activeForked))
+		}
+	}
+	if completedForks != 6 {
+		t.Fatalf("completedForks = %d, want 6", completedForks)
+	}
+	e.DrainEndedHeadless(run, time.Second)
+	rep, err := e.Usage(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.ByForkParent) != 1 || rep.ByForkParent[0].ForkCount != 6 || rep.ByForkParent[0].PeakConcurrentForks > 2 {
+		t.Fatalf("ByForkParent = %+v, want ForkCount=6 PeakConcurrentForks<=2", rep.ByForkParent)
+	}
+}
+
+type ffMapWave2 struct{}
+
+func TestForkShardSizeParallelBridgesWarmReuseClaudeNoOpAndPartialFallback(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("single-shot children need a process-group listing")
+	}
+
+	buildTwoWaveDef := func(targetHarness string) *wf.Def {
+		mkChild := func(name string) wf.Child[string, ffOut] {
+			cd := wf.New(name)
+			rev := wf.NewAgent[ffReview, ffOut](cd)
+			cok := wf.NewTerminal[ffDone](cd, wf.Success)
+			cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
+			cd.OnFailure(wf.Blocked, cstop)
+			cd.OnFailure(wf.Unavailable, cstop)
+			rev.Spec(wf.PromptText("review"), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+			rev.Dispatch(wf.OnFamily(wf.FamilyNamed(targetHarness)))
+			rev.Then(rev.To(cok, "ok"))
+			wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
+			wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
+			return wf.Typed[string, ffOut](cd)
+		}
+
+		d := wf.New("ff-sharded-" + targetHarness)
+		scout := wf.NewAgent[ffScout, ffOut](d)
+		w1 := wf.NewMap[ffMap](d, wf.FromValues("a1", "a2", "a3", "a4", "a5", "a6", "a7"), func(s string) string { return s }, mkChild("w1-c"))
+		w2 := wf.NewMap[ffMapWave2](d, wf.FromValues("b1", "b2", "b3", "b4", "b5", "b6"), func(s string) string { return s }, mkChild("w2-c"))
+		done := wf.NewTerminal[ffDone](d, wf.Success)
+		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+
+		scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.OnFamily(wf.FamilyNamed(targetHarness)))
+		scout.Then(scout.To(w1, "wave1"))
+
+		w1.Dispatch(wf.ForkFrom(scout), wf.ForkShardSize(3))
+		w1.Join(wf.AllSettled(), w1.To(w2, "wave2"), w1.To(stop, "p1"))
+
+		w2.Dispatch(wf.ForkFrom(scout), wf.ForkShardSize(3))
+		w2.Join(wf.AllSettled(), w2.To(done, "done"), w2.To(stop, "p2"))
+		return d
+	}
+
+	t.Run("codex_7_item_wave_creates_2_parallel_shard_bridges_and_wave_2_reuses_warm_shards", func(t *testing.T) {
+		def := buildTwoWaveDef("codex")
+		if ps := def.Lint(); len(ps) != 0 {
+			t.Fatalf("Lint: %v", ps)
+		}
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		proc := newFFProc()
+		var bridgePids []int
+		var parallelObserved bool
+		proc.onStart = func(idx, pid int, _ []string, out string) {
+			inText := proc.stdins[idx-1]
+			switch {
+			case idx == 1:
+				_ = os.WriteFile(out, []byte(codexTurnStream("tid-sh-scout", 20000, 16000, 100)), 0o600)
+			case strings.Contains(inText, "Reply with exactly `READY`"):
+				proc.mu.Lock()
+				bridgePids = append(bridgePids, pid)
+				shardNum := len(bridgePids)
+				// Keep shard #1 HeadlessRunning until shard #2 starts so we prove parallel start!
+				if shardNum == 1 {
+					proc.states[pid] = wf.HeadlessRunning
+				} else if shardNum == 2 {
+					if proc.states[bridgePids[0]] == wf.HeadlessRunning {
+						parallelObserved = true
+					}
+					proc.states[bridgePids[0]] = wf.HeadlessExited
+					proc.states[pid] = wf.HeadlessExited
+				}
+				proc.mu.Unlock()
+				tid := "tid-shard-" + jsonNumber(int64(shardNum))
+				_ = os.WriteFile(out, []byte(codexTurnStream(tid, 20050, 20000, 10)), 0o600)
+			default:
+				tid := "tid-leaf-" + jsonNumber(int64(idx))
+				_ = os.WriteFile(out, []byte(codexTurnStream(tid, 25000, 20000, 80)), 0o600)
+			}
+		}
+
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{def},
+			RunID:           "r-shard-cx",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "claude",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
+		run, err := e.Run(def, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "claude", Session: "co-sh-cx"}
+		env := []string{"PATH=" + bin}
+
+		// 1. Scout runs and exits.
+		insS, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(insS) != 1 {
+			t.Fatal(err)
+		}
+		if _, err := e.SpawnWith(run, insS[0].Claim, co, env, wf.SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Done(run, insS[0].Name, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. Wave 1 (7 items): SeedShared launches 2 parallel shard bridges (Shard=1, 2).
+		insW1, err := e.HandOutAs(run, -1, co)
+		if err != nil || len(insW1) != 7 {
+			t.Fatalf("Wave 1 HandOutAs = %d, %v", len(insW1), err)
+		}
+		var w1Claims []string
+		for _, in := range insW1 {
+			w1Claims = append(w1Claims, in.Claim)
+		}
+		seeds1, err := e.SeedShared(run, w1Claims, wf.DefaultForkMin, co, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(seeds1) != 2 || seeds1[0] != "tid-shard-1" || seeds1[1] != "tid-shard-2" {
+			t.Fatalf("Wave 1 SeedShared = %v, want [tid-shard-1 tid-shard-2]", seeds1)
+		}
+		if !parallelObserved {
+			t.Fatal("expected Shard 1 and Shard 2 bridge processes to run concurrently in parallel")
+		}
+
+		parentDistW1 := map[string]int{}
+		for _, in := range insW1 {
+			sr, err := e.SpawnWith(run, in.Claim, co, env, wf.SpawnOptions{SingleShot: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			parentDistW1[sr.ForkOf]++
+		}
+		if parentDistW1["tid-sh-scout"] != 3 || parentDistW1["tid-shard-1"] != 2 || parentDistW1["tid-shard-2"] != 2 {
+			t.Fatalf("Wave 1 parent distribution = %v, want {tid-sh-scout:3, tid-shard-1:2, tid-shard-2:2}", parentDistW1)
+		}
+		time.Sleep(2 * time.Millisecond)
+		for _, in := range insW1 {
+			if _, err := e.Done(run, in.Name, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		repMid, err := e.Usage(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(repMid.ByForkParent) != 3 {
+			t.Fatalf("Wave 1 ByForkParent = %+v, want 3 parents", repMid.ByForkParent)
+		}
+		for _, fp := range repMid.ByForkParent {
+			if fp.PeakConcurrentForks > 3 || fp.ForkCount > 3 {
+				t.Fatalf("Wave 1 ForkParentUsage exceeded shard target 3: %+v", fp)
+			}
+		}
+
+		// 3. Wave 2 (6 items): SeedShared reuses warm shards without launching any new bridges!
+		insW2, err := e.HandOutAs(run, -1, co)
+		if err != nil || len(insW2) != 6 {
+			t.Fatalf("Wave 2 HandOutAs = %d, %v", len(insW2), err)
+		}
+		var w2Claims []string
+		for _, in := range insW2 {
+			w2Claims = append(w2Claims, in.Claim)
+		}
+		seeds2, err := e.SeedShared(run, w2Claims, wf.DefaultForkMin, co, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(seeds2) != 0 || len(bridgePids) != 2 {
+			t.Fatalf("Wave 2 launched extra bridges: seeds2=%v totalBridges=%d", seeds2, len(bridgePids))
+		}
+		parentDistW2 := map[string]int{}
+		for _, in := range insW2 {
+			sr, err := e.SpawnWith(run, in.Claim, co, env, wf.SpawnOptions{SingleShot: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			parentDistW2[sr.ForkOf]++
+		}
+		if parentDistW2["tid-sh-scout"] != 2 || parentDistW2["tid-shard-1"] != 2 || parentDistW2["tid-shard-2"] != 2 {
+			t.Fatalf("Wave 2 parent distribution = %v, want {tid-sh-scout:2, tid-shard-1:2, tid-shard-2:2}", parentDistW2)
+		}
+		for _, in := range insW2 {
+			if _, err := e.Done(run, in.Name, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	t.Run("claude_non_sticky_cache_key_launches_0_shard_bridges", func(t *testing.T) {
+		def := buildTwoWaveDef("claude")
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		proc := newFFProc()
+		var bridgeCount int
+		proc.onStart = func(idx, _ int, argv []string, out string) {
+			if strings.Contains(proc.stdins[idx-1], "Reply with exactly `READY`") {
+				bridgeCount++
+			}
+			sid := argAfter(argv, "--session-id")
+			if sid == "" {
+				sid = "cl-sess-" + jsonNumber(int64(idx))
+			}
+			_ = os.WriteFile(out, []byte(claudeAgentTurnStream(sid, "claude-opus-4-6", 1000, 8000, 2000, 80)), 0o600)
+		}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{def},
+			RunID:           "r-shard-cl",
+			StateRoot:       state,
+			Workspace:       ws,
+			Headless:        &wf.HeadlessConfig{All: "claude"},
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
+		run, err := e.Run(def, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "claude", Session: "co-sh-cl"}
+		env := []string{"PATH=" + bin}
+
+		insS, _ := e.HandOutAs(run, 1, co)
+		spS, err := e.SpawnWith(run, insS[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = e.Done(run, insS[0].Name, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)})
+
+		insW1, err := e.HandOutAs(run, -1, co)
+		if err != nil || len(insW1) != 7 {
+			t.Fatalf("Wave 1 HandOutAs = %d, %v", len(insW1), err)
+		}
+		var claims []string
+		for _, in := range insW1 {
+			claims = append(claims, in.Claim)
+		}
+		seeds, err := e.SeedShared(run, claims, wf.DefaultForkMin, co, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(seeds) != 0 || bridgeCount != 0 {
+			t.Fatalf("Claude ForkShardSize should launch 0 bridges, got seeds=%v bridgeCount=%d", seeds, bridgeCount)
+		}
+		for _, in := range insW1 {
+			sr, err := e.SpawnWith(run, in.Claim, co, env, wf.SpawnOptions{SingleShot: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sr.ForkOf != spS.Session || sr.Seed != "" {
+				t.Fatalf("Claude child SpawnWith = %+v, want direct fork of %s", sr, spS.Session)
+			}
+		}
+	})
+
+	t.Run("partial_shard_failure_falls_back_cleanly_to_remaining_pool", func(t *testing.T) {
+		def := buildTwoWaveDef("codex")
+		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
+		proc := newFFProc()
+		var bridgeIdx int
+		proc.onStart = func(idx, _ int, _ []string, out string) {
+			inText := proc.stdins[idx-1]
+			switch {
+			case idx == 1:
+				_ = os.WriteFile(out, []byte(codexTurnStream("tid-fb-scout", 20000, 16000, 100)), 0o600)
+			case strings.Contains(inText, "Reply with exactly `READY`"):
+				bridgeIdx++
+				if bridgeIdx == 1 {
+					_ = os.WriteFile(out, []byte(codexTurnStream("tid-fb-shard-ok", 20050, 20000, 10)), 0o600)
+				} else {
+					// Shard #2 fails verification (empty stdout / non-READY).
+					_ = os.WriteFile(out, []byte(""), 0o600)
+				}
+			default:
+				_ = os.WriteFile(out, []byte(codexTurnStream("tid-fb-leaf-"+jsonNumber(int64(idx)), 25000, 20000, 80)), 0o600)
+			}
+		}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{def},
+			RunID:           "r-shard-fb",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "claude",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+			RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+		}).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
+		run, _ := e.Run(def, nil, nil)
+		co := wf.Coordinator{Harness: "claude", Session: "co-sh-fb"}
+		env := []string{"PATH=" + bin}
+
+		insS, _ := e.HandOutAs(run, 1, co)
+		_, _ = e.SpawnWith(run, insS[0].Claim, co, env, wf.SpawnOptions{SingleShot: true})
+		_, _ = e.Done(run, insS[0].Name, wf.Submission{Output: json.RawMessage(`{"summary":"ok"}`)})
+
+		insW1, _ := e.HandOutAs(run, -1, co)
+		var claims []string
+		for _, in := range insW1 {
+			claims = append(claims, in.Claim)
+		}
+		seeds, err := e.SeedShared(run, claims, wf.DefaultForkMin, co, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(seeds) != 1 || seeds[0] != "tid-fb-shard-ok" {
+			t.Fatalf("expected 1 surviving shard seed, got %v", seeds)
+		}
+		dist := map[string]int{}
+		for _, in := range insW1 {
+			sr, err := e.SpawnWith(run, in.Claim, co, env, wf.SpawnOptions{SingleShot: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dist[sr.ForkOf]++
+		}
+		if dist["tid-fb-scout"] != 4 || dist["tid-fb-shard-ok"] != 3 {
+			t.Fatalf("partial fallback distribution = %v, want {tid-fb-scout:4, tid-fb-shard-ok:3}", dist)
 		}
 	})
 }

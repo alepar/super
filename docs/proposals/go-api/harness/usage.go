@@ -24,7 +24,9 @@ type Usage struct {
 	FirstTurnAggregated       bool    `json:"firstTurnAggregated,omitempty"`
 	LastTurnContextTokens     int64   `json:"lastTurnContextTokens,omitempty"`
 	LastTurnAggregated        bool    `json:"lastTurnAggregated,omitempty"`
+	CacheComparedTurns        int     `json:"cacheComparedTurns,omitempty"`
 	CacheDropCount            int     `json:"cacheDropCount,omitempty"`
+	CacheDropToParentCount    int     `json:"cacheDropToParentCount,omitempty"`
 	CacheDropLostTokens       int64   `json:"cacheDropLostTokens,omitempty"`
 	CostUSD                   float64 `json:"costUSD,omitempty"`
 	CostReported              bool    `json:"costReported,omitempty"`
@@ -101,7 +103,9 @@ func (u Usage) Add(other Usage) Usage {
 		FirstTurnAggregated:       ftAgg,
 		LastTurnContextTokens:     lastCtx,
 		LastTurnAggregated:        lastAgg,
+		CacheComparedTurns:        u.CacheComparedTurns + other.CacheComparedTurns,
 		CacheDropCount:            u.CacheDropCount + other.CacheDropCount,
+		CacheDropToParentCount:    u.CacheDropToParentCount + other.CacheDropToParentCount,
 		CacheDropLostTokens:       u.CacheDropLostTokens + other.CacheDropLostTokens,
 		CostUSD:                   u.CostUSD + other.CostUSD,
 		CostReported:              u.CostReported && other.CostReported && unpriced == 0,
@@ -130,7 +134,9 @@ func (after Usage) Diff(before Usage) (delta Usage, clamped bool) {
 	raw1h := diffCounter(after.CacheWrite1hTokens, before.CacheWrite1hTokens)
 	delta.ReasoningTokens = diffCounter(after.ReasoningTokens, before.ReasoningTokens)
 	delta.TotalTokens = diffCounter(after.TotalTokens, before.TotalTokens)
+	delta.CacheComparedTurns = int(diffCounter(int64(after.CacheComparedTurns), int64(before.CacheComparedTurns)))
 	delta.CacheDropCount = int(diffCounter(int64(after.CacheDropCount), int64(before.CacheDropCount)))
+	delta.CacheDropToParentCount = int(diffCounter(int64(after.CacheDropToParentCount), int64(before.CacheDropToParentCount)))
 	delta.CacheDropLostTokens = diffCounter(after.CacheDropLostTokens, before.CacheDropLostTokens)
 	delta.LastTurnContextTokens = after.LastTurnContextTokens
 	delta.LastTurnAggregated = after.LastTurnAggregated

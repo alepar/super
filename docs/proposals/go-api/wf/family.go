@@ -6,11 +6,16 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
+
+// HeadlessTmpDirInherit leaves a headless child's TMPDIR environment variable
+// untouched by SpawnWith instead of setting <state>/tmp.
+const HeadlessTmpDirInherit = "inherit"
 
 // HeadlessConfig is a run's configuration of its cross-harness children
 // (units whose state hints a Family): journaled at the run's start, so a
@@ -52,6 +57,18 @@ type HeadlessConfig struct {
 	// inherit). Keys match state labels or qualified state names, with exact
 	// qualified state names taking precedence over labels.
 	RoleSandbox map[string]harness.HeadlessSandbox `json:",omitempty"`
+	// SeedSandbox overrides the sandbox policy used for 1-turn cross-model /
+	// cross-effort bridge seed launches (read-only or inherit; unset defaults
+	// to read-only, or inherit when the unit's effective child sandbox is
+	// inherit).
+	SeedSandbox harness.HeadlessSandbox `json:",omitempty"`
+	// TmpDir overrides the TMPDIR directory passed to headless children:
+	// empty uses <state>/tmp (or an automatic short temp directory when the
+	// target harness reserves Unix socket bytes in TMPDIR and <state>/tmp
+	// would exceed the OS sockaddr_un.sun_path limit), HeadlessTmpDirInherit
+	// ("inherit") preserves the caller's TMPDIR unchanged, and an absolute
+	// path uses that directory.
+	TmpDir string `json:",omitempty"`
 	// Profile selects a named CLI configuration profile for headless
 	// children where the harness supports it.
 	Profile string `json:",omitempty"`
@@ -93,6 +110,28 @@ type HeadlessConfig struct {
 	// persisting leaf rollouts for post-run debugging, per-call rollout telemetry,
 	// and in-place resume at the cost of Call-1 prompt_cache_key preservation.
 	PersistLeafForks bool `json:",omitempty"`
+	// MaxConcurrentForks caps concurrently active children per fork parent
+	// session across the run (combined with state Dispatch via minPos; 0 means
+	// no run-level cap).
+	MaxConcurrentForks int `json:",omitempty"`
+	// ForkShardSize targets at most ForkShardSize concurrent forks per parent
+	// session cache key on sticky-cache-key harnesses across the run (combined
+	// with state Dispatch via minPos; 0 means no run-level sharding target).
+	ForkShardSize int `json:",omitempty"`
+	// MCPToolTimeout sets the default client-side MCP tool-call timeout passed
+	// to gateway-intercepted headless launches when no explicit run/CLI timeout
+	// or per-harness override applies.
+	MCPToolTimeout time.Duration `json:",omitempty"`
+	// MCPStartupTimeout sets the default client-side MCP server startup timeout
+	// passed to gateway-intercepted headless launches when no explicit run/CLI
+	// timeout or per-harness override applies.
+	MCPStartupTimeout time.Duration `json:",omitempty"`
+	// HarnessMCPToolTimeouts maps a normalized child harness name to a
+	// per-harness client-side MCP tool-call timeout override.
+	HarnessMCPToolTimeouts map[string]time.Duration `json:",omitempty"`
+	// HarnessMCPStartupTimeouts maps a normalized child harness name to a
+	// per-harness client-side MCP server startup timeout override.
+	HarnessMCPStartupTimeouts map[string]time.Duration `json:",omitempty"`
 }
 
 // UnmarshalJSON decodes both the canonical v0.39+ HeadlessConfig JSON (with
@@ -157,6 +196,46 @@ func (cfg *HeadlessConfig) problem() error {
 	if cfg.Sandbox != "" {
 		if _, err := harness.ParseHeadlessSandbox(string(cfg.Sandbox)); err != nil {
 			return fmt.Errorf("%w: %v", ErrRejected, err)
+		}
+	}
+	if cfg.SeedSandbox != "" {
+		if _, err := harness.ParseHeadlessSeedSandbox(string(cfg.SeedSandbox)); err != nil {
+			return fmt.Errorf("%w: %v", ErrRejected, err)
+		}
+	}
+	if cfg.TmpDir != "" {
+		if err := validateHeadlessTmpDir(cfg.TmpDir); err != nil {
+			return fmt.Errorf("%w: %v", ErrRejected, err)
+		}
+	}
+	if cfg.MaxConcurrentForks < 0 {
+		return fmt.Errorf("%w: headless max_concurrent_forks must be 0 or more (got %d)", ErrRejected, cfg.MaxConcurrentForks)
+	}
+	if cfg.ForkShardSize < 0 {
+		return fmt.Errorf("%w: headless fork_shard_size must be 0 or more (got %d)", ErrRejected, cfg.ForkShardSize)
+	}
+	if cfg.MCPToolTimeout < 0 {
+		return fmt.Errorf("%w: headless mcp_tool_timeout must be 0 or more (got %s)", ErrRejected, cfg.MCPToolTimeout)
+	}
+	if cfg.MCPStartupTimeout < 0 {
+		return fmt.Errorf("%w: headless mcp_startup_timeout must be 0 or more (got %s)", ErrRejected, cfg.MCPStartupTimeout)
+	}
+	for _, h := range slices.Sorted(maps.Keys(cfg.HarnessMCPToolTimeouts)) {
+		norm := normalizeHarness(h)
+		if harness.HeadlessFor(norm) == nil {
+			return fmt.Errorf("%w: headless mcp_tool_timeouts.%s: harness %q has no headless launch", ErrRejected, h, h)
+		}
+		if cfg.HarnessMCPToolTimeouts[h] < 0 {
+			return fmt.Errorf("%w: headless mcp_tool_timeouts.%s must be 0 or more (got %s)", ErrRejected, h, cfg.HarnessMCPToolTimeouts[h])
+		}
+	}
+	for _, h := range slices.Sorted(maps.Keys(cfg.HarnessMCPStartupTimeouts)) {
+		norm := normalizeHarness(h)
+		if harness.HeadlessFor(norm) == nil {
+			return fmt.Errorf("%w: headless mcp_startup_timeouts.%s: harness %q has no headless launch", ErrRejected, h, h)
+		}
+		if cfg.HarnessMCPStartupTimeouts[h] < 0 {
+			return fmt.Errorf("%w: headless mcp_startup_timeouts.%s must be 0 or more (got %s)", ErrRejected, h, cfg.HarnessMCPStartupTimeouts[h])
 		}
 	}
 	if why := cfg.Tools.Validate(false); why != "" {
@@ -239,6 +318,23 @@ func (cfg *HeadlessConfig) bin(h string) string {
 		return ""
 	}
 	return cfg.Bins[h]
+}
+
+func validateHeadlessTmpDir(v string) error {
+	if v == HeadlessTmpDirInherit {
+		return nil
+	}
+	if why := harness.ValidatePolicyPath("headless tmp-dir", v, false); why != "" {
+		return fmt.Errorf("%s (or %q)", why, HeadlessTmpDirInherit)
+	}
+	return nil
+}
+
+func (cfg *HeadlessConfig) tmpDir() string {
+	if cfg == nil {
+		return ""
+	}
+	return cfg.TmpDir
 }
 
 func (cfg *HeadlessConfig) persistLeafForks() bool {

@@ -289,3 +289,112 @@ func TestMakeChildTmpDir(t *testing.T) {
 		t.Errorf("regular file tmp: got %v, want errNotRealDir", err)
 	}
 }
+
+func TestResolveChildTmpDir(t *testing.T) {
+	const claudeReserve = 35
+	maxClaudeBytes := unixSocketPathLimit() - claudeReserve
+
+	// 1. "inherit" leaves caller TMPDIR untouched and creates no <state>/tmp.
+	inhState := t.TempDir()
+	dir, setEnv, cleanup, err := resolveChildTmpDir(inhState, HeadlessTmpDirInherit, claudeReserve)
+	if err != nil || dir != "" || setEnv || cleanup {
+		t.Fatalf("resolveChildTmpDir(inherit) = (%q, %v, %v, %v), want (\"\", false, false, nil)", dir, setEnv, cleanup, err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(inhState, "tmp")); !os.IsNotExist(statErr) {
+		t.Fatalf("inherit unexpectedly created <state>/tmp: %v", statErr)
+	}
+
+	// 2. Short StateRoot within socket budget uses <state>/tmp without cleanup.
+	shortBase, err := os.MkdirTemp("/tmp", "wfs-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortBase) })
+	if len(filepath.Join(shortBase, "tmp")) <= maxClaudeBytes {
+		gotDir, gotSet, gotClean, err := resolveChildTmpDir(shortBase, "", claudeReserve)
+		if err != nil {
+			t.Fatalf("resolveChildTmpDir(short state): %v", err)
+		}
+		want := filepath.Join(shortBase, "tmp")
+		if gotDir != want || !gotSet || gotClean {
+			t.Fatalf("resolveChildTmpDir(short state) = (%q, %v, %v), want (%q, true, false)", gotDir, gotSet, gotClean, want)
+		}
+	}
+
+	// 3. Deep StateRoot exceeding Claude's socket budget allocates a short 0o700 fallback dir; reserve=0 keeps <state>/tmp.
+	deepState := filepath.Join(t.TempDir(), strings.Repeat("deep-state-segment-", 6))
+	if err := os.MkdirAll(deepState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Even when the parent process's TMPDIR is also overly long, fallback succeeds via /tmp.
+	t.Setenv("TMPDIR", filepath.Join(deepState, "ambient-long-tmp"))
+	if err := os.MkdirAll(os.Getenv("TMPDIR"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	shortFallback, setFallback, cleanFallback, err := resolveChildTmpDir(deepState, "", claudeReserve)
+	if err != nil {
+		t.Fatalf("resolveChildTmpDir(deep, claudeReserve): %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortFallback) })
+	if !setFallback || !cleanFallback {
+		t.Fatalf("fallback flags = (setEnv=%v, cleanup=%v), want (true, true)", setFallback, cleanFallback)
+	}
+	if len(shortFallback) > maxClaudeBytes {
+		t.Fatalf("shortFallback %q (%d bytes) exceeds maxClaudeBytes %d", shortFallback, len(shortFallback), maxClaudeBytes)
+	}
+	st, err := os.Lstat(shortFallback)
+	if err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 {
+		t.Fatalf("shortFallback Lstat = (%v, %v), want real 0o700 directory", st, err)
+	}
+
+	codexDir, codexSet, codexClean, err := resolveChildTmpDir(deepState, "", 0)
+	if err != nil {
+		t.Fatalf("resolveChildTmpDir(deep, reserve=0): %v", err)
+	}
+	if codexDir != filepath.Join(deepState, "tmp") || !codexSet || codexClean {
+		t.Fatalf("resolveChildTmpDir(deep, reserve=0) = (%q, %v, %v), want (%q, true, false)", codexDir, codexSet, codexClean, filepath.Join(deepState, "tmp"))
+	}
+
+	// 4. Explicit absolute path: creates/validates real leaf dir, refuses symlink leaf, refuses > maxBytes when reserve > 0.
+	explicitDir := filepath.Join(shortBase, "custom")
+	gotExp, expSet, expClean, err := resolveChildTmpDir(deepState, explicitDir, claudeReserve)
+	if err != nil || gotExp != explicitDir || !expSet || expClean {
+		t.Fatalf("resolveChildTmpDir(explicit short) = (%q, %v, %v, %v), want (%q, true, false, nil)", gotExp, expSet, expClean, err, explicitDir)
+	}
+	if st, err := os.Lstat(explicitDir); err != nil || !st.IsDir() {
+		t.Fatalf("explicitDir Lstat = %v, %v", st, err)
+	}
+
+	symlinkLeaf := filepath.Join(shortBase, "linked")
+	if err := os.Symlink(explicitDir, symlinkLeaf); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := resolveChildTmpDir(deepState, symlinkLeaf, claudeReserve); !errors.Is(err, ErrRejected) || !errors.Is(err, errNotRealDir) {
+		t.Fatalf("symlink explicit tmp-dir = %v, want ErrRejected + errNotRealDir", err)
+	}
+
+	tooLongExplicit := filepath.Join(deepState, "explicit-too-long")
+	_, _, _, err = resolveChildTmpDir(deepState, tooLongExplicit, claudeReserve)
+	if !errors.Is(err, ErrRejected) || !strings.Contains(err.Error(), tooLongExplicit) {
+		t.Fatalf("too-long explicit tmp-dir for claude = %v, want ErrRejected naming path", err)
+	}
+	// With reserve == 0 (Codex), the same explicit long path is accepted.
+	if gotLong, setLong, cleanLong, err := resolveChildTmpDir(deepState, tooLongExplicit, 0); err != nil || gotLong != tooLongExplicit || !setLong || cleanLong {
+		t.Fatalf("long explicit tmp-dir for reserve=0 = (%q, %v, %v, %v), want (%q, true, false, nil)", gotLong, setLong, cleanLong, err, tooLongExplicit)
+	}
+
+	// 5. Symlinked intermediate directory beneath stateRoot is refused O_NOFOLLOW without creating outside target.
+	outsideTarget := t.TempDir()
+	linkedParent := filepath.Join(shortBase, "linked-sub")
+	if err := os.Symlink(outsideTarget, linkedParent); err != nil {
+		t.Fatal(err)
+	}
+	escapedTmp := filepath.Join(linkedParent, "escaped-leaf")
+	if _, _, _, err := resolveChildTmpDir(shortBase, escapedTmp, 0); !errors.Is(err, ErrRejected) || !errors.Is(err, errNotRealDir) {
+		t.Fatalf("symlinked intermediate dir under stateRoot = %v, want ErrRejected + errNotRealDir", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(outsideTarget, "escaped-leaf")); !os.IsNotExist(statErr) {
+		t.Fatalf("symlinked intermediate dir created leaf outside stateRoot: %v", statErr)
+	}
+}

@@ -46,6 +46,7 @@ docs/proposals/go-api/examples/typedexit/def.go
 docs/proposals/go-api/examples/unavailable/def.go
 docs/proposals/go-api/form/form.go
 docs/proposals/go-api/form/formtest/formtest.go
+docs/proposals/go-api/form/json_schema.go
 docs/proposals/go-api/form/kinds.go
 docs/proposals/go-api/form/label.go
 docs/proposals/go-api/form/mcp.go
@@ -99,13 +100,20 @@ docs/proposals/go-api/harness/testdata/started/pi-coordinator.jsonl
 docs/proposals/go-api/harness/usage.go
 docs/proposals/go-api/internal/foldcheck/foldcheck.go
 docs/proposals/go-api/internal/harnessfixture/files.go
+docs/proposals/go-api/internal/safefs/safefs.go
+docs/proposals/go-api/internal/safefs/safefs_other.go
+docs/proposals/go-api/internal/safefs/safefs_unix.go
 docs/proposals/go-api/mcpgw/control.go
 docs/proposals/go-api/mcpgw/digest.go
 docs/proposals/go-api/mcpgw/fsstore/fsstore.go
+docs/proposals/go-api/mcpgw/fsstore/lease.go
 docs/proposals/go-api/mcpgw/protocol.go
 docs/proposals/go-api/mcpgw/receipts.go
 docs/proposals/go-api/mcpgw/resolver.go
+docs/proposals/go-api/mcpgw/schema.go
 docs/proposals/go-api/mcpgw/server.go
+docs/proposals/go-api/mcpgw/singleflight.go
+docs/proposals/go-api/mcpgw/storetest/storetest.go
 docs/proposals/go-api/mcpgw/types.go
 docs/proposals/go-api/opencode/super-workflow.js
 docs/proposals/go-api/prompttmpl/check.go
@@ -291,6 +299,7 @@ docs/proposals/go-api/wf/routing.go
 docs/proposals/go-api/wf/run_isolated.go
 docs/proposals/go-api/wf/run_path.go
 docs/proposals/go-api/wf/schema.go
+docs/proposals/go-api/wf/schema_check.go
 docs/proposals/go-api/wf/schema_view.go
 docs/proposals/go-api/wf/scratch.go
 docs/proposals/go-api/wf/seed.go

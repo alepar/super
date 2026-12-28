@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
@@ -95,16 +96,24 @@ type ProfileRoleHeadless struct {
 // ProfileHeadless configures headless child launch defaults under
 // [profiles.<name>.headless] or [profiles.<name>.workflows.<def>.headless].
 type ProfileHeadless struct {
-	Harness          string            `toml:"harness"`
-	Profile          string            `toml:"profile"`
-	SubscriptionOnly *bool             `toml:"subscription_only"`
-	SkipMCPCheck     *bool             `toml:"skip_mcp_check"`
-	PersistLeafForks *bool             `toml:"persist_leaf_forks"`
-	HandleEnv        string            `toml:"handle_env"`
-	EnvDrop          []string          `toml:"env_drop"`
-	Family           map[string]string `toml:"family"`
-	FamilyHomes      map[string]string `toml:"family_homes"`
-	FamilyBins       map[string]string `toml:"family_bins"`
+	Harness            string            `toml:"harness"`
+	Profile            string            `toml:"profile"`
+	SeedSandbox        string            `toml:"seed_sandbox"`
+	TmpDir             string            `toml:"tmp_dir"`
+	SubscriptionOnly   *bool             `toml:"subscription_only"`
+	SkipMCPCheck       *bool             `toml:"skip_mcp_check"`
+	PersistLeafForks   *bool             `toml:"persist_leaf_forks"`
+	MaxConcurrentForks *int              `toml:"max_concurrent_forks"`
+	ForkShardSize      *int              `toml:"fork_shard_size"`
+	MCPToolTimeout     string            `toml:"mcp_tool_timeout"`
+	MCPStartupTimeout  string            `toml:"mcp_startup_timeout"`
+	MCPToolTimeouts    map[string]string `toml:"mcp_tool_timeouts"`
+	MCPStartupTimeouts map[string]string `toml:"mcp_startup_timeouts"`
+	HandleEnv          string            `toml:"handle_env"`
+	EnvDrop            []string          `toml:"env_drop"`
+	Family             map[string]string `toml:"family"`
+	FamilyHomes        map[string]string `toml:"family_homes"`
+	FamilyBins         map[string]string `toml:"family_bins"`
 	ProfileRoleHeadless
 	Roles map[string]ProfileRoleHeadless `toml:"roles"`
 }
@@ -208,19 +217,27 @@ func validEnvDropPattern(v string) bool {
 
 func cloneHeadlessConfig(in HeadlessConfig) HeadlessConfig {
 	out := HeadlessConfig{
-		Other:            maps.Clone(in.Other),
-		Homes:            maps.Clone(in.Homes),
-		Bins:             maps.Clone(in.Bins),
-		EnvDrop:          slices.Clone(in.EnvDrop),
-		Tools:            in.Tools.Clone(),
-		Sandbox:          in.Sandbox,
-		RoleSandbox:      maps.Clone(in.RoleSandbox),
-		Profile:          in.Profile,
-		SubscriptionOnly: in.SubscriptionOnly,
-		All:              in.All,
-		HandleEnv:        in.HandleEnv,
-		SkipMCPCheck:     in.SkipMCPCheck,
-		PersistLeafForks: in.PersistLeafForks,
+		Other:                     maps.Clone(in.Other),
+		Homes:                     maps.Clone(in.Homes),
+		Bins:                      maps.Clone(in.Bins),
+		EnvDrop:                   slices.Clone(in.EnvDrop),
+		Tools:                     in.Tools.Clone(),
+		Sandbox:                   in.Sandbox,
+		RoleSandbox:               maps.Clone(in.RoleSandbox),
+		SeedSandbox:               in.SeedSandbox,
+		TmpDir:                    in.TmpDir,
+		Profile:                   in.Profile,
+		SubscriptionOnly:          in.SubscriptionOnly,
+		All:                       in.All,
+		HandleEnv:                 in.HandleEnv,
+		SkipMCPCheck:              in.SkipMCPCheck,
+		PersistLeafForks:          in.PersistLeafForks,
+		MaxConcurrentForks:        in.MaxConcurrentForks,
+		ForkShardSize:             in.ForkShardSize,
+		MCPToolTimeout:            in.MCPToolTimeout,
+		MCPStartupTimeout:         in.MCPStartupTimeout,
+		HarnessMCPToolTimeouts:    maps.Clone(in.HarnessMCPToolTimeouts),
+		HarnessMCPStartupTimeouts: maps.Clone(in.HarnessMCPStartupTimeouts),
 	}
 	if len(in.Cmd) > 0 {
 		out.Cmd = make(map[string][]string, len(in.Cmd))
@@ -316,6 +333,19 @@ func validateAndBuildProfileHeadless(base *HeadlessConfig, ph *ProfileHeadless) 
 	if ph.Profile != "" {
 		out.Profile = ph.Profile
 	}
+	if ph.SeedSandbox != "" {
+		sb, err := harness.ParseHeadlessSeedSandbox(ph.SeedSandbox)
+		if err != nil {
+			return nil, fmt.Errorf("seed_sandbox: %w", err)
+		}
+		out.SeedSandbox = sb
+	}
+	if ph.TmpDir != "" {
+		if err := validateHeadlessTmpDir(ph.TmpDir); err != nil {
+			return nil, fmt.Errorf("tmp_dir: %w", err)
+		}
+		out.TmpDir = ph.TmpDir
+	}
 	if ph.SubscriptionOnly != nil {
 		out.SubscriptionOnly = *ph.SubscriptionOnly
 	}
@@ -324,6 +354,60 @@ func validateAndBuildProfileHeadless(base *HeadlessConfig, ph *ProfileHeadless) 
 	}
 	if ph.PersistLeafForks != nil {
 		out.PersistLeafForks = *ph.PersistLeafForks
+	}
+	if ph.MaxConcurrentForks != nil {
+		if *ph.MaxConcurrentForks < 0 {
+			return nil, fmt.Errorf("max_concurrent_forks: must be 0 or more (got %d)", *ph.MaxConcurrentForks)
+		}
+		out.MaxConcurrentForks = *ph.MaxConcurrentForks
+	}
+	if ph.ForkShardSize != nil {
+		if *ph.ForkShardSize < 0 {
+			return nil, fmt.Errorf("fork_shard_size: must be 0 or more (got %d)", *ph.ForkShardSize)
+		}
+		out.ForkShardSize = *ph.ForkShardSize
+	}
+	if ph.MCPToolTimeout != "" {
+		d, err := time.ParseDuration(ph.MCPToolTimeout)
+		if err != nil || d < 0 {
+			return nil, fmt.Errorf("mcp_tool_timeout: invalid non-negative duration %q", ph.MCPToolTimeout)
+		}
+		out.MCPToolTimeout = d
+	}
+	if ph.MCPStartupTimeout != "" {
+		d, err := time.ParseDuration(ph.MCPStartupTimeout)
+		if err != nil || d < 0 {
+			return nil, fmt.Errorf("mcp_startup_timeout: invalid non-negative duration %q", ph.MCPStartupTimeout)
+		}
+		out.MCPStartupTimeout = d
+	}
+	for _, rawH := range slices.Sorted(maps.Keys(ph.MCPToolTimeouts)) {
+		h := normalizeHarness(rawH)
+		if harness.HeadlessFor(h) == nil {
+			return nil, fmt.Errorf("mcp_tool_timeouts.%s: harness %q has no headless launch (have: %s)", rawH, rawH, joinComma(headlessNames()))
+		}
+		d, err := time.ParseDuration(ph.MCPToolTimeouts[rawH])
+		if err != nil || d < 0 {
+			return nil, fmt.Errorf("mcp_tool_timeouts.%s: invalid non-negative duration %q", rawH, ph.MCPToolTimeouts[rawH])
+		}
+		if out.HarnessMCPToolTimeouts == nil {
+			out.HarnessMCPToolTimeouts = map[string]time.Duration{}
+		}
+		out.HarnessMCPToolTimeouts[h] = d
+	}
+	for _, rawH := range slices.Sorted(maps.Keys(ph.MCPStartupTimeouts)) {
+		h := normalizeHarness(rawH)
+		if harness.HeadlessFor(h) == nil {
+			return nil, fmt.Errorf("mcp_startup_timeouts.%s: harness %q has no headless launch (have: %s)", rawH, rawH, joinComma(headlessNames()))
+		}
+		d, err := time.ParseDuration(ph.MCPStartupTimeouts[rawH])
+		if err != nil || d < 0 {
+			return nil, fmt.Errorf("mcp_startup_timeouts.%s: invalid non-negative duration %q", rawH, ph.MCPStartupTimeouts[rawH])
+		}
+		if out.HarnessMCPStartupTimeouts == nil {
+			out.HarnessMCPStartupTimeouts = map[string]time.Duration{}
+		}
+		out.HarnessMCPStartupTimeouts[h] = d
 	}
 	if ph.HandleEnv != "" {
 		if err := (&HeadlessConfig{HandleEnv: ph.HandleEnv}).problem(); err != nil {
@@ -443,8 +527,12 @@ var headlessFlagNames = []string{
 	"headless-skip-mcp-check",
 	"headless-sandbox",
 	"headless-role-sandbox",
+	"headless-seed-sandbox",
+	"headless-tmp-dir",
 	"headless-profile",
 	"headless-persist-leaf-forks",
+	"headless-max-concurrent-forks",
+	"headless-fork-shard-size",
 	"headless-cmd",
 }
 
@@ -473,6 +561,12 @@ func overlayCLIHeadless(profileCfg *HeadlessConfig, cliCfg HeadlessConfig, set m
 	if cliCfg.Sandbox != "" || set["headless-sandbox"] {
 		out.Sandbox = cliCfg.Sandbox
 	}
+	if cliCfg.SeedSandbox != "" || set["headless-seed-sandbox"] {
+		out.SeedSandbox = cliCfg.SeedSandbox
+	}
+	if cliCfg.TmpDir != "" || set["headless-tmp-dir"] {
+		out.TmpDir = cliCfg.TmpDir
+	}
 	if cliCfg.Profile != "" || set["headless-profile"] {
 		out.Profile = cliCfg.Profile
 	}
@@ -484,6 +578,12 @@ func overlayCLIHeadless(profileCfg *HeadlessConfig, cliCfg HeadlessConfig, set m
 	}
 	if set["headless-persist-leaf-forks"] {
 		out.PersistLeafForks = cliCfg.PersistLeafForks
+	}
+	if set["headless-max-concurrent-forks"] || cliCfg.MaxConcurrentForks != 0 {
+		out.MaxConcurrentForks = cliCfg.MaxConcurrentForks
+	}
+	if set["headless-fork-shard-size"] || cliCfg.ForkShardSize != 0 {
+		out.ForkShardSize = cliCfg.ForkShardSize
 	}
 	if cliCfg.HandleEnv != "" || set["child-handle-env"] {
 		out.HandleEnv = cliCfg.HandleEnv

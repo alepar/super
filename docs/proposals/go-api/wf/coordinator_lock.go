@@ -2,11 +2,14 @@ package wf
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // A coordinator is live while its blocking next runs: the call holds a flock on
@@ -38,10 +41,8 @@ func (e *Engine) holdCoordinatorLock(run RunID, session string) (release func())
 	if path == "" {
 		return func() {}
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return func() {}
-	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	root := safefs.AnchorRoot(path, e.trustedRoots(run)...)
+	f, err := safefs.OpenFileNoFollow(root, path, os.O_RDWR|os.O_CREATE, 0o644, 0o755)
 	if err != nil {
 		return func() {}
 	}
@@ -61,7 +62,8 @@ func (e *Engine) coordinatorLive(run RunID, session string) (bool, string) {
 	if path == "" {
 		return false, ""
 	}
-	f, err := os.Open(path)
+	root := safefs.AnchorRoot(path, e.trustedRoots(run)...)
+	f, err := safefs.OpenFileNoFollow(root, path, os.O_RDONLY, 0, 0)
 	if err != nil {
 		return false, ""
 	}
@@ -74,6 +76,6 @@ func (e *Engine) coordinatorLive(run RunID, session string) (bool, string) {
 	if !errors.Is(err, syscall.EWOULDBLOCK) {
 		return false, ""
 	}
-	raw, _ := os.ReadFile(path)
+	raw, _ := io.ReadAll(io.LimitReader(f, 64))
 	return true, strings.TrimSpace(string(raw))
 }

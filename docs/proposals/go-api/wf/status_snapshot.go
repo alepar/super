@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // engineAdapter is the adapter name of the effects the engine serves itself.
@@ -58,31 +60,17 @@ func (r engineRuntime) ApplyAt(workspace string, at EffectContext, eff ExternalE
 		path = filepath.Join(workspace, path)
 	}
 	preds, _ := eff.Args["predecessors"].(bool)
+	root := safefs.AnchorRoot(path, r.e.runDirFor(at.Run), r.e.opts.StateRoot, workspace)
 	// An earlier file at path (a predecessor's, carried in its records) goes
 	// first, so a failed snapshot never reads as this run's.
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := safefs.Remove(root, path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	doc, err := r.e.statusSnapshot(at.Run, preds)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(append(doc, '\n')); err != nil {
-		tmp.Close()
-		return nil, err
-	}
-	if err := tmp.Close(); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if err := safefs.WriteFileAtomic(root, path, append(doc, '\n'), 0o644, 0o755, false); err != nil {
 		return nil, err
 	}
 	return json.Marshal(map[string]string{"path": path})

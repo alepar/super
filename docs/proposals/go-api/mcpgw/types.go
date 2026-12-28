@@ -82,14 +82,17 @@ func (m LaunchMeta) Clone() LaunchMeta {
 }
 
 // Server describes one virtual or proxied MCP server advertised by a Resolver.
+// Bridge-seed launches (LaunchMeta.IsSeed) always deny tools/call unconditionally
+// without altering tools/list or CatalogDigest.
 type Server struct {
 	Name         string `json:"name"`
 	Version      string `json:"version,omitempty"`
 	Instructions string `json:"instructions,omitempty"`
-	// ReadOnlySeed denies tools/call during IsSeed launches without altering
-	// tools/list or CatalogDigest.
-	ReadOnlySeed bool   `json:"readOnlySeed,omitempty"`
-	Tools        []Tool `json:"tools,omitempty"`
+	// PageSize overrides the server-wide tools/list pagination slice size for
+	// this Server when > 0 (<= 0 falls back to ServerConfig.PageSize). Excluded
+	// from CatalogDigest so transport slice sizing never perturbs prompt caches.
+	PageSize int    `json:"pageSize,omitempty"`
+	Tools    []Tool `json:"tools,omitempty"`
 }
 
 // Tool describes one MCP tool advertised on a Server.
@@ -100,6 +103,7 @@ type Tool struct {
 	InputSchema  json.RawMessage `json:"inputSchema"`
 	OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
 	Annotations  json.RawMessage `json:"annotations,omitempty"`
+	Meta         json.RawMessage `json:"_meta,omitempty"`
 }
 
 // Completeness classifies whether a tool Reply fulfilled its request completely.
@@ -111,15 +115,59 @@ const (
 	CompletenessUnavailable Completeness = "unavailable"
 )
 
-// ContentBlock is one MCP CallToolResult content item.
+// ContentBlock is one MCP 2025-06-18 CallToolResult content item.
 type ContentBlock struct {
-	Type     string          `json:"type"`
-	Text     string          `json:"text,omitempty"`
-	MIMEType string          `json:"mimeType,omitempty"`
-	Data     string          `json:"data,omitempty"`
-	URI      string          `json:"uri,omitempty"`
-	Resource json.RawMessage `json:"resource,omitempty"`
-	Meta     json.RawMessage `json:"_meta,omitempty"`
+	Type        string          `json:"type"`
+	Text        string          `json:"text,omitempty"`
+	MIMEType    string          `json:"mimeType,omitempty"`
+	Data        string          `json:"data,omitempty"`
+	URI         string          `json:"uri,omitempty"`
+	Resource    json.RawMessage `json:"resource,omitempty"`
+	Annotations json.RawMessage `json:"annotations,omitempty"`
+	Name        string          `json:"name,omitempty"`
+	Title       string          `json:"title,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Size        *int64          `json:"size,omitempty"`
+	Meta        json.RawMessage `json:"_meta,omitempty"`
+}
+
+type contentBlockTextWire struct {
+	Type        string          `json:"type"`
+	Text        string          `json:"text"`
+	MIMEType    string          `json:"mimeType,omitempty"`
+	Data        string          `json:"data,omitempty"`
+	URI         string          `json:"uri,omitempty"`
+	Resource    json.RawMessage `json:"resource,omitempty"`
+	Annotations json.RawMessage `json:"annotations,omitempty"`
+	Name        string          `json:"name,omitempty"`
+	Title       string          `json:"title,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Size        *int64          `json:"size,omitempty"`
+	Meta        json.RawMessage `json:"_meta,omitempty"`
+}
+
+type contentBlockOtherWire struct {
+	Type        string          `json:"type"`
+	Text        string          `json:"text,omitempty"`
+	MIMEType    string          `json:"mimeType,omitempty"`
+	Data        string          `json:"data,omitempty"`
+	URI         string          `json:"uri,omitempty"`
+	Resource    json.RawMessage `json:"resource,omitempty"`
+	Annotations json.RawMessage `json:"annotations,omitempty"`
+	Name        string          `json:"name,omitempty"`
+	Title       string          `json:"title,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Size        *int64          `json:"size,omitempty"`
+	Meta        json.RawMessage `json:"_meta,omitempty"`
+}
+
+// MarshalJSON always emits the required MCP "text" field on text ContentBlocks
+// even when Text is "".
+func (b ContentBlock) MarshalJSON() ([]byte, error) {
+	if b.Type == "text" {
+		return json.Marshal(contentBlockTextWire(b))
+	}
+	return json.Marshal(contentBlockOtherWire(b))
 }
 
 // TextContent constructs a text ContentBlock.
@@ -140,11 +188,13 @@ type Call struct {
 }
 
 // Reply is the structured result returned by Resolver.Resolve.
-// Meta, UnavailableCause, CacheHit, and CacheEntryID are recorded privately in
-// CallReceipt and never transmitted to the MCP client.
+// ResultMeta is forwarded as the client-visible MCP wire result "_meta" object,
+// whereas Meta, UnavailableCause, CacheHit, and CacheEntryID are recorded
+// privately in CallReceipt and never transmitted to the MCP client.
 type Reply struct {
 	Content           []ContentBlock    `json:"content,omitempty"`
 	StructuredContent json.RawMessage   `json:"structuredContent,omitempty"`
+	ResultMeta        json.RawMessage   `json:"resultMeta,omitempty"`
 	IsError           bool              `json:"isError,omitempty"`
 	Completeness      Completeness      `json:"completeness,omitempty"`
 	UnavailableCause  string            `json:"unavailableCause,omitempty"`
@@ -192,6 +242,18 @@ const (
 	CallStatusResolverError CallStatus = "resolver_error"
 )
 
+// CancelSource classifies why an in-flight tools/call invocation ended in
+// timeout or cancellation.
+type CancelSource string
+
+const (
+	CancelSourceServerTimeout    CancelSource = "server_timeout"
+	CancelSourceProtocolCancel   CancelSource = "protocol_cancel"
+	CancelSourceClientDisconnect CancelSource = "client_disconnect"
+	CancelSourceLaunchRevoked    CancelSource = "launch_revoked"
+	CancelSourceServerShutdown   CancelSource = "server_shutdown"
+)
+
 // CallReceipt records the gateway-side audit receipt for one tools/call invocation.
 type CallReceipt struct {
 	CallID           string            `json:"callId"`
@@ -203,6 +265,8 @@ type CallReceipt struct {
 	ArgsDigest       string            `json:"argsDigest,omitempty"`
 	ReplyDigest      string            `json:"replyDigest,omitempty"`
 	Status           CallStatus        `json:"status"`
+	CancelSource     CancelSource      `json:"cancelSource,omitempty"`
+	CancelReason     string            `json:"cancelReason,omitempty"`
 	IsError          bool              `json:"isError,omitempty"`
 	Completeness     Completeness      `json:"completeness,omitempty"`
 	UnavailableCause string            `json:"unavailableCause,omitempty"`
@@ -214,6 +278,26 @@ type CallReceipt struct {
 	Meta             map[string]string `json:"meta,omitempty"`
 }
 
+// DeliveryReceipt records the post-commit HTTP wire write outcome for one
+// tools/call response, preserving commit-before-write CallReceipt durability.
+type DeliveryReceipt struct {
+	CallID      string    `json:"callId"`
+	RunID       string    `json:"runId,omitempty"`
+	LaunchID    string    `json:"launchId"`
+	WireBytes   int       `json:"wireBytes,omitempty"`
+	WireSHA256  string    `json:"wireSha256,omitempty"`
+	WriteOK     bool      `json:"writeOk"`
+	WriteError  string    `json:"writeError,omitempty"`
+	DeliveredAt time.Time `json:"deliveredAt,omitzero"`
+}
+
+// ReceiptRedaction controls optional redaction of private resolver metadata and
+// argument/reply digests in persisted CallReceipts.
+type ReceiptRedaction struct {
+	OmitPrivateMeta bool `json:"omitPrivateMeta,omitempty"`
+	OmitDigests     bool `json:"omitDigests,omitempty"`
+}
+
 // ToolFilter carries per-launch tool allow and disallow rules.
 type ToolFilter struct {
 	AllowedTools    []string `json:"allowedTools,omitempty"`
@@ -222,16 +306,21 @@ type ToolFilter struct {
 
 // Hooks receives synchronous gateway lifecycle and receipt persistence callbacks.
 // Non-nil errors from OnInventory or OnCallComplete propagate as receipt persistence failures.
+// OnCallDelivered runs immediately after writing the HTTP response onto the wire.
 type Hooks struct {
 	OnInventory     func(InventoryReceipt) error
 	OnCallComplete  func(CallReceipt) error
+	OnCallDelivered func(DeliveryReceipt) error
 	OnLaunchRevoked func(launchID, reason string)
 }
 
 // LaunchRegistration is returned by RegisterLaunch with the launch's minted
-// credentials, canonical catalog digest, and per-server loopback HTTP URLs.
+// credentials, gateway instance identity, canonical catalog digest, and
+// per-server loopback HTTP URLs.
 type LaunchRegistration struct {
 	LaunchID      string            `json:"launchId"`
+	InstanceID    string            `json:"instanceId,omitempty"`
+	LiveAddr      string            `json:"liveAddr,omitempty"`
 	Token         string            `json:"token,omitempty"`
 	CatalogDigest string            `json:"catalogDigest"`
 	Servers       []string          `json:"servers,omitempty"`
@@ -240,9 +329,18 @@ type LaunchRegistration struct {
 
 // GatewayHealth summarizes the live run and launch state of a gateway host.
 type GatewayHealth struct {
+	InstanceID      string   `json:"instanceId,omitempty"`
 	RunOpen         bool     `json:"runOpen"`
 	ActiveLaunches  int      `json:"activeLaunches"`
 	ActiveLaunchIDs []string `json:"activeLaunchIds,omitempty"`
+	CallTimeoutMS   int64    `json:"callTimeoutMs,omitempty"`
+}
+
+// LiveProbeResponse is returned by loopback GET /_live?launchId=<id>&instanceId=<iid>
+// without exposing tokens, bindings, or active launch lists.
+type LiveProbeResponse struct {
+	Live       bool   `json:"live"`
+	InstanceID string `json:"instanceId,omitempty"`
 }
 
 // StoreEntry is one content-addressed record persisted in a Store.
@@ -258,6 +356,9 @@ type StoreEntry struct {
 }
 
 // Store is an optional content-addressed persistence backend for resolvers.
+// Revoke records permanent anti-resurrection tombstones so a revoked key cannot
+// silently serve or accept values again; replacing a revoked answer uses a
+// versioned namespace (such as "snapshots-v2") or a generation-versioned key.
 type Store interface {
 	Lookup(ctx context.Context, namespace, key string) (StoreEntry, bool, error)
 	Put(ctx context.Context, namespace, key string, entry StoreEntry) error

@@ -5,13 +5,12 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // headlessInert: this cycle must neither read nor signal headless child
@@ -65,30 +64,18 @@ func (c *cycle) flushHeadlessSettled() {
 	}
 	paths := c.pendingSettled
 	c.pendingSettled = nil
+	roots := c.trustedRoots()
 	for _, p := range paths {
-		writeHeadlessSettled(p)
+		writeHeadlessSettled(p, roots...)
 	}
 }
 
-func writeHeadlessSettled(path string) {
+func writeHeadlessSettled(path string, roots ...string) {
 	if path == "" {
 		return
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
-	if err != nil {
-		return
-	}
-	_, werr := tmp.Write([]byte("settled\n"))
-	if cerr := tmp.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr != nil {
-		_ = os.Remove(tmp.Name())
-		return
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		_ = os.Remove(tmp.Name())
-	}
+	root := safefs.AnchorRoot(path, roots...)
+	_ = safefs.WriteFileAtomic(root, path, []byte("settled\n"), 0o600, 0o755, false)
 }
 
 // headlessOf is u's headless child started for its latest offer, nil when
@@ -127,7 +114,7 @@ func (c *cycle) headlessLive(u *unit) bool {
 	if hs == nil {
 		return false
 	}
-	switch c.e.headlessProcess().State(*hs) {
+	switch c.headlessProc().State(*hs) {
 	case HeadlessExited:
 		return false
 	case HeadlessUnknown, HeadlessPending:
@@ -144,8 +131,8 @@ func (c *cycle) pastFetchBound(u *unit) bool {
 
 // errTailText is the last lines of a child's stderr as one quoted line, ""
 // when it holds none.
-func errTailText(path string) string {
-	lines := errLogExcerpt(path)
+func errTailText(path string, roots ...string) string {
+	lines := errLogExcerpt(path, roots...)
 	if len(lines) == 0 {
 		return ""
 	}
@@ -170,10 +157,11 @@ func formatFailedMCP(failed []harness.HeadlessMCPServer) string {
 	return b.String()
 }
 
-func readLaunchInitEval(harnessName, outPath, statusPath string) initEvalResult {
+func readLaunchInitEval(harnessName, outPath, statusPath string, roots ...string) initEvalResult {
 	var res initEvalResult
 	if statusPath != "" {
-		if st, err := readHeadlessStatus(statusPath); err == nil {
+		root := safefs.AnchorRoot(statusPath, roots...)
+		if st, err := readHeadlessStatusIn(root, statusPath); err == nil {
 			res.Failed = st.MCPFailed
 			res.ToolViolations = st.MCPToolViolations
 			res.ParityMismatch = st.MCPParityMismatch
@@ -195,7 +183,8 @@ func readLaunchInitEval(harnessName, outPath, statusPath string) initEvalResult 
 	}
 	var pol supervisorInitPolicy
 	if statusPath != "" {
-		if loaded, err := readInitPolicy(headlessInitPolicyPath(statusPath)); err == nil && loaded.Harness != "" {
+		polPath := headlessInitPolicyPath(statusPath)
+		if loaded, err := readInitPolicyIn(safefs.AnchorRoot(polPath, roots...), polPath); err == nil && loaded.Harness != "" {
 			pol = loaded
 		}
 	}
@@ -213,7 +202,7 @@ func (c *cycle) initHealthEval(hs HeadlessStartedData) initEvalResult {
 	if !hs.MCPCheck || c.headless().customCmd(hs.Harness) != nil {
 		return initEvalResult{}
 	}
-	return readLaunchInitEval(hs.Harness, hs.Out, hs.Status)
+	return readLaunchInitEval(hs.Harness, hs.Out, hs.Status, c.trustedRoots()...)
 }
 
 func (c *cycle) failedMCPServers(hs HeadlessStartedData) []harness.HeadlessMCPServer {
@@ -299,7 +288,7 @@ func (c *cycle) loseGoneHeadless() error {
 		hs := headlessOf(u)
 		if !in.Settled && hs != nil && u.State.live() && u.Recovery == nil && u.PendingResume == nil && !u.waveClaim() {
 			if eval := c.initHealthEval(*hs); eval.hasFault() {
-				p := c.e.headlessProcess()
+				p := c.headlessProc()
 				state := pollRetiredHeadlessState(p, *hs)
 				if state != HeadlessExited {
 					_ = p.Stop(*hs)
@@ -337,16 +326,17 @@ func (c *cycle) loseGoneHeadless() error {
 		if hs == nil || !u.State.claimed() || u.Claim == nil || u.Recovery != nil || u.PendingResume != nil || u.waveClaim() {
 			continue
 		}
-		p := c.e.headlessProcess()
+		p := c.headlessProc()
 		state := pollRetiredHeadlessState(p, *hs)
 		if state != HeadlessExited {
 			continue // running, draining, or unknown: the lease decides, not a guess
 		}
-		cause := fmt.Sprintf("the headless %s child of %s (pid %d) exited with no done or failed%s", hs.Harness, u.Name, hs.Pid, errTailText(hs.ErrLog))
+		roots := c.trustedRoots()
+		cause := fmt.Sprintf("the headless %s child of %s (pid %d) exited with no done or failed%s", hs.Harness, u.Name, hs.Pid, errTailText(hs.ErrLog, roots...))
 		if hs.Pid == 0 {
 			// A single-shot spawn's launch record with no process: the
 			// spawn ended after the claim and before it recorded a child.
-			cause = fmt.Sprintf("the spawn of the headless %s child of %s claimed the unit and recorded no started process%s", hs.Harness, u.Name, errTailText(hs.ErrLog))
+			cause = fmt.Sprintf("the spawn of the headless %s child of %s claimed the unit and recorded no started process%s", hs.Harness, u.Name, errTailText(hs.ErrLog, roots...))
 		}
 		if in.Settled {
 			if err := c.withdrawSettledUnit(in, cause); err != nil {
@@ -378,7 +368,7 @@ func (c *cycle) killHeadless(u *unit) bool {
 	if hs == nil {
 		return false
 	}
-	p := c.e.headlessProcess()
+	p := c.headlessProc()
 	st := p.State(*hs)
 	if st == HeadlessExited {
 		return false
@@ -433,7 +423,7 @@ func (c *cycle) killAllHeadless() {
 		}
 		c.killHeadless(in.Unit)
 	}
-	p := c.e.headlessProcess()
+	p := c.headlessProc()
 	for name, hs := range c.st.retiredHeadless {
 		if c.st.isHeadlessFinal(name) {
 			continue
@@ -460,6 +450,71 @@ func (c *cycle) stopGatewayLaunchesOnClose(reason string) (map[string]bool, []He
 	return c.stopHeadlessLaunchesScoped(reason, true)
 }
 
+func (c *cycle) cleanupEndedGatewayLaunches(reason string) []HeadlessStartedData {
+	if c == nil || c.headlessInert() || c.st == nil {
+		return nil
+	}
+	stopReason := cmp.Or(reason, LostCauseStopped)
+	p := c.headlessProc()
+	gw := c.e.opts.MCPGateway
+	gctx := c.gatewayCtx(c.ctxOrBg())
+	runDir := c.gatewayRunDir()
+	cfgDir, cfgPrefix := c.gatewayLaunchConfigLocation(runDir)
+	var stillRunning []HeadlessStartedData
+	cleanOne := func(name string, hs HeadlessStartedData) {
+		if hs.LaunchID != "" {
+			if gw != nil && !c.e.isGatewayLaunchRevoked(hs.LaunchID) {
+				if gw.RevokeLaunch(gctx, hs.LaunchID, stopReason) == nil {
+					c.e.markGatewayLaunchRevoked(hs.LaunchID)
+				}
+			}
+			removeGatewayLaunchConfigAt(runDir, cfgDir, cfgPrefix, hs.LaunchID)
+		}
+		exited := (name != "" && c.st.isHeadlessFinal(name)) || p.State(hs) == HeadlessExited
+		if !exited && hs.LaunchID != "" {
+			hsCopy := hs
+			hsCopy.SingleShot = true
+			_ = p.Stop(hsCopy)
+			if p.State(hsCopy) != HeadlessExited {
+				stillRunning = append(stillRunning, hsCopy)
+			} else {
+				exited = true
+			}
+		}
+		if exited {
+			if dirID := hs.gatewayLaunchDirID(); dirID != "" {
+				removeGatewayLaunchDir(runDir, dirID)
+			}
+		}
+	}
+	for _, id := range slices.Clone(c.st.order) {
+		in := c.st.insts[id]
+		if in == nil || in.Unit == nil || !c.untilUnitAllows(in) {
+			continue
+		}
+		if hsPtr := effectiveHeadlessOf(in.Unit); hsPtr != nil && hsPtr.LaunchID != "" {
+			cleanOne(in.Unit.Name, *hsPtr)
+		}
+	}
+	for name, end := range c.st.endedUnits {
+		if end.Headless != nil && end.Headless.LaunchID != "" {
+			cleanOne(name, *end.Headless)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.st.retiredNeedStop)) {
+		if hs := c.st.retiredNeedStop[name]; hs.LaunchID != "" {
+			cleanOne(name, hs)
+		}
+	}
+	for name, hs := range c.st.retiredHeadless {
+		if hs.LaunchID != "" {
+			cleanOne(name, hs)
+		}
+	}
+	_ = c.sweepUnreferencedGatewayLaunches(gctx, gw, runDir, nil, nil, nil)
+	return stillRunning
+}
+
 func (c *cycle) stopHeadlessLaunchesScoped(reason string, gatewayOnly bool) (map[string]bool, []HeadlessStartedData, error) {
 	if c.headlessInert() {
 		return nil, nil, nil
@@ -476,10 +531,11 @@ func (c *cycle) stopHeadlessLaunchesScoped(reason string, gatewayOnly bool) (map
 		}
 		stoppedUnits[name] = true
 	}
-	p := c.e.headlessProcess()
+	p := c.headlessProc()
 	gw := c.e.opts.MCPGateway
 	gctx := c.gatewayCtx(c.ctxOrBg())
 	runDir := c.gatewayRunDir()
+	cfgDir, cfgPrefix := c.gatewayLaunchConfigLocation(runDir)
 	revokeHS := func(hs HeadlessStartedData, knownFinal bool) {
 		if hs.LaunchID != "" {
 			if gw != nil {
@@ -487,7 +543,7 @@ func (c *cycle) stopHeadlessLaunchesScoped(reason string, gatewayOnly bool) (map
 					c.e.markGatewayLaunchRevoked(hs.LaunchID)
 				}
 			}
-			removeGatewayLaunchConfig(runDir, hs.LaunchID)
+			removeGatewayLaunchConfigAt(runDir, cfgDir, cfgPrefix, hs.LaunchID)
 		}
 		if dirID := hs.gatewayLaunchDirID(); dirID != "" && (knownFinal || p.State(hs) == HeadlessExited) {
 			removeGatewayLaunchDir(runDir, dirID)
@@ -693,7 +749,7 @@ func (c *cycle) harvestHeadlessUsage(forceStopped map[string]bool) error {
 	if c.headlessInert() || !c.canHarvestHeadlessState() || len(c.st.retiredHeadless) == 0 {
 		return nil
 	}
-	p := c.e.headlessProcess()
+	p := c.headlessProc()
 	var harvestErr error
 	c.st.eachUnfinalizedHeadless(func(name string, hs HeadlessStartedData) bool {
 		in, ok := c.harvestableHeadlessInst(name)
@@ -769,6 +825,14 @@ func (c *cycle) harvestHeadlessUsage(forceStopped map[string]bool) error {
 // then runs one locked harvestHeadlessUsage pass to commit final stream usage.
 func (e *Engine) DrainEndedHeadless(run RunID, maxWait time.Duration) {
 	e.drainHeadlessUnits(run, nil, maxWait, true)
+	if e != nil && !e.recordedReplay && run != "" {
+		_ = e.withReadOnly(run, func(c *cycle) error {
+			if c.st != nil && c.st.ended && !c.headlessInert() {
+				_ = c.sweepUnreferencedGatewayLaunches(c.gatewayCtx(context.Background()), e.opts.MCPGateway, c.gatewayRunDir(), nil, nil, nil)
+			}
+			return nil
+		})
+	}
 }
 
 type pendingHeadless struct {
@@ -794,14 +858,15 @@ func (e *Engine) drainHeadlessUnitsCtx(ctx context.Context, run RunID, filter ma
 	}
 	from := time.Now()
 	var pending []pendingHeadless
-	var runDir string
+	var runDir, cfgDir, cfgPrefix string
 	readyToHarvest := false
 	err := e.withReadOnly(run, func(c *cycle) error {
 		runDir = c.gatewayRunDir()
+		cfgDir, cfgPrefix = c.gatewayLaunchConfigLocation(runDir)
 		if !c.canHarvestHeadlessState() {
 			return nil
 		}
-		p := c.e.headlessProcess()
+		p := c.headlessProc()
 		c.st.eachUnfinalizedHeadless(func(name string, hs HeadlessStartedData) bool {
 			if filter != nil && !filter[name] {
 				return true
@@ -813,6 +878,9 @@ func (e *Engine) drainHeadlessUnitsCtx(ctx context.Context, run RunID, filter ma
 				pending = append(pending, pendingHeadless{name: name, hs: hs})
 			} else {
 				readyToHarvest = true
+				if hs.LaunchID != "" {
+					removeGatewayLaunchConfigAt(runDir, cfgDir, cfgPrefix, hs.LaunchID)
+				}
 				if dirID := hs.gatewayLaunchDirID(); dirID != "" {
 					removeGatewayLaunchDir(runDir, dirID)
 				}
@@ -835,7 +903,7 @@ func (e *Engine) drainHeadlessUnitsCtx(ctx context.Context, run RunID, filter ma
 		by = ld
 	}
 	pollDeadline := drainPollDeadline(from, by)
-	p := e.headlessProcess()
+	p := e.headlessProcessForLaunch("", "", "", e.trustedRoots(run)...)
 	stopped := make([]bool, len(pending))
 	var forceStopped map[string]bool
 	stepPending := func(forceStop bool) bool {
@@ -854,6 +922,9 @@ func (e *Engine) drainHeadlessUnitsCtx(ctx context.Context, run RunID, filter ma
 				st = p.State(item.hs)
 			}
 			if st == HeadlessExited {
+				if item.hs.LaunchID != "" {
+					removeGatewayLaunchConfigAt(runDir, cfgDir, cfgPrefix, item.hs.LaunchID)
+				}
 				if dirID := item.hs.gatewayLaunchDirID(); dirID != "" {
 					removeGatewayLaunchDir(runDir, dirID)
 				}
@@ -947,14 +1018,15 @@ func (e *Engine) waitHeadlessLaunchesExitedCtx(ctx context.Context, launches []H
 	}
 }
 
-func (e *Engine) cleanupExitedGatewayLaunches(runDir string, launches []HeadlessStartedData) {
+func (e *Engine) cleanupExitedGatewayLaunches(run RunID, runDir string, launches []HeadlessStartedData) {
 	if e == nil || e.recordedReplay || runDir == "" || len(launches) == 0 {
 		return
 	}
+	cfgDir, cfgPrefix := e.gatewayLaunchConfigLocationFor(run, runDir)
 	p := e.headlessProcess()
 	for _, hs := range launches {
 		if hs.LaunchID != "" {
-			removeGatewayLaunchConfig(runDir, hs.LaunchID)
+			removeGatewayLaunchConfigAt(runDir, cfgDir, cfgPrefix, hs.LaunchID)
 		}
 		if dirID := hs.gatewayLaunchDirID(); dirID != "" && p.State(hs) == HeadlessExited {
 			removeGatewayLaunchDir(runDir, dirID)

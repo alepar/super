@@ -1,18 +1,24 @@
 package fsstore_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw/fsstore"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw/storetest"
 )
 
 func TestFSStoreValidationQuarantineAndAntiResurrection(t *testing.T) {
@@ -255,4 +261,239 @@ func TestFSStoreMultiProcessFlockAndQuarantineUniqueness(t *testing.T) {
 	if _, live, err := store.Lookup(ctx, "mp-ns", "revoked-key"); err != nil || live {
 		t.Fatalf("Lookup(revoked-key) = (live=%v, err=%v), want miss", live, err)
 	}
+}
+
+func TestFSStoreConformance(t *testing.T) {
+	storetest.RunConformance(t, func(t *testing.T) mcpgw.Store {
+		s, err := fsstore.Open(filepath.Join(t.TempDir(), "conf"))
+		if err != nil {
+			t.Fatalf("fsstore.Open: %v", err)
+		}
+		return s
+	})
+	storetest.RunPersistentConformance(t, func(t *testing.T, root string) mcpgw.Store {
+		s, err := fsstore.Open(root)
+		if err != nil {
+			t.Fatalf("fsstore.Open(%s): %v", root, err)
+		}
+		return s
+	})
+}
+
+func TestFSStoreLegacyReadCorruptionAndDigestModes(t *testing.T) {
+	ctx := context.Background()
+	root := filepath.Join(t.TempDir(), "modes")
+
+	store, err := fsstore.Open(root)
+	if err != nil {
+		t.Fatalf("fsstore.Open: %v", err)
+	}
+
+	// 1. Exact on-disk encoding preserves HTML characters unescaped in metadata and exact bytes in payload.
+	htmlPayload := json.RawMessage("{\n  \"expr\": \"a < b && c > d\"\n}")
+	htmlDigest, err := mcpgw.CanonicalJSONDigest(htmlPayload)
+	if err != nil {
+		t.Fatalf("CanonicalJSONDigest: %v", err)
+	}
+	if err := store.Put(ctx, "exact", "html-key", mcpgw.StoreEntry{
+		Digest:  htmlDigest,
+		Payload: htmlPayload,
+		Meta:    map[string]string{"note": "<tag>&val</tag>"},
+	}); err != nil {
+		t.Fatalf("Put html-key: %v", err)
+	}
+	sum := sha256.Sum256([]byte("html-key"))
+	hexKey := hex.EncodeToString(sum[:])
+	entryPath := filepath.Join(root, "exact", hexKey[:2], hexKey+".json")
+	onDisk, err := os.ReadFile(entryPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", entryPath, err)
+	}
+	if strings.Contains(string(onDisk), `\u003c`) || !strings.Contains(string(onDisk), `<tag>&val</tag>`) {
+		t.Fatalf("expected SetEscapeHTML(false) on disk, got %s", string(onDisk))
+	}
+
+	// 2. Legacy entry file without payloadB64 loads cleanly and verifies digest.
+	legacyKey := "legacy-key"
+	legacySum := sha256.Sum256([]byte(legacyKey))
+	legacyHex := hex.EncodeToString(legacySum[:])
+	legacyDir := filepath.Join(root, "exact", legacyHex[:2])
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	legacyPayload := json.RawMessage(`{"legacy":true}`)
+	legacyDigest, _ := mcpgw.CanonicalJSONDigest(legacyPayload)
+	legacyRaw := fmt.Sprintf(`{"namespace":"exact","key":%q,"digest":%q,"payload":%s}`+"\n", legacyKey, legacyDigest, string(legacyPayload))
+	legacyPath := filepath.Join(legacyDir, legacyHex+".json")
+	if err := os.WriteFile(legacyPath, []byte(legacyRaw), 0o600); err != nil {
+		t.Fatalf("WriteFile legacy: %v", err)
+	}
+	gotLegacy, ok, err := store.Lookup(ctx, "exact", legacyKey)
+	if err != nil || !ok || string(gotLegacy.Payload) != string(legacyPayload) {
+		t.Fatalf("Lookup legacy = (%+v, ok=%v, err=%v)", gotLegacy, ok, err)
+	}
+
+	// 3. On-disk payload corruption triggers ErrStoreDigestMismatch on Lookup and LookupRaw.
+	corruptRaw := fmt.Sprintf(`{"namespace":"exact","key":%q,"digest":%q,"payload":{"legacy":false}}`+"\n", legacyKey, legacyDigest)
+	if err := os.WriteFile(legacyPath, []byte(corruptRaw), 0o600); err != nil {
+		t.Fatalf("WriteFile corrupt: %v", err)
+	}
+	if _, _, err := store.Lookup(ctx, "exact", legacyKey); !errors.Is(err, mcpgw.ErrStoreDigestMismatch) {
+		t.Fatalf("Lookup corrupt = %v, want ErrStoreDigestMismatch", err)
+	}
+	if _, _, err := store.LookupRaw(ctx, "exact", legacyKey); !errors.Is(err, mcpgw.ErrStoreDigestMismatch) {
+		t.Fatalf("LookupRaw corrupt = %v, want ErrStoreDigestMismatch", err)
+	}
+
+	// 4. RawSHA256Digest verifies exact byte SHA-256 rather than canonical JSON equivalence.
+	rawRoot := filepath.Join(t.TempDir(), "raw-sha")
+	rawStore, err := fsstore.Open(rawRoot, fsstore.WithDigestFunc(fsstore.RawSHA256Digest))
+	if err != nil {
+		t.Fatalf("Open RawSHA256Digest: %v", err)
+	}
+	exactBytes := []byte("  {\"b\": 1, \"a\": 2}\n")
+	rawDigest, _ := fsstore.RawSHA256Digest(exactBytes)
+	canonDigest, _ := mcpgw.CanonicalJSONDigest(exactBytes)
+	if err := rawStore.Put(ctx, "raw", "k1", mcpgw.StoreEntry{
+		Digest:  canonDigest,
+		Payload: exactBytes,
+	}); !errors.Is(err, mcpgw.ErrStoreDigestMismatch) {
+		t.Fatalf("RawSHA256Digest Put with canonical digest = %v, want ErrStoreDigestMismatch", err)
+	}
+	if err := rawStore.Put(ctx, "raw", "k1", mcpgw.StoreEntry{
+		Digest:  rawDigest,
+		Payload: exactBytes,
+	}); err != nil {
+		t.Fatalf("RawSHA256Digest Put = %v", err)
+	}
+	gotRaw, ok, err := rawStore.Lookup(ctx, "raw", "k1")
+	if err != nil || !ok || !bytes.Equal(gotRaw.Payload, exactBytes) {
+		t.Fatalf("RawSHA256Digest Lookup = (%q, ok=%v, err=%v)", string(gotRaw.Payload), ok, err)
+	}
+
+	// 5. OpaqueDigest accepts caller-supplied opaque version tags without payload hashing.
+	opaqueRoot := filepath.Join(t.TempDir(), "opaque")
+	opaqueStore, err := fsstore.Open(opaqueRoot, fsstore.WithDigestFunc(fsstore.OpaqueDigest))
+	if err != nil {
+		t.Fatalf("Open OpaqueDigest: %v", err)
+	}
+	if err := opaqueStore.Put(ctx, "opaque", "k1", mcpgw.StoreEntry{
+		Digest:  "etag-v1",
+		Payload: []byte(`{"ok":true}`),
+	}); err != nil {
+		t.Fatalf("OpaqueDigest Put = %v", err)
+	}
+	gotOpaque, ok, err := opaqueStore.Lookup(ctx, "opaque", "k1")
+	if err != nil || !ok || gotOpaque.Digest != "etag-v1" {
+		t.Fatalf("OpaqueDigest Lookup = (%+v, ok=%v, err=%v)", gotOpaque, ok, err)
+	}
+}
+
+func TestFSStoreLeaseContentionRenewalExpiryAndCrashRecovery(t *testing.T) {
+	if os.Getenv("FSSTORE_CRASH_LEASE_HELPER") == "1" {
+		root := os.Getenv("FSSTORE_CRASH_LEASE_ROOT")
+		ready := os.Getenv("FSSTORE_CRASH_LEASE_READY")
+		s, err := fsstore.Open(root)
+		if err != nil {
+			os.Exit(2)
+		}
+		_, err = s.AcquireLease(context.Background(), "leases", "crash-key", 30*time.Second)
+		if err != nil {
+			os.Exit(3)
+		}
+		_ = os.WriteFile(ready, []byte("ok"), 0o600)
+		time.Sleep(100 * time.Millisecond)
+		os.Exit(1) // Leave fd open at process death so kernel releases flock immediately.
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	root := filepath.Join(t.TempDir(), "leases")
+	s1, err := fsstore.Open(root)
+	if err != nil {
+		t.Fatalf("Open s1: %v", err)
+	}
+	s2, err := fsstore.Open(root)
+	if err != nil {
+		t.Fatalf("Open s2: %v", err)
+	}
+
+	// 1. Exclusive contention + renewal + release.
+	l1, err := s1.AcquireLease(ctx, "leases", "k1", 500*time.Millisecond)
+	if err != nil || l1.Owner() == "" {
+		t.Fatalf("AcquireLease l1: %v", err)
+	}
+	if _, ok, err := s2.TryAcquireLease(ctx, "leases", "k1", 500*time.Millisecond); err != nil || ok {
+		t.Fatalf("TryAcquireLease while held = (ok=%v, err=%v), want false", ok, err)
+	}
+	prevExp := l1.ExpiresAt()
+	time.Sleep(15 * time.Millisecond)
+	if err := l1.Renew(time.Second); err != nil || !l1.ExpiresAt().After(prevExp) {
+		t.Fatalf("Renew l1 = %v (exp %v vs %v)", err, l1.ExpiresAt(), prevExp)
+	}
+	if err := l1.Release(); err != nil {
+		t.Fatalf("Release l1: %v", err)
+	}
+	if err := l1.Release(); err != nil {
+		t.Fatalf("idempotent second Release l1: %v", err)
+	}
+	if err := l1.Renew(time.Second); !errors.Is(err, fsstore.ErrLeaseExpired) {
+		t.Fatalf("Renew after Release = %v, want ErrLeaseExpired", err)
+	}
+
+	// 2. Hung-but-alive TTL expiration replacement fences the stale holder.
+	hungLease, err := s1.AcquireLease(ctx, "leases", "ttl-key", 60*time.Millisecond)
+	if err != nil {
+		t.Fatalf("AcquireLease hungLease: %v", err)
+	}
+	defer func() { _ = hungLease.Release() }()
+	time.Sleep(90 * time.Millisecond)
+
+	reclaimed, ok, err := s2.TryAcquireLease(ctx, "leases", "ttl-key", time.Second)
+	if err != nil || !ok {
+		t.Fatalf("TryAcquireLease after TTL expiry = (ok=%v, err=%v), want true", ok, err)
+	}
+	// Stale hungLease cannot Renew or unlink the replacement lease's file.
+	if err := hungLease.Renew(time.Second); !errors.Is(err, fsstore.ErrLeaseExpired) {
+		t.Fatalf("stale hungLease.Renew = %v, want ErrLeaseExpired", err)
+	}
+	_ = hungLease.Release()
+	if err := reclaimed.Renew(time.Second); err != nil {
+		t.Fatalf("reclaimed.Renew after stale Release = %v, want nil", err)
+	}
+	if err := reclaimed.Release(); err != nil {
+		t.Fatalf("reclaimed.Release: %v", err)
+	}
+
+	// 3. Subprocess crash recovery via kernel flock release well before 30s TTL.
+	readyPath := filepath.Join(t.TempDir(), "crash-ready")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestFSStoreLeaseContentionRenewalExpiryAndCrashRecovery$")
+	cmd.Env = append(os.Environ(),
+		"FSSTORE_CRASH_LEASE_HELPER=1",
+		"FSSTORE_CRASH_LEASE_ROOT="+root,
+		"FSSTORE_CRASH_LEASE_READY="+readyPath,
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start helper: %v", err)
+	}
+	for {
+		if _, err := os.Stat(readyPath); err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("timed out waiting for crash helper lease")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := time.Now()
+	recovered, err := s2.AcquireLease(ctx, "leases", "crash-key", time.Second)
+	_ = cmd.Wait()
+	if err != nil {
+		t.Fatalf("AcquireLease after helper crash: %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("AcquireLease after crash took %v, expected immediate flock release", time.Since(start))
+	}
+	_ = recovered.Release()
 }

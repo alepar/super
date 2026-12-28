@@ -15,6 +15,7 @@ import (
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 )
 
@@ -33,24 +34,28 @@ const (
 // CorrelatedMCPCall pairs one gateway CallReceipt with its correlated harness
 // stream observation state.
 type CorrelatedMCPCall struct {
-	Receipt            mcpgw.CallReceipt   `json:"receipt"`
-	Harness            string              `json:"harness,omitempty"`
-	DeliveryState      ClientDeliveryState `json:"deliveryState"`
-	StreamCallID       string              `json:"streamCallId,omitempty"`
-	StreamStatus       string              `json:"streamStatus,omitempty"`
-	StreamSeqIndex     int                 `json:"streamSeqIndex,omitempty"`
-	RecoveredByCallID  string              `json:"recoveredByCallId,omitempty"`
-	UnobservableReason string              `json:"unobservableReason,omitempty"`
+	Receipt            mcpgw.CallReceipt      `json:"receipt"`
+	Delivery           *mcpgw.DeliveryReceipt `json:"delivery,omitempty"`
+	Harness            string                 `json:"harness,omitempty"`
+	DeliveryState      ClientDeliveryState    `json:"deliveryState"`
+	StreamCallID       string                 `json:"streamCallId,omitempty"`
+	StreamStatus       string                 `json:"streamStatus,omitempty"`
+	StreamSeqIndex     int                    `json:"streamSeqIndex,omitempty"`
+	RecoveredByCallID  string                 `json:"recoveredByCallId,omitempty"`
+	UnobservableReason string                 `json:"unobservableReason,omitempty"`
+	AmbiguousDuplicate bool                   `json:"ambiguousDuplicate,omitempty"`
+	GatewayLost        bool                   `json:"gatewayLost,omitempty"`
 }
 
 // MCPTelemetrySummary aggregates call counts across statuses, delivery states,
 // and harnesses for one run.
 type MCPTelemetrySummary struct {
-	TotalCalls      int            `json:"totalCalls"`
-	ByStatus        map[string]int `json:"byStatus,omitempty"`
-	ByDeliveryState map[string]int `json:"byDeliveryState,omitempty"`
-	ByHarness       map[string]int `json:"byHarness,omitempty"`
-	RecoveredCount  int            `json:"recoveredCount,omitempty"`
+	TotalCalls              int            `json:"totalCalls"`
+	ByStatus                map[string]int `json:"byStatus,omitempty"`
+	ByDeliveryState         map[string]int `json:"byDeliveryState,omitempty"`
+	ByHarness               map[string]int `json:"byHarness,omitempty"`
+	RecoveredCount          int            `json:"recoveredCount,omitempty"`
+	AmbiguousDuplicateCount int            `json:"ambiguousDuplicateCount,omitempty"`
 }
 
 // MCPTelemetryReport is the pure derived two-state MCP delivery telemetry report
@@ -58,6 +63,7 @@ type MCPTelemetrySummary struct {
 type MCPTelemetryReport struct {
 	Run               RunID                    `json:"run"`
 	TelemetryComplete bool                     `json:"telemetryComplete"`
+	GatewayLost       bool                     `json:"gatewayLost,omitempty"`
 	IncompleteReasons []string                 `json:"incompleteReasons,omitempty"`
 	Inventories       []mcpgw.InventoryReceipt `json:"inventories,omitempty"`
 	Calls             []CorrelatedMCPCall      `json:"calls,omitempty"`
@@ -66,6 +72,43 @@ type MCPTelemetryReport struct {
 
 func mcpGatewayReceiptsPath(runDir string) string {
 	return filepath.Join(runDir, "mcpgw", "receipts.jsonl")
+}
+
+func (e *Engine) configuredMCPGatewayReceiptsDir() string {
+	if e == nil {
+		return ""
+	}
+	if e.opts.MCPGatewayReceiptsDir != "" {
+		return e.opts.MCPGatewayReceiptsDir
+	}
+	if e.opts.MCPGatewayConfig != nil && e.opts.MCPGatewayConfig.ReceiptsDir != "" {
+		return e.opts.MCPGatewayConfig.ReceiptsDir
+	}
+	if e.opts.env != nil {
+		if v := e.opts.env(MCPGatewayReceiptsDirVar); v != "" {
+			return v
+		}
+	} else if !e.recordedReplay {
+		if v := os.Getenv(MCPGatewayReceiptsDirVar); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (e *Engine) mcpGatewayReceiptsPathFor(run RunID, runDir string) (anchorRoot, path string) {
+	if dir := e.configuredMCPGatewayReceiptsDir(); dir != "" {
+		if !form.IsSafeSinglePathSegment(string(run)) {
+			return "", ""
+		}
+		cleanDir := filepath.Clean(dir)
+		return cleanDir, filepath.Join(cleanDir, string(run), "receipts.jsonl")
+	}
+	if runDir == "" {
+		return "", ""
+	}
+	p := mcpGatewayReceiptsPath(runDir)
+	return safefs.AnchorRoot(p, append(e.trustedRoots(run), runDir)...), p
 }
 
 func (e *Engine) resolveRunDir(run RunID) string {
@@ -102,22 +145,24 @@ func journalRunDir(j Journal, run RunID) string {
 }
 
 type telemetryLaunch struct {
-	launchID      string
-	isSeed        bool
-	unit          string
-	instance      string
-	state         string
-	attempt       int
-	pid           int
-	harness       string
-	home          string
-	session       string
-	out           string
-	ephemeral     bool
-	catalogDigest string
-	servers       []string
-	startedAt     time.Time
-	commitAt      time.Time
+	launchID          string
+	isSeed            bool
+	unit              string
+	instance          string
+	state             string
+	attempt           int
+	pid               int
+	harness           string
+	home              string
+	session           string
+	out               string
+	ephemeral         bool
+	catalogDigest     string
+	servers           []string
+	gatewayInstanceID string
+	gatewayLost       bool
+	startedAt         time.Time
+	commitAt          time.Time
 }
 
 func mergeStringSet(dst []string, add []string) []string {
@@ -160,10 +205,13 @@ func collectTelemetryLaunches(recs []JournalRecord) (started *RunStartedData, or
 			m[key] = list
 		}
 	}
-	closeLaunch := func(lid string, at time.Time) {
+	closeLaunchWithLoss := func(lid string, at time.Time, lost bool) {
 		l := byID[lid]
 		if l == nil {
 			return
+		}
+		if lost {
+			l.gatewayLost = true
 		}
 		if l.commitAt.IsZero() && !at.IsZero() {
 			l.commitAt = at
@@ -173,17 +221,20 @@ func collectTelemetryLaunches(recs []JournalRecord) (started *RunStartedData, or
 		}
 		removeOpenID(openByInst, l.instance, lid)
 	}
-	closeByUnit := func(unitName, fallbackInst string, at time.Time) {
+	closeLaunch := func(lid string, at time.Time) {
+		closeLaunchWithLoss(lid, at, false)
+	}
+	closeByUnitWithLoss := func(unitName, fallbackInst string, at time.Time, lost bool) {
 		if unitName != "" {
 			if lids := slices.Clone(openByUnit[unitName]); len(lids) > 0 {
 				for _, lid := range lids {
-					closeLaunch(lid, at)
+					closeLaunchWithLoss(lid, at, lost)
 				}
 				return
 			}
 		}
 		for _, lid := range slices.Clone(openByInst[fallbackInst]) {
-			closeLaunch(lid, at)
+			closeLaunchWithLoss(lid, at, lost)
 		}
 	}
 	closeByInst := func(inst string, at time.Time) {
@@ -217,20 +268,21 @@ func collectTelemetryLaunches(recs []JournalRecord) (started *RunStartedData, or
 					}
 				}
 				l := &telemetryLaunch{
-					launchID:      d.LaunchID,
-					unit:          d.Name,
-					instance:      r.Instance,
-					state:         r.State,
-					attempt:       r.Attempt,
-					pid:           d.Pid,
-					harness:       d.Harness,
-					home:          d.Home,
-					session:       d.Session,
-					out:           d.Out,
-					ephemeral:     d.Ephemeral,
-					catalogDigest: d.GatewayCatalogDigest,
-					servers:       mergeStringSet(nil, d.GatewayServers),
-					startedAt:     r.At,
+					launchID:          d.LaunchID,
+					unit:              d.Name,
+					instance:          r.Instance,
+					state:             r.State,
+					attempt:           r.Attempt,
+					pid:               d.Pid,
+					harness:           d.Harness,
+					home:              d.Home,
+					session:           d.Session,
+					out:               d.Out,
+					ephemeral:         d.Ephemeral,
+					catalogDigest:     d.GatewayCatalogDigest,
+					servers:           mergeStringSet(nil, d.GatewayServers),
+					gatewayInstanceID: d.GatewayInstanceID,
+					startedAt:         r.At,
 				}
 				byID[d.LaunchID] = l
 				order = append(order, d.LaunchID)
@@ -257,6 +309,7 @@ func collectTelemetryLaunches(recs []JournalRecord) (started *RunStartedData, or
 			existing.out = cmp.Or(d.Out, existing.out)
 			existing.ephemeral = existing.ephemeral || d.Ephemeral
 			existing.catalogDigest = cmp.Or(d.GatewayCatalogDigest, existing.catalogDigest)
+			existing.gatewayInstanceID = cmp.Or(d.GatewayInstanceID, existing.gatewayInstanceID)
 			existing.servers = mergeStringSet(existing.servers, d.GatewayServers)
 			if existing.startedAt.IsZero() && !r.At.IsZero() {
 				existing.startedAt = r.At
@@ -269,15 +322,16 @@ func collectTelemetryLaunches(recs []JournalRecord) (started *RunStartedData, or
 			existing, seen := byID[d.LaunchID]
 			if !seen {
 				l := &telemetryLaunch{
-					launchID:      d.LaunchID,
-					isSeed:        true,
-					harness:       d.Harness,
-					home:          d.Home,
-					session:       d.Session,
-					out:           d.Out,
-					catalogDigest: d.GatewayCatalogDigest,
-					servers:       mergeStringSet(nil, d.GatewayServers),
-					startedAt:     r.At,
+					launchID:          d.LaunchID,
+					isSeed:            true,
+					harness:           d.Harness,
+					home:              d.Home,
+					session:           d.Session,
+					out:               d.Out,
+					catalogDigest:     d.GatewayCatalogDigest,
+					servers:           mergeStringSet(nil, d.GatewayServers),
+					gatewayInstanceID: d.GatewayInstanceID,
+					startedAt:         r.At,
 				}
 				if !d.Reserved {
 					l.commitAt = r.At
@@ -292,6 +346,7 @@ func collectTelemetryLaunches(recs []JournalRecord) (started *RunStartedData, or
 			existing.session = cmp.Or(d.Session, existing.session)
 			existing.out = cmp.Or(d.Out, existing.out)
 			existing.catalogDigest = cmp.Or(d.GatewayCatalogDigest, existing.catalogDigest)
+			existing.gatewayInstanceID = cmp.Or(d.GatewayInstanceID, existing.gatewayInstanceID)
 			existing.servers = mergeStringSet(existing.servers, d.GatewayServers)
 			if !d.Reserved && existing.commitAt.IsZero() {
 				existing.commitAt = r.At
@@ -319,12 +374,16 @@ func collectTelemetryLaunches(recs []JournalRecord) (started *RunStartedData, or
 			}
 		case JournalAttemptLost, JournalWithdrawn, JournalUnitHeld, JournalLateVote:
 			var d struct {
-				Name string
+				Name   string
+				Cause  string
+				Reason string
 			}
 			if len(r.Data) > 0 {
 				_ = json.Unmarshal(r.Data, &d)
 			}
-			closeByUnit(d.Name, r.Instance, r.At)
+			gwLost := (r.Kind == JournalAttemptLost && d.Cause == LostCauseGatewayLost) ||
+				(r.Kind == JournalWithdrawn && d.Reason == LostCauseGatewayLost)
+			closeByUnitWithLoss(d.Name, r.Instance, r.At, gwLost)
 		case JournalChildSettled:
 			var d struct {
 				ID      string
@@ -342,15 +401,16 @@ func isASCIIWhitespaceByte(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
-// inspectJSONLStream checks that path exists, is readable, contains at least one
-// JSON line, and contains no torn/truncated invalid-JSON lines.
-func inspectJSONLStream(path string) (ok bool, reason string) {
+// inspectJSONLStream checks that path exists, is readable beneath roots without
+// following symlinks or blocking on FIFOs, contains at least one JSON line, and
+// contains no torn/truncated invalid-JSON lines.
+func inspectJSONLStream(path string, roots ...string) (ok bool, reason string) {
 	if path == "" {
 		return false, "headless stdout path missing"
 	}
-	data, err := os.ReadFile(path)
+	data, err := safefs.ReadFileNoFollow(safefs.AnchorRoot(path, roots...), path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) && !errors.Is(err, safefs.ErrUnsafePath) {
 			return false, "headless stdout stream missing"
 		}
 		return false, fmt.Sprintf("headless stdout stream unreadable: %v", err)
@@ -571,6 +631,7 @@ func correlateIdenticalCallGroup(receipts []mcpgw.CallReceipt, streams []harness
 			Harness:            harnessName,
 			DeliveryState:      DeliveryUnobservable,
 			UnobservableReason: "ambiguous duplicate call correlation",
+			AmbiguousDuplicate: true,
 		}
 	}
 
@@ -728,10 +789,27 @@ func correlateLaunchCalls(calls []mcpgw.CallReceipt, streamCalls []harness.Obser
 	out = make([]CorrelatedMCPCall, len(calls))
 
 	emptyArgsDigest, _ := form.CanonicalMCPArgsDigest(nil)
+	type serverToolPair struct {
+		server string
+		tool   string
+	}
+	redactedPairs := map[serverToolPair]bool{}
+	for _, c := range calls {
+		if c.ArgsDigest == "" {
+			redactedPairs[serverToolPair{server: c.Server, tool: c.Tool}] = true
+		}
+	}
+	matchKeyFor := func(server, tool, argsDigest string) mcpCallMatchKey {
+		if redactedPairs[serverToolPair{server: server, tool: tool}] {
+			return mcpCallMatchKey{server: server, tool: tool}
+		}
+		return makeMCPCallMatchKey(server, tool, argsDigest, emptyArgsDigest)
+	}
+
 	receiptIdxsByKey := map[mcpCallMatchKey][]int{}
 	var keyOrder []mcpCallMatchKey
 	for idx, c := range calls {
-		k := makeMCPCallMatchKey(c.Server, c.Tool, c.ArgsDigest, emptyArgsDigest)
+		k := matchKeyFor(c.Server, c.Tool, c.ArgsDigest)
 		if _, seen := receiptIdxsByKey[k]; !seen {
 			keyOrder = append(keyOrder, k)
 		}
@@ -740,7 +818,7 @@ func correlateLaunchCalls(calls []mcpgw.CallReceipt, streamCalls []harness.Obser
 
 	streamsByKey := map[mcpCallMatchKey][]harness.ObservedMCPCall{}
 	for _, sc := range streamCalls {
-		k := makeMCPCallMatchKey(sc.Server, sc.Tool, sc.ArgsDigest, emptyArgsDigest)
+		k := matchKeyFor(sc.Server, sc.Tool, sc.ArgsDigest)
 		if _, relevant := receiptIdxsByKey[k]; relevant {
 			streamsByKey[k] = append(streamsByKey[k], sc)
 		}
@@ -768,12 +846,12 @@ func correlateLaunchCalls(calls []mcpgw.CallReceipt, streamCalls []harness.Obser
 		if out[i].DeliveryState != DeliveryTimedOut {
 			continue
 		}
-		wantKey := makeMCPCallMatchKey(out[i].Receipt.Server, out[i].Receipt.Tool, out[i].Receipt.ArgsDigest, emptyArgsDigest)
+		wantKey := matchKeyFor(out[i].Receipt.Server, out[i].Receipt.Tool, out[i].Receipt.ArgsDigest)
 		for j := i + 1; j < len(out); j++ {
 			if out[j].DeliveryState != DeliveryReceived {
 				continue
 			}
-			gotKey := makeMCPCallMatchKey(out[j].Receipt.Server, out[j].Receipt.Tool, out[j].Receipt.ArgsDigest, emptyArgsDigest)
+			gotKey := matchKeyFor(out[j].Receipt.Server, out[j].Receipt.Tool, out[j].Receipt.ArgsDigest)
 			if gotKey == wantKey {
 				out[i].RecoveredByCallID = out[j].Receipt.CallID
 				break
@@ -783,9 +861,46 @@ func correlateLaunchCalls(calls []mcpgw.CallReceipt, streamCalls []harness.Obser
 	return out, ambiguousKeys
 }
 
+func isPostSettlementCleanupReason(reason string) bool {
+	return reason == "unreferenced launch cleanup" || reason == "seed completed"
+}
+
+func launchCrossedGatewayLoss(launch *telemetryLaunch, events []mcpgw.LaunchEventReceipt, proofDoc *mcpgw.LaunchInventoryProofDoc) bool {
+	if launch != nil && launch.gatewayLost {
+		return true
+	}
+	var expectedInst string
+	var commitAt time.Time
+	if launch != nil {
+		expectedInst = launch.gatewayInstanceID
+		commitAt = launch.commitAt
+	}
+	for _, ev := range events {
+		if expectedInst != "" && ev.InstanceID != "" && ev.InstanceID != expectedInst {
+			return true
+		}
+		if ev.Event == "revoked" && !isPostSettlementCleanupReason(ev.Reason) {
+			if commitAt.IsZero() || (!ev.At.IsZero() && ev.At.Before(commitAt)) {
+				return true
+			}
+		}
+	}
+	if proofDoc != nil {
+		if expectedInst != "" && proofDoc.InstanceID != "" && proofDoc.InstanceID != expectedInst {
+			return true
+		}
+		if proofDoc.Revoked && !isPostSettlementCleanupReason(proofDoc.RevokeReason) {
+			if commitAt.IsZero() || (!proofDoc.RevokedAt.IsZero() && proofDoc.RevokedAt.Before(commitAt)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // MCPTelemetry derives a pure two-state MCP delivery telemetry report for run
-// from run's immutable journal records and <runDir>/mcpgw/receipts.jsonl without
-// writing to disk or mutating journal state.
+// from run's immutable journal records and gateway receipts without writing to
+// disk or mutating journal state.
 func (e *Engine) MCPTelemetry(run RunID) (MCPTelemetryReport, error) {
 	if e == nil {
 		return MCPTelemetryReport{}, fmt.Errorf("%w: nil engine", ErrRejected)
@@ -799,22 +914,53 @@ func (e *Engine) MCPTelemetry(run RunID) (MCPTelemetryReport, error) {
 	}
 
 	started, launchOrder, launchesByID := collectTelemetryLaunches(recs)
+	for _, lid := range launchOrder {
+		if l := launchesByID[lid]; l != nil && l.gatewayLost {
+			// Preserve run-level GatewayLost even when receipts log is absent or had 0 calls.
+			break
+		}
+	}
 	hasGatewayLaunches := len(launchOrder) > 0
 
 	rep := MCPTelemetryReport{
 		Run:               run,
 		TelemetryComplete: true,
 	}
-
 	runDir := e.resolveRunDir(run)
-	if runDir == "" {
+	trusted := e.trustedRoots(run)
+	if runDir != "" {
+		trusted = append(trusted, runDir)
+	}
+	var invDir, invAnchor string
+	if runDir != "" {
+		invDir = filepath.Join(runDir, "mcpgw", "inventory")
+		invAnchor = safefs.AnchorRoot(invDir, trusted...)
+	}
+	for _, lid := range launchOrder {
+		var proofPtr *mcpgw.LaunchInventoryProofDoc
+		if invDir != "" {
+			doc, found, perr := mcpgw.ReadLaunchInventoryProof(invAnchor, invDir, lid)
+			if perr != nil {
+				appendIncompleteReason(&rep, fmt.Sprintf("corrupt inventory proof for launch %s: %v", lid, perr))
+			} else if found {
+				proofPtr = &doc
+			}
+		}
+		if launchCrossedGatewayLoss(launchesByID[lid], nil, proofPtr) {
+			rep.GatewayLost = true
+			break
+		}
+	}
+
+	receiptAnchor, receiptPath := e.mcpGatewayReceiptsPathFor(run, runDir)
+	if receiptPath == "" {
 		if hasGatewayLaunches {
 			appendIncompleteReason(&rep, "run directory unavailable for gateway receipts")
 		}
 		return rep, nil
 	}
 
-	receiptRecs, existed, truncated, readErr := mcpgw.ReadReceiptLog(mcpGatewayReceiptsPath(runDir))
+	receiptRecs, existed, truncated, readErr := mcpgw.ReadReceiptLogAnchored(receiptAnchor, receiptPath)
 	if readErr != nil {
 		appendIncompleteReason(&rep, fmt.Sprintf("corrupt gateway receipts log: %v", readErr))
 		return rep, nil
@@ -835,6 +981,8 @@ func (e *Engine) MCPTelemetry(run RunID) (MCPTelemetryReport, error) {
 	}
 	invLatest := map[invKey]mcpgw.InventoryReceipt{}
 	callsByLaunch := map[string][]mcpgw.CallReceipt{}
+	deliveryByCallID := map[string]mcpgw.DeliveryReceipt{}
+	eventsByLaunch := map[string][]mcpgw.LaunchEventReceipt{}
 	var extraLaunchOrder []string
 	seenLaunch := make(map[string]bool, len(launchOrder))
 	for _, lid := range launchOrder {
@@ -863,6 +1011,26 @@ func (e *Engine) MCPTelemetry(run RunID) (MCPTelemetryReport, error) {
 				extraLaunchOrder = append(extraLaunchOrder, c.LaunchID)
 			}
 			callsByLaunch[c.LaunchID] = append(callsByLaunch[c.LaunchID], c)
+		case mcpgw.ReceiptKindDelivery:
+			if rec.Delivery == nil || rec.Delivery.CallID == "" {
+				continue
+			}
+			d := *rec.Delivery
+			if d.LaunchID != "" && !seenLaunch[d.LaunchID] {
+				seenLaunch[d.LaunchID] = true
+				extraLaunchOrder = append(extraLaunchOrder, d.LaunchID)
+			}
+			deliveryByCallID[d.CallID] = d
+		case mcpgw.ReceiptKindLaunchEvent:
+			if rec.LaunchEvent == nil {
+				continue
+			}
+			ev := *rec.LaunchEvent
+			if !seenLaunch[ev.LaunchID] {
+				seenLaunch[ev.LaunchID] = true
+				extraLaunchOrder = append(extraLaunchOrder, ev.LaunchID)
+			}
+			eventsByLaunch[ev.LaunchID] = append(eventsByLaunch[ev.LaunchID], ev)
 		}
 	}
 
@@ -892,6 +1060,19 @@ func (e *Engine) MCPTelemetry(run RunID) (MCPTelemetryReport, error) {
 	}
 
 	for _, lid := range allLaunches {
+		var proofPtr *mcpgw.LaunchInventoryProofDoc
+		if invDir != "" {
+			doc, found, perr := mcpgw.ReadLaunchInventoryProof(invAnchor, invDir, lid)
+			if perr != nil {
+				appendIncompleteReason(&rep, fmt.Sprintf("corrupt inventory proof for launch %s: %v", lid, perr))
+			} else if found {
+				proofPtr = &doc
+			}
+		}
+		launchLost := launchCrossedGatewayLoss(launchesByID[lid], eventsByLaunch[lid], proofPtr)
+		if launchLost {
+			rep.GatewayLost = true
+		}
 		calls := callsByLaunch[lid]
 		if len(calls) == 0 {
 			continue
@@ -900,15 +1081,24 @@ func (e *Engine) MCPTelemetry(run RunID) (MCPTelemetryReport, error) {
 			return a.StartedAt.Compare(b.StartedAt)
 		})
 
+		attachDelivery := func(cc CorrelatedMCPCall) CorrelatedMCPCall {
+			if d, ok := deliveryByCallID[cc.Receipt.CallID]; ok {
+				dCopy := d
+				cc.Delivery = &dCopy
+			}
+			return cc
+		}
+
 		launch, known := launchesByID[lid]
 		if !known {
 			appendIncompleteReason(&rep, fmt.Sprintf("launch %s missing from journal", lid))
 			for _, c := range calls {
-				rep.Calls = append(rep.Calls, CorrelatedMCPCall{
+				rep.Calls = append(rep.Calls, attachDelivery(CorrelatedMCPCall{
 					Receipt:            c,
 					DeliveryState:      DeliveryUnobservable,
 					UnobservableReason: "launch record missing from journal",
-				})
+					GatewayLost:        launchLost,
+				}))
 			}
 			continue
 		}
@@ -919,25 +1109,27 @@ func (e *Engine) MCPTelemetry(run RunID) (MCPTelemetryReport, error) {
 			reason := "unsupported or custom headless stream"
 			appendIncompleteReason(&rep, fmt.Sprintf("launch %s: %s", lid, reason))
 			for _, c := range calls {
-				rep.Calls = append(rep.Calls, CorrelatedMCPCall{
+				rep.Calls = append(rep.Calls, attachDelivery(CorrelatedMCPCall{
 					Receipt:            c,
 					Harness:            normHarness,
 					DeliveryState:      DeliveryUnobservable,
 					UnobservableReason: reason,
-				})
+					GatewayLost:        launchLost,
+				}))
 			}
 			continue
 		}
 
-		if ok, why := inspectJSONLStream(launch.out); !ok {
+		if ok, why := inspectJSONLStream(launch.out, trusted...); !ok {
 			appendIncompleteReason(&rep, fmt.Sprintf("launch %s: %s", lid, why))
 			for _, c := range calls {
-				rep.Calls = append(rep.Calls, CorrelatedMCPCall{
+				rep.Calls = append(rep.Calls, attachDelivery(CorrelatedMCPCall{
 					Receipt:            c,
 					Harness:            normHarness,
 					DeliveryState:      DeliveryUnobservable,
 					UnobservableReason: why,
-				})
+					GatewayLost:        launchLost,
+				}))
 			}
 			continue
 		}
@@ -963,8 +1155,13 @@ func (e *Engine) MCPTelemetry(run RunID) (MCPTelemetryReport, error) {
 		streamCalls := normalizeObservedMCPCalls(reading.MCPCalls, rawServers)
 
 		correlated, _ := correlateLaunchCalls(calls, streamCalls, normHarness, launch.commitAt)
-		for _, cc := range correlated {
-			if cc.DeliveryState == DeliveryUnobservable && cc.UnobservableReason != "ambiguous duplicate call correlation" {
+		for i := range correlated {
+			correlated[i] = attachDelivery(correlated[i])
+			if launchLost {
+				correlated[i].GatewayLost = true
+			}
+			cc := correlated[i]
+			if cc.DeliveryState == DeliveryUnobservable && !cc.AmbiguousDuplicate {
 				appendIncompleteReason(&rep, fmt.Sprintf("launch %s: %s", lid, cmp.Or(cc.UnobservableReason, "unobservable MCP call delivery")))
 			}
 		}
@@ -1000,6 +1197,9 @@ func buildMCPTelemetrySummary(calls []CorrelatedMCPCall) MCPTelemetrySummary {
 		if c.RecoveredByCallID != "" {
 			sum.RecoveredCount++
 		}
+		if c.AmbiguousDuplicate {
+			sum.AmbiguousDuplicateCount++
+		}
 	}
 	if len(sum.ByStatus) == 0 {
 		sum.ByStatus = nil
@@ -1016,12 +1216,18 @@ func RenderMCPTelemetry(rep MCPTelemetryReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Run: %s\n", rep.Run)
 	fmt.Fprintf(&b, "Telemetry complete: %t\n", rep.TelemetryComplete)
+	if rep.GatewayLost {
+		fmt.Fprintln(&b, "Gateway lost: true")
+	}
 	for _, reason := range rep.IncompleteReasons {
 		fmt.Fprintf(&b, "Incomplete: %s\n", reason)
 	}
 	fmt.Fprintf(&b, "Total calls: %d\n", rep.Summary.TotalCalls)
 	if rep.Summary.RecoveredCount > 0 {
 		fmt.Fprintf(&b, "Recovered calls: %d\n", rep.Summary.RecoveredCount)
+	}
+	if rep.Summary.AmbiguousDuplicateCount > 0 {
+		fmt.Fprintf(&b, "Ambiguous duplicate calls: %d\n", rep.Summary.AmbiguousDuplicateCount)
 	}
 	writeSortedCountMap(&b, "By status", rep.Summary.ByStatus)
 	writeSortedCountMap(&b, "By delivery", rep.Summary.ByDeliveryState)

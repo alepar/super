@@ -1,17 +1,18 @@
 package wf
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // liveUnit resolves a unit name for a verb. A retired or unknown name is
@@ -316,15 +317,13 @@ func deliverPrompt(text, runDir, name string, page func(body string) string) (ms
 	sum := sha256.Sum256([]byte(name + "\x00" + text))
 	dir = filepath.Join(runDir, "prompt", hex.EncodeToString(sum[:8]))
 	body := filepath.Join(dir, promptBodyFile)
-	if fi, err := os.Stat(body); err != nil || fi.Size() != int64(len(text)) {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return "", "", err
-		}
-		tmp := body + ".tmp"
-		if err := os.WriteFile(tmp, []byte(text), 0o644); err != nil {
-			return "", "", err
-		}
-		if err := os.Rename(tmp, body); err != nil {
+	pdir, base, err := safefs.OpenParent(runDir, body, true, 0o755)
+	if err != nil {
+		return "", "", err
+	}
+	defer pdir.Close()
+	if size, _, ok, err := pdir.LstatRegular(base); err != nil || !ok || size != int64(len(text)) {
+		if err := pdir.WriteFileAtomic(base, []byte(text), 0o644, false); err != nil {
 			return "", "", err
 		}
 	}
@@ -489,8 +488,9 @@ func (c *cycle) fetchPrompt(name, claim string, who harness.Caller, whole bool, 
 		}
 		promptDir := ""
 		workspace := c.workdir(in)
+		readerHarness := cmp.Or(c.commandHarness, who.Harness, u.ChildHarness, c.coordinatorDispatchHarness())
 		if text, promptDir, err = deliverPrompt(text, runDir, name, func(body string) string {
-			return c.childPage(name, output, workspace, body, claim, !fileSubmit)
+			return c.childPageFor(readerHarness, name, output, workspace, body, claim, !fileSubmit)
 		}); err != nil {
 			return refuse(err)
 		}
@@ -592,6 +592,31 @@ func (c *cycle) attachCallerAgent(in *instance, u *unit, caller harness.Caller) 
 	})
 }
 
+func (c *cycle) failOfflineGatewayCheckBeforeSubmit(in *instance, u *unit, verb, lostCause string, checkErr error) error {
+	if in.Settled {
+		if err := c.emit(in, JournalDegraded, 0, DegradedData{
+			Unit:   u.Name,
+			Kind:   DegradedMCPFailed,
+			Cause:  checkErr.Error(),
+			Action: "late vote rejected; withdrawn",
+		}); err != nil {
+			return err
+		}
+		if err := c.emit(in, JournalWithdrawn, 0, WithdrawnData{
+			Name:      u.Name,
+			Reason:    lostCause,
+			UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, captureRetired, false),
+		}); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: %s: %v", ErrRejected, verb, checkErr)
+	}
+	if err := c.loseNotedNoKill(in, DegradedMCPFailed, checkErr.Error(), lostCause); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: %s: %v", ErrRejected, verb, checkErr)
+}
+
 func (c *cycle) checkOfflineGatewayInventoryBeforeSubmit(in *instance, u *unit, verb string) error {
 	if c == nil || c.dry || c.e == nil || c.e.recordedReplay || in == nil || u == nil {
 		return nil
@@ -600,32 +625,22 @@ func (c *cycle) checkOfflineGatewayInventoryBeforeSubmit(in *instance, u *unit, 
 	if hs == nil || hs.LaunchID == "" || len(hs.GatewayServers) == 0 {
 		return nil
 	}
-	invErr := verifyOfflineGatewayInventory(c.gatewayRunDir(), string(c.run), hs.LaunchID, hs.GatewayCatalogDigest, hs.GatewayServers)
-	if invErr == nil {
-		return nil
+	proofDoc, invErr := verifyOfflineGatewayInventoryWithDoc(c.gatewayRunDir(), string(c.run), hs.LaunchID, hs.GatewayCatalogDigest, hs.GatewayServers, c.trustedRoots()...)
+	if invErr != nil {
+		return c.failOfflineGatewayCheckBeforeSubmit(in, u, verb, LostCauseGatewayInventory, invErr)
 	}
-	if in.Settled {
-		if err := c.emit(in, JournalDegraded, 0, DegradedData{
-			Unit:   u.Name,
-			Kind:   DegradedMCPFailed,
-			Cause:  invErr.Error(),
-			Action: "late vote rejected; withdrawn",
-		}); err != nil {
-			return err
+	if c.gatewayRequired() {
+		if proofDoc != nil && proofDoc.Revoked {
+			revErr := fmt.Errorf("MCP gateway launch %s was revoked before %s (%s)", hs.LaunchID, verb, cmp.Or(proofDoc.RevokeReason, "revoked"))
+			return c.failOfflineGatewayCheckBeforeSubmit(in, u, verb, LostCauseGatewayLost, revErr)
 		}
-		if err := c.emit(in, JournalWithdrawn, 0, WithdrawnData{
-			Name:      u.Name,
-			Reason:    LostCauseGatewayInventory,
-			UnitUsage: c.captureUnitUsageWithPartial(in, u, 0, captureRetired, false),
-		}); err != nil {
-			return err
+		if hs.GatewayLiveAddr != "" && hs.GatewayInstanceID != "" {
+			if liveErr := probeOfflineGatewayLaunchLiveness(hs.GatewayLiveAddr, hs.LaunchID, hs.GatewayInstanceID); liveErr != nil {
+				return c.failOfflineGatewayCheckBeforeSubmit(in, u, verb, LostCauseGatewayLost, liveErr)
+			}
 		}
-		return fmt.Errorf("%w: %s: %v", ErrRejected, verb, invErr)
 	}
-	if err := c.loseNotedNoKill(in, DegradedMCPFailed, invErr.Error(), LostCauseGatewayInventory); err != nil {
-		return err
-	}
-	return fmt.Errorf("%w: %s: %v", ErrRejected, verb, invErr)
+	return nil
 }
 
 // Done implements Executor.
@@ -672,7 +687,7 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 		return SubmitResult{}, e.childClaimError(run, "done", err)
 	}
 	if prewarmRunDir != "" && prewarmLaunch != "" && len(prewarmServers) > 0 {
-		_ = verifyOfflineGatewayInventory(prewarmRunDir, string(run), prewarmLaunch, prewarmDigest, prewarmServers)
+		_ = verifyOfflineGatewayInventory(prewarmRunDir, string(run), prewarmLaunch, prewarmDigest, prewarmServers, e.trustedRoots(run)...)
 	}
 	var res SubmitResult
 	err := e.withRun(run, func(c *cycle) error {
@@ -716,10 +731,8 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 			return c.drainCleanups()
 		}
 		if s.writeAllocated != "" {
-			if err := os.MkdirAll(filepath.Dir(s.writeAllocated), 0o755); err != nil {
-				return fmt.Errorf("creating output dir: %w", err)
-			}
-			if err := os.WriteFile(s.writeAllocated, s.rawInput, 0o600); err != nil {
+			root := safefs.AnchorRoot(s.writeAllocated, c.trustedRoots()...)
+			if err := safefs.WriteFileAtomic(root, s.writeAllocated, s.rawInput, 0o600, 0o755, false); err != nil {
 				return fmt.Errorf("writing output file: %w", err)
 			}
 		}

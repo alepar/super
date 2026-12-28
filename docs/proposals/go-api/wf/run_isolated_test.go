@@ -654,6 +654,104 @@ func TestRunIsolatedOnPauseKeepsGatewayAliveErrIsolatedPausedAndCancelTeardown(t
 		if st, serr := checkEng.Status(res.RunID); serr != nil || !st.Stopped {
 			t.Fatalf("expected canceled isolated run to be Stopped, got (%+v, %v)", st, serr)
 		}
+		if res.Usage.Run != res.RunID {
+			t.Fatalf("expected best-effort Usage populated on canceled RunIsolated exit, got Run=%q want %q", res.Usage.Run, res.RunID)
+		}
+	})
+
+	t.Run("Budget stop, best-effort Usage on pause/stop, and ResumeRunID + ResumeStopped continuation", func(t *testing.T) {
+		type isoStep1 struct{}
+		type isoStep2 struct{}
+		d := New("iso-budget-resume")
+		s1 := NewAgent[isoStep1, gwAns](d)
+		s2 := NewAgent[isoStep2, gwAns](d)
+		end := NewTerminal[isoDoneStep](d, Success)
+		stop := NewTerminal[isoStopStep](d, Stopped)
+		d.OnFailure(Blocked, stop)
+
+		toS2 := s1.To(s2, "next")
+		s1.Spec(PromptText("step 1"), Retry[isoStep1](Const(1), s1.To(stop, "stop")))
+		s1.Dispatch(OnFamily(FamilyNamed("claude")), Model("claude-sonnet-4-6"))
+		s1.Route(func(gwAns, Ctx) Edge[isoStep1] { return toS2 }, toS2)
+
+		toEnd := s2.To(end, "done")
+		s2.Spec(PromptText("step 2"), Retry[isoStep2](Const(1), s2.To(stop, "stop")))
+		s2.Dispatch(OnFamily(FamilyNamed("claude")), Model("claude-sonnet-4-6"))
+		s2.Route(func(gwAns, Ctx) Edge[isoStep2] { return toEnd }, toEnd)
+
+		budgetState := filepath.Join(t.TempDir(), "budget-resume-state")
+		wsDir := t.TempDir()
+		proc := newGWMockProc()
+		proc.onStart = func(rec *gwLaunchRecord) error {
+			claim := envValue(rec.env, harness.ClaimVar)
+			go func(pid int, claimTok, outPath string) {
+				writeClaudeInitStream(t, outPath, fmt.Sprintf("budget-sess-%d", pid), nil, false)
+				eng := NewEngine(FileJournal(budgetState), NewAdapters(), EngineOptions{
+					Defs:      []*Def{d},
+					Workspace: wsDir,
+					StateRoot: budgetState,
+					RunDir:    func(id RunID) string { return filepath.Join(budgetState, "runs", string(id)) },
+				}).(*Engine)
+				entries, _ := os.ReadDir(filepath.Join(budgetState, "runs"))
+				for _, ent := range entries {
+					rid, perr := ParseRunID(ent.Name())
+					if perr != nil {
+						continue
+					}
+					var unitName string
+					_ = eng.withReadOnly(rid, func(c *cycle) error {
+						unitName = c.unitByClaim(claimTok)
+						return nil
+					})
+					if unitName != "" {
+						_, _ = eng.Done(rid, unitName, Submission{
+							Output: json.RawMessage(`{"msg":"ok"}`),
+							Tokens: 100,
+						})
+						proc.setState(pid, HeadlessExited)
+						return
+					}
+				}
+			}(rec.pid, claim, rec.stdoutPath)
+			return nil
+		}
+
+		// 1. Run with Budget{Turns: 1}: step 1 settles (1 turn spent), then run stops on budget before step 2
+		// (surfacing as DrivePaused / ErrIsolatedPaused with best-effort Usage populated!).
+		firstBudget := RunBudget{Turns: 1}
+		res1, err := RunIsolated[struct{}](context.Background(), IsolatedRunConfig{
+			Def:             d,
+			Workspace:       wsDir,
+			StateRoot:       budgetState,
+			Budget:          &firstBudget,
+			HeadlessProcess: proc,
+			Poll:            10 * time.Millisecond,
+		})
+		if !errors.Is(err, ErrIsolatedPaused) {
+			t.Fatalf("RunIsolated(Turns=1) err = %v, want ErrIsolatedPaused on budget stop", err)
+		}
+		if res1.Usage.Run != res1.RunID || res1.Usage.Total.UnitCount != 1 {
+			t.Fatalf("res1.Usage on paused/stopped exit = %+v, want Run=%s and UnitCount=1", res1.Usage, res1.RunID)
+		}
+
+		// 2. Resume the stopped run in-place via ResumeRunID + ResumeStopped + raised Budget{Turns: 5}!
+		raisedBudget := RunBudget{Turns: 5}
+		res2, err := RunIsolated[struct{}](context.Background(), IsolatedRunConfig{
+			Def:             d,
+			Workspace:       wsDir,
+			StateRoot:       budgetState,
+			Budget:          &raisedBudget,
+			ResumeRunID:     res1.RunID,
+			ResumeStopped:   true,
+			HeadlessProcess: proc,
+			Poll:            10 * time.Millisecond,
+		})
+		if err != nil || res2.Outcome != Success {
+			t.Fatalf("RunIsolated(ResumeStopped) = (%+v, %v), want Success", res2, err)
+		}
+		if res2.RunID != res1.RunID || res2.Usage.Total.UnitCount != 2 {
+			t.Fatalf("res2 = (RunID=%s, UnitCount=%d), want (%s, 2)", res2.RunID, res2.Usage.Total.UnitCount, res1.RunID)
+		}
 	})
 }
 

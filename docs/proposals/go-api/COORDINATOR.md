@@ -384,6 +384,12 @@ these fields.
   or `SpawnGraph`) declares `wf.ForkFrom(upstream)`: the upstream agent state's
   name whose exited headless session trajectory a single-shot child forks when
   compatible.
+- `dispatch.maxConcurrentForks`: agent only, present when the state (or an
+  enclosing `Map` or `SpawnGraph`) declares `wf.MaxConcurrentForks(n)`: the
+  positive per-parent active-child cap enforced in the hand-out queue.
+- `dispatch.forkShardSize`: agent only, present when the state (or an enclosing
+  `Map` or `SpawnGraph`) declares `wf.ForkShardSize(n)`: the target maximum
+  concurrent forks per parent session cache key on sticky-cache-key harnesses.
 - `spawn`: agent only, with `dispatch.family`: the spawn verb's command line,
   which starts the unit's child as a headless process of that harness. Run it
   as printed in place of your sub-agent tool; it returns at once.
@@ -643,9 +649,13 @@ launches with `--dangerously-skip-permissions` (still honoring any explicit
 launch) launches with `--no-server --new-project --mode auto --dangerously-skip-permissions --output-format stream-json`
 (omitting `--sandbox` and `"agentMode":""`, while still passing any explicit
 allow/deny tool rules via `--settings`; 1-turn `Seed` bridge launches stay
-clamped to `read-only` / `dontAsk`, except on Codex when `--headless-sandbox inherit`
-or `--headless-role-sandbox <role>=inherit` is explicitly set so the caller's
-ambient Codex config/profile governs the bridge). Pass `run --headless-sandbox <mode>`
+clamped to `read-only` / `dontAsk` unless `--headless-seed-sandbox inherit` /
+`headless.seed_sandbox = "inherit"` is set — or, when `--headless-seed-sandbox`
+is unset, when the unit's effective child sandbox is `inherit` via
+`--headless-sandbox inherit` or `--headless-role-sandbox <role>=inherit` — so
+the caller's ambient Codex config/permission profile governs the bridge, while
+`--headless-seed-sandbox read-only` clamps bridge seeds to `read-only` even when
+working children use `inherit`). Pass `run --headless-sandbox <mode>`
 (`off`, `workspace-write`, `read-only`, `danger-full-access`, `inherit`) for a
 run-wide sandbox policy, or repeatable `run --headless-role-sandbox <role=mode>`
 (`[profiles.<name>.headless.roles.<role>].sandbox` in `profiles.toml`) to confine or open specific roles matching a
@@ -756,7 +766,14 @@ there, before the unit is claimed. The spawn verb always scrubs every harness's 
 sets `SUPER_WF_PARENT=<your harness>:<your session>` (which tells the
 child's own CLI it is your child), and sets `TMPDIR=<state-dir>/tmp`
 (created as a real directory under the state dir so shell heredocs and
-temp files stay inside every headless sandbox without depending on `/tmp`).
+temp files stay inside every headless sandbox without depending on `/tmp`; when
+the target harness reserves Unix domain socket bytes in `TMPDIR` — such as
+Claude's 35-byte sandbox proxy sockets — and `<state-dir>/tmp` would exceed the
+OS `sockaddr_un.sun_path` limit, `spawn` automatically allocates a short `0o700`
+fallback directory, passes it via `--add-dir` / `WritableRoots`, and removes it
+once the child's process group exits; pass `run --headless-tmp-dir <abs-dir|inherit>`
+or `headless.tmp_dir` in `profiles.toml` to supply an explicit short directory
+or preserve the caller's `TMPDIR`).
 Children never start children: `spawn` from a
 child is refused, and so is a second `spawn` of a child still running.
 
@@ -807,7 +824,7 @@ allow list adds, for a path that does not exist, because both must send the
 same tools for the copies to read from cache), and its own hook refuses every
 tool call, including one your own settings would allow; its stream must show that mode and
 that hook having run, so on an installation that runs only its
-organization's hooks no Claude seed is ever copied (such an installation still pays for each seed's two short turns: turn seeds off there with `--seed-fork=false`). On Codex, the seed or bridge launch installs no hook; instead it runs in a `read-only` sandbox with `approval_policy="never"` (or inherits the caller's ambient Codex config/profile when `--headless-sandbox inherit` or `--headless-role-sandbox <role>=inherit` is set), and its stream must show a completed single turn (`thread.started`, `turn.started`, `turn.completed`) with no tool, command, file-change, MCP, or web-search item. A seed is reserved in the
+organization's hooks no Claude seed is ever copied (such an installation still pays for each seed's two short turns: turn seeds off there with `--seed-fork=false`). On Codex, the seed or bridge launch installs no hook; instead it runs in a `read-only` sandbox with `approval_policy="never"` (or inherits the caller's ambient Codex config/permission profile when `--headless-seed-sandbox inherit` / `headless.seed_sandbox = "inherit"` is set, or when `--headless-seed-sandbox` is unset and `--headless-sandbox inherit` or `--headless-role-sandbox <role>=inherit` applies; `--headless-seed-sandbox read-only` keeps the bridge clamped to `read-only` even when working children inherit), and its stream must show a completed single turn (`thread.started`, `turn.started`, `turn.completed`) with no tool, command, file-change, MCP, or web-search item. A seed is reserved in the
 journal and started under one hold of the run's lock, so a stopped run
 starts none and a run pays for one seed of a part at most; one that does
 not end cleanly, or whose end was never recorded, is not
@@ -843,30 +860,40 @@ with the same command.
 When a registration defines `Registration.ResolverFactory` (or MCP gateway
 interception is enabled), gateway CLI flags are scoped by role:
 - Owning run and driver commands (`workflow run`, `workflow resume`, and
-  `workflow drive`) accept `--mcp-gateway`, `--mcp-gateway-binding`, and
-  `--mcp-gateway-control` (falling back to `SUPER_WF_MCP_GATEWAY_CONTROL`).
-  `--mcp-gateway` takes `off`, `auto` (default), or `required`; `--mcp-gateway-binding`
+  `workflow drive`) accept `--mcp-gateway`, `--mcp-gateway-binding`,
+  `--mcp-gateway-control` (falling back to `SUPER_WF_MCP_GATEWAY_CONTROL`), and
+  `--mcp-gateway-receipts-dir` (falling back to
+  `SUPER_WF_MCP_GATEWAY_RECEIPTS_DIR`). `workflow run` also accepts
+  `--mcp-gateway-redact-binding` to omit plaintext `Binding` from `journal.jsonl`
+  while recording its `BindingDigest`. `--mcp-gateway` takes `off`, `auto`
+  (default: attach when available, otherwise run without a gateway), or
+  `required` (fail closed without a healthy gateway); `--mcp-gateway-binding`
   binds a canonical JSON object (or `@file`) into the run's journaled gateway
   digest (mismatched reopens fail closed with `ErrGatewayBindingChanged`).
 - Attaching coordinator and operator commands (`workflow next`, `workflow spawn`,
   and `workflow stop`) accept `--mcp-gateway-control` only.
+- Read-only reporting commands `workflow usage` and `workflow mcp-report` accept
+  `--mcp-gateway-receipts-dir` when call receipts are stored outside `<state-dir>`.
 - Child settlement commands (`prompt`, `validate`, `done`, and `failed`) and
-  read-only views (`status`, `explain`, `journal`, `lock`, `usage`, `outputs`,
-  and `mcp-report`) take no gateway flags: `done` verifies `InventoryVerified`
-  receipts offline from `<state-dir>/runs/<run>/mcpgw/receipts.jsonl` before
-  committing acceptance, and `workflow resume <run> --operator <name> --reason <why>`
-  verifies any explicit `--mcp-gateway` / `--mcp-gateway-binding` against the
-  recorded digest offline when clearing a stop without requiring a live gateway
-  unless `--mcp-gateway-control` is passed.
+  other read-only views (`status`, `explain`, `journal`, `lock`, and `outputs`)
+  take no gateway flags: `done` verifies `InventoryVerified` proofs offline from
+  `<state-dir>/runs/<run>/mcpgw/inventory/<launch-id>.json` (falling back to
+  `<state-dir>/runs/<run>/mcpgw/receipts.jsonl` for legacy runs) and, in
+  `required` mode, probes loopback `GET /_live` before committing acceptance;
+  `workflow resume <run> --operator <name> --reason <why>` verifies any explicit
+  `--mcp-gateway` / `--mcp-gateway-binding` against the recorded digest offline
+  when clearing a stop without requiring a live gateway unless
+  `--mcp-gateway-control` is passed.
 - In Mode A (embedded in-process gateway inside `workflow drive`), `workflow drive <run> --once`
   is refused (exit 2) because the embedded loopback listener stops when `drive`
   exits; on `DrivePaused` (when `drive` exits 10) or `SIGINT`/`SIGTERM`, `drive`
   drains and stops active gateway-bound children, revokes launch tokens, closes
   the resolver, and shuts down its embedded listener cleanly before returning.
 - In Mode B (out-of-process daemon started via `<binary> gateway serve <def>`
-  with `--listen`, `--control-file`, `--page-size`, `--call-timeout`, and
-  fallback-only `--binding` and `--state-dir` applied only when an `OpenRun`
-  call omits per-run `Binding` or `StateDir`), `workflow drive <run> --once --mcp-gateway-control <file>`
+  with `--listen`, `--control-file`, `--receipts-dir`, `--inventory-proof-mode`,
+  `--redact-receipts`, `--page-size`, `--call-timeout`, and fallback-only
+  `--binding` and `--state-dir` applied only when an `OpenRun` call omits per-run
+  `Binding` or `StateDir`), `workflow drive <run> --once --mcp-gateway-control <file>`
   and manual `workflow next` / `workflow spawn` loops attach to the external
   `0600` control file (`SIGINT`/`SIGTERM` shuts the daemon down and removes the
   control file). `workflow tail <run> <unit>` prints where a unit's

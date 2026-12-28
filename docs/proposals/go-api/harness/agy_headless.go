@@ -75,6 +75,11 @@ func (agyHeadless) Spec() HeadlessSpec {
 			InitToolList:    Unsupported("agy stream-json init omits observed tool inventory"),
 			EarlySettle:     Unsupported("agy CLI has no protocol driver or pre-next-turn stop hook"),
 		},
+		Accounting: StreamAccounting{
+			ImplicitCacheWrite: true,
+			CacheBlockTokens:   1024,
+			MinCacheableTokens: 2048,
+		},
 		EffortLadder:        []string{"low", "medium", "high", "xhigh"},
 		ValidateModelEffort: agyHeadlessCheckModelEffort,
 		EffectiveEffort:     agyHeadlessEffectiveEffort,
@@ -223,8 +228,8 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 func (agyHeadless) DriveLaunch(context.Context, HeadlessDriveIO) error {
 	return errors.New("agy headless does not use a supervisor protocol driver")
 }
-func (agyHeadless) ReadStream(_ StreamReadContext, stdout string) HeadlessReading {
-	return agyHeadlessRead(stdout)
+func (agyHeadless) ReadStream(ctx StreamReadContext, stdout string) HeadlessReading {
+	return agyHeadlessReadWith(stdout, ctx.ForkParentContext)
 }
 func (agyHeadless) ReadTail(stdout string) HeadlessReading  { return agyHeadlessReadTail(stdout) }
 func (agyHeadless) ReadInit(string) HeadlessInit            { return HeadlessInit{} }
@@ -627,6 +632,10 @@ func agyHeadlessReadTail(stdout string) HeadlessReading {
 // `--resume` streams do not double-count historical conversation totals from
 // result.usage, and falling back to result.usage when step_update carries none).
 func agyHeadlessRead(stdout string) HeadlessReading {
+	return agyHeadlessReadWith(stdout, 0)
+}
+
+func agyHeadlessReadWith(stdout string, forkParentCtx int64) HeadlessReading {
 	var r HeadlessReading
 	var st agyTailState
 	var streamModel string
@@ -728,7 +737,7 @@ func agyHeadlessRead(stdout string) HeadlessReading {
 				u.UnpricedTurns++
 			}
 		}
-		applyTurnCacheTelemetry(&u, buildStepSamples())
+		applyTurnCacheTelemetry(&u, buildStepSamples(), (agyHeadless{}).Spec().Accounting, forkParentCtx)
 		u.TotalTokens = u.InputTokens + u.OutputTokens
 		u.Model = streamModel
 		u.Harness = "agy"
@@ -747,7 +756,7 @@ func agyHeadlessRead(stdout string) HeadlessReading {
 				u.UnpricedTurns += int64(max(1, res.turns))
 			}
 		}
-		applyTurnCacheTelemetry(&u, buildStepSamples())
+		applyTurnCacheTelemetry(&u, buildStepSamples(), (agyHeadless{}).Spec().Accounting, forkParentCtx)
 		u.TotalTokens = u.InputTokens + u.OutputTokens
 		u.Model = streamModel
 		u.Harness = "agy"

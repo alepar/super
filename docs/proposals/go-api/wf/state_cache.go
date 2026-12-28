@@ -25,7 +25,7 @@ const (
 
 	// sqliteCacheVersion versions the JSON layout of run_meta and instances
 	// rows. A mismatch is never an error: the cache is rebuilt from events.
-	sqliteCacheVersion = 16
+	sqliteCacheVersion = 19
 )
 
 type cachedSegment struct {
@@ -116,18 +116,21 @@ type cachedRunMeta struct {
 }
 
 type cachedInstance struct {
-	Inst              instance
-	IssuedSegment     int64
-	Arrived           time.Time
-	SpawnedAt         time.Time `json:",omitzero"`
-	SettledAt         time.Time `json:",omitzero"`
-	ArrivalSeq        int64
-	BreakpointArrival int64
-	Gen               int
-	UnitApprovalHold  int64
-	NextLaunchCause   LaunchCause `json:",omitempty"`
-	UnitLaunchCause   LaunchCause `json:",omitempty"`
-	NilChildren       []string    `json:",omitempty"`
+	Inst                  instance
+	IssuedSegment         int64
+	Arrived               time.Time
+	SpawnedAt             time.Time `json:",omitzero"`
+	SettledAt             time.Time `json:",omitzero"`
+	ArrivalSeq            int64
+	BreakpointArrival     int64
+	Gen                   int
+	UnitApprovalHold      int64
+	NextLaunchCause       LaunchCause `json:",omitempty"`
+	UnitLaunchCause       LaunchCause `json:",omitempty"`
+	UnitFirstHeadlessAt   time.Time   `json:",omitzero"`
+	UnitForkParentSession string      `json:",omitempty"`
+	UnitForkParentUnit    string      `json:",omitempty"`
+	NilChildren           []string    `json:",omitempty"`
 }
 
 func encodeRunMeta(st *runState) ([]byte, error) {
@@ -322,8 +325,13 @@ func decodeRunMeta(raw []byte, def *Def) (*runState, error) {
 func encodeInstance(in *instance) ([]byte, error) {
 	var approvalHold int64
 	var unitLaunchCause LaunchCause
+	var unitFirstHeadlessAt time.Time
+	var unitForkParentSession, unitForkParentUnit string
 	if in.Unit != nil {
 		unitLaunchCause = in.Unit.launchCause
+		unitFirstHeadlessAt = in.Unit.firstHeadlessAt
+		unitForkParentSession = in.Unit.forkParentSession
+		unitForkParentUnit = in.Unit.forkParentUnit
 		if in.Unit.Held != nil {
 			approvalHold = in.Unit.Held.approvalHold
 		}
@@ -335,18 +343,21 @@ func encodeInstance(in *instance) ([]byte, error) {
 		}
 	}
 	return json.Marshal(cachedInstance{
-		Inst:              *in,
-		IssuedSegment:     in.issuedSegment,
-		Arrived:           in.arrived,
-		SpawnedAt:         in.spawnedAt,
-		SettledAt:         in.settledAt,
-		ArrivalSeq:        in.arrivalSeq,
-		BreakpointArrival: in.breakpointArrival,
-		Gen:               in.gen,
-		UnitApprovalHold:  approvalHold,
-		NextLaunchCause:   in.nextLaunchCause,
-		UnitLaunchCause:   unitLaunchCause,
-		NilChildren:       nilChildren,
+		Inst:                  *in,
+		IssuedSegment:         in.issuedSegment,
+		Arrived:               in.arrived,
+		SpawnedAt:             in.spawnedAt,
+		SettledAt:             in.settledAt,
+		ArrivalSeq:            in.arrivalSeq,
+		BreakpointArrival:     in.breakpointArrival,
+		Gen:                   in.gen,
+		UnitApprovalHold:      approvalHold,
+		NextLaunchCause:       in.nextLaunchCause,
+		UnitLaunchCause:       unitLaunchCause,
+		UnitFirstHeadlessAt:   unitFirstHeadlessAt,
+		UnitForkParentSession: unitForkParentSession,
+		UnitForkParentUnit:    unitForkParentUnit,
+		NilChildren:           nilChildren,
 	})
 }
 
@@ -366,6 +377,9 @@ func decodeInstance(raw []byte) (*instance, error) {
 	in.nextLaunchCause = ci.NextLaunchCause
 	if in.Unit != nil {
 		in.Unit.launchCause = ci.UnitLaunchCause
+		in.Unit.firstHeadlessAt = ci.UnitFirstHeadlessAt
+		in.Unit.forkParentSession = ci.UnitForkParentSession
+		in.Unit.forkParentUnit = ci.UnitForkParentUnit
 		if in.Unit.Held != nil {
 			in.Unit.Held.approvalHold = ci.UnitApprovalHold
 		}

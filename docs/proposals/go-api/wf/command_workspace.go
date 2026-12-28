@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,13 +23,20 @@ func workspaceCommand(harnessName, workspace, command string) string {
 	return "cd " + sink.Quote(workspace) + " && " + command
 }
 
-const toolWorkdirAdviceHead = "For workflow commands, set the shell tool working-directory (workdir/cwd) to "
+const legacyToolWorkdirAdviceHead = "For workflow commands, set the shell tool working-directory (workdir/cwd) to "
 
-func toolWorkdirAdvice(workspace string) string {
+func toolWorkdirAdvice(harnessName, workspace string) string {
 	if workspace == "" {
 		return ""
 	}
-	return fmt.Sprintf(toolWorkdirAdviceHead+"%s; never inherit a removable task directory.\n", workspace)
+	if fn := harness.For(normalizeHarness(harnessName)).Coordinator().ShellWorkdirAdvice; fn != nil {
+		return fn(workspace)
+	}
+	return fmt.Sprintf(legacyToolWorkdirAdviceHead+"%s; never inherit a removable task directory.\n", workspace)
+}
+
+func (c *cycle) commandHarnessName() string {
+	return cmp.Or(c.commandHarness, c.caller.Harness, c.e.opts.caller.Harness, c.e.opts.Harness)
 }
 
 func (c *cycle) verbLine(verb string, args ...string) string {

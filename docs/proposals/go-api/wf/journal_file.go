@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // fileLockWait bounds how long Lock retries a held lock when the caller's
@@ -90,6 +92,7 @@ var readCaches = struct {
 // off, a read only skips it.
 type fileRunLock struct {
 	next    int64
+	dir     *safefs.Dir
 	f       *os.File
 	db      *sql.DB
 	roDB    *sql.DB
@@ -123,17 +126,21 @@ func (l *fileRunLock) release() {
 		case l.claimed:
 			markReleased(l.f) // best effort: the flock, not the record, is the lock
 		case l.recorded:
-			restoreLockFile(l.f, l.orig, l.origMod)
+			restoreLockFile(l.dir, l.f, l.orig, l.origMod)
 		}
 		l.f.Close()
 		l.f = nil
+	}
+	if l.dir != nil {
+		_ = l.dir.Close()
+		l.dir = nil
 	}
 }
 
 // restoreLockFile puts back the contents a reading lease's holder record
 // replaced, and the file's modification time, so a read leaves the run
 // directory as it was (best effort, like the record itself).
-func restoreLockFile(f *os.File, orig []byte, mod time.Time) {
+func restoreLockFile(dir *safefs.Dir, f *os.File, orig []byte, mod time.Time) {
 	if err := f.Truncate(0); err != nil {
 		return
 	}
@@ -144,7 +151,11 @@ func restoreLockFile(f *os.File, orig []byte, mod time.Time) {
 	}
 	_ = f.Sync()
 	if !mod.IsZero() {
-		_ = os.Chtimes(f.Name(), time.Time{}, mod) // a zero atime is left as it is
+		if dir != nil {
+			_ = dir.TouchRegularFD("lock", f, time.Time{}, mod) // a zero atime is left as it is
+		} else {
+			_ = safefs.TouchFD(f, time.Time{}, mod)
+		}
 	}
 }
 
@@ -165,13 +176,13 @@ func LegacyJSONLJournal(dir string) Journal {
 
 func (j *fileJournal) useSQLite(run RunID) bool {
 	rd := j.runDir(run)
-	if runHasSQLite(rd) {
+	if runHasSQLiteIn(j.dir, rd) {
 		return true
 	}
 	if j.legacyJSONL {
 		return false
 	}
-	return !runHasLegacyJSONL(rd)
+	return !runHasLegacyJSONLIn(j.dir, rd)
 }
 
 func (j *fileJournal) openLockedDB(run RunID, l *fileRunLock) (*sql.DB, error) {
@@ -182,7 +193,7 @@ func (j *fileJournal) openLockedDB(run RunID, l *fileRunLock) (*sql.DB, error) {
 		_ = l.roDB.Close()
 		l.roDB = nil
 	}
-	db, err := openSQLiteRun(filepath.Join(j.runDir(run), sqliteFile), false)
+	db, err := openSQLiteRunIn(j.dir, filepath.Join(j.runDir(run), sqliteFile), false)
 	if err != nil {
 		return nil, err
 	}
@@ -202,9 +213,12 @@ func (j *fileJournal) openLockedReadDB(run RunID, l *fileRunLock) (*sql.DB, erro
 		return l.roDB, nil
 	}
 	p := filepath.Join(j.runDir(run), sqliteFile)
-	_, walErr := os.Stat(p + "-wal")
-	immutable := errors.Is(walErr, fs.ErrNotExist)
-	db, err := openSQLiteRunMode(p, true, immutable)
+	walExists, walErr := safefs.ExistsNoFollow(j.dir, p+"-wal")
+	if walErr != nil {
+		return nil, walErr
+	}
+	immutable := !walExists
+	db, err := openSQLiteRunModeIn(j.dir, p, true, immutable)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +236,7 @@ func (j *fileJournal) lockBy(run RunID, by time.Time) (func(), error) {
 	if err := validRunID(run); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(j.runDir(run), 0o755); err != nil {
+	if err := safefs.MkdirAll(j.dir, j.runDir(run), 0o755); err != nil {
 		return nil, err
 	}
 	// Each Lock is its own lease: a yield takes the lock back into the same
@@ -256,19 +270,25 @@ func (j *fileJournal) lockBy(run RunID, by time.Time) (func(), error) {
 // while it waits, so a holder that lets the lock go to it (yieldLock) cannot
 // take it straight back: it queues on the gate behind the waiter.
 func (j *fileJournal) acquire(run RunID, l *fileRunLock) error {
-	f, err := os.OpenFile(filepath.Join(j.runDir(run), "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	runDir, err := safefs.OpenDir(j.dir, j.runDir(run), true, 0o755)
 	if err != nil {
+		return err
+	}
+	f, err := runDir.OpenFileNoFollow("lock", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		_ = runDir.Close()
 		return err
 	}
 	// The gate is made by a run's first appending acquisition (claim), so a
 	// call that only reads a run, or is refused, creates no file in it
 	//; without one, this acquisition waits on the lock alone.
-	gate, err := os.OpenFile(filepath.Join(j.runDir(run), gateFile), os.O_RDWR, 0)
+	gate, err := runDir.OpenFileNoFollow(gateFile, os.O_RDWR, 0)
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnsafePath):
 		gate = nil
 	case err != nil:
 		f.Close()
+		_ = runDir.Close()
 		return err
 	default:
 		defer gate.Close() // closing the gate's only descriptor lets it go
@@ -296,6 +316,7 @@ func (j *fileJournal) acquire(run RunID, l *fileRunLock) error {
 			if gerr := flockTry(gate); gerr != nil {
 				who := heldBy(f)
 				f.Close()
+				_ = runDir.Close()
 				if !errors.Is(gerr, syscall.EWOULDBLOCK) {
 					return fmt.Errorf("lock run %s: %w", run, gerr)
 				}
@@ -313,6 +334,7 @@ func (j *fileJournal) acquire(run RunID, l *fileRunLock) error {
 	if err != nil {
 		who := heldBy(f)
 		f.Close()
+		_ = runDir.Close()
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			return fmt.Errorf("lock run %s: %w", run, err)
 		}
@@ -333,7 +355,7 @@ func (j *fileJournal) acquire(run RunID, l *fileRunLock) error {
 	j.mu.Lock()
 	// Each acquisition writes its own holder record: after a yield, the
 	// record names this lease again, not the call that went in between.
-	l.f, l.next, l.claimed, l.torn, l.recorded, l.orig, l.origMod = f, 0, false, -1, recorded, orig, origMod
+	l.dir, l.f, l.next, l.claimed, l.torn, l.recorded, l.orig, l.origMod = runDir, f, 0, false, -1, recorded, orig, origMod
 	j.held[run] = l
 	if hadPrev {
 		j.prev[run] = prev
@@ -347,7 +369,7 @@ func (j *fileJournal) acquire(run RunID, l *fileRunLock) error {
 // othersWaiting reports whether another call waits for run's lock: it holds
 // the turnstile's gate (acquire). A holder never holds the gate itself.
 func (j *fileJournal) othersWaiting(run RunID) bool {
-	gate, err := os.OpenFile(filepath.Join(j.runDir(run), gateFile), os.O_RDWR, 0)
+	gate, err := safefs.OpenFileNoFollow(j.dir, filepath.Join(j.runDir(run), gateFile), os.O_RDWR, 0, 0)
 	if err != nil {
 		return false
 	}
@@ -672,7 +694,7 @@ func (j *fileJournal) Append(r JournalRecord) error {
 	if err != nil {
 		return err
 	}
-	if err := j.write(r.Run, append(line, '\n')); err != nil {
+	if err := j.write(r.Run, l, append(line, '\n')); err != nil {
 		l.next = 0 // a partial write may be on disk: re-read, which truncates it
 		return err
 	}
@@ -685,10 +707,12 @@ func (j *fileJournal) Append(r JournalRecord) error {
 
 // write appends and fsyncs; the first write of a run also fsyncs the directory
 // so the new file survives a crash.
-func (j *fileJournal) write(run RunID, line []byte) error {
-	path := filepath.Join(j.runDir(run), journalFile)
-	_, statErr := os.Stat(path)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+func (j *fileJournal) write(run RunID, l *fileRunLock, line []byte) error {
+	_, _, existed, statErr := l.dir.LstatRegular(journalFile)
+	if statErr != nil {
+		return statErr
+	}
+	f, err := l.dir.OpenFileNoFollow(journalFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
@@ -699,8 +723,8 @@ func (j *fileJournal) write(run RunID, line []byte) error {
 	if err := f.Sync(); err != nil {
 		return err
 	}
-	if errors.Is(statErr, fs.ErrNotExist) {
-		return syncPath(j.runDir(run))
+	if !existed {
+		return l.dir.Sync()
 	}
 	return nil
 }
@@ -720,7 +744,7 @@ func (j *fileJournal) Records(run RunID) ([]JournalRecord, error) {
 		return nil, err
 	}
 	if j.useSQLite(run) {
-		if !runHasSQLite(j.runDir(run)) {
+		if !runHasSQLiteIn(j.dir, j.runDir(run)) {
 			return nil, fmt.Errorf("%w: %s", ErrUnknownRun, run)
 		}
 		db, err := j.openLockedReadDB(run, l)
@@ -752,12 +776,19 @@ func (j *fileJournal) Records(run RunID) ([]JournalRecord, error) {
 // the writes a read-only acquisition never makes.
 func (j *fileJournal) claim(run RunID, l *fileRunLock) error {
 	if l.torn >= 0 {
-		path := filepath.Join(j.runDir(run), journalFile)
-		if err := os.Truncate(path, l.torn); err != nil {
+		jf, err := l.dir.OpenFileNoFollow(journalFile, os.O_RDWR, 0)
+		if err != nil {
 			return err
 		}
-		if err := syncPath(path); err != nil {
-			return err
+		terr := jf.Truncate(l.torn)
+		if terr == nil {
+			terr = jf.Sync()
+		}
+		if cerr := jf.Close(); terr == nil {
+			terr = cerr
+		}
+		if terr != nil {
+			return terr
 		}
 		l.torn = -1
 	}
@@ -768,7 +799,7 @@ func (j *fileJournal) claim(run RunID, l *fileRunLock) error {
 			}
 			l.recorded = true
 		}
-		gate, err := os.OpenFile(filepath.Join(j.runDir(run), gateFile), os.O_CREATE|os.O_RDWR, 0o644)
+		gate, err := l.dir.OpenFileNoFollow(gateFile, os.O_CREATE|os.O_RDWR, 0o644)
 		if err != nil {
 			return fmt.Errorf("lock run %s: %w", run, err)
 		}
@@ -788,8 +819,8 @@ const gateFile = "lock.gate"
 // (parseCached).
 func (j *fileJournal) load(run RunID, l *fileRunLock) ([]JournalRecord, error) {
 	path := filepath.Join(j.runDir(run), journalFile)
-	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	data, err := l.dir.ReadFileNoFollow(journalFile)
+	if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnsafePath) {
 		setCachedRead(path, nil)
 		l.next = 1
 		return nil, nil
@@ -904,7 +935,16 @@ func setCachedRead(path string, c *journalCache) {
 }
 
 func (j *fileJournal) Runs() ([]RunID, error) {
-	entries, err := os.ReadDir(filepath.Join(j.dir, "runs"))
+	runsPath := filepath.Join(j.dir, "runs")
+	if d, err := safefs.OpenDir(j.dir, runsPath, false, 0); err != nil {
+		if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnsafePath) {
+			return nil, nil
+		}
+		return nil, err
+	} else {
+		_ = d.Close()
+	}
+	entries, err := os.ReadDir(runsPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -918,7 +958,7 @@ func (j *fileJournal) Runs() ([]RunID, error) {
 			continue
 		}
 		rd := filepath.Join(j.dir, "runs", e.Name())
-		if sqliteHasCommittedEvent(filepath.Join(rd, sqliteFile)) || committedFirst(filepath.Join(rd, journalFile)) {
+		if sqliteHasCommittedEventIn(j.dir, filepath.Join(rd, sqliteFile)) || committedFirstIn(j.dir, filepath.Join(rd, journalFile)) {
 			out = append(out, run)
 		}
 	}
@@ -930,7 +970,11 @@ func (j *fileJournal) Runs() ([]RunID, error) {
 // is not listed (Records of it is ErrUnknownRun). A first line that is bad
 // but not the last is listed: Records reports the corruption.
 func committedFirst(path string) bool {
-	f, err := os.Open(path)
+	return committedFirstIn(filepath.Dir(filepath.Clean(path)), path)
+}
+
+func committedFirstIn(stateRoot, path string) bool {
+	f, err := safefs.OpenFileNoFollow(safefs.AnchorRoot(path, stateRoot), path, os.O_RDONLY, 0, 0)
 	if err != nil {
 		return false
 	}
@@ -962,12 +1006,12 @@ func (j *fileJournal) Watch(run RunID, stop <-chan struct{}) <-chan struct{} {
 		sqlite string
 	}
 	read := func() stamp {
-		sq := sqliteStamp(rd)
-		fi, err := os.Stat(path)
-		if err != nil {
+		sq := sqliteStampIn(j.dir, rd)
+		size, mod, ok, err := safefs.LstatRegular(j.dir, path)
+		if err != nil || !ok {
 			return stamp{size: -1, sqlite: sq}
 		}
-		return stamp{fi.Size(), fi.ModTime(), sq}
+		return stamp{size, mod, sq}
 	}
 	last := read()
 	go func() {
@@ -1274,7 +1318,7 @@ func (j *fileJournal) ReadCommitted(run RunID) ([]JournalRecord, error) {
 	if j.useSQLite(run) {
 		p := filepath.Join(j.runDir(run), sqliteFile)
 		var recs []JournalRecord
-		err := withSQLiteReadOnly(p, func(db *sql.DB) error {
+		err := withSQLiteReadOnlyIn(j.dir, p, func(db *sql.DB) error {
 			var rerr error
 			recs, rerr = sqliteReadAfter(db, 0)
 			return rerr
@@ -1291,8 +1335,8 @@ func (j *fileJournal) ReadCommitted(run RunID) ([]JournalRecord, error) {
 		return recs, nil
 	}
 	path := filepath.Join(j.runDir(run), journalFile)
-	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	data, err := safefs.ReadFileNoFollow(j.dir, path)
+	if isNotExist(err) {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownRun, run)
 	}
 	if err != nil {
@@ -1320,7 +1364,7 @@ func (j *fileJournal) ReadUnlocked(run RunID) ([]JournalRecord, error) {
 	if j.useSQLite(run) {
 		p := filepath.Join(j.runDir(run), sqliteFile)
 		var recs []JournalRecord
-		err := withSQLiteReadOnly(p, func(db *sql.DB) error {
+		err := withSQLiteReadOnlyIn(j.dir, p, func(db *sql.DB) error {
 			var rerr error
 			recs, rerr = sqliteReadAfter(db, 0)
 			return rerr
@@ -1331,7 +1375,7 @@ func (j *fileJournal) ReadUnlocked(run RunID) ([]JournalRecord, error) {
 		return recs, nil
 	}
 	path := filepath.Join(j.runDir(run), journalFile)
-	data, err := os.ReadFile(path)
+	data, err := safefs.ReadFileNoFollow(j.dir, path)
 	if err != nil {
 		return nil, err
 	}
@@ -1345,7 +1389,7 @@ func (j *fileJournal) ReadUnlocked(run RunID) ([]JournalRecord, error) {
 // recordedHolder reads the holder record in run's lock file with no lock:
 // what status shows of the lock when it reads the run lock-free.
 func (j *fileJournal) recordedHolder(run RunID) (LockHolder, bool) {
-	f, err := os.Open(filepath.Join(j.runDir(run), "lock"))
+	f, err := safefs.OpenFileNoFollow(j.dir, filepath.Join(j.runDir(run), "lock"), os.O_RDONLY, 0, 0)
 	if err != nil {
 		return LockHolder{}, false
 	}
@@ -1359,18 +1403,20 @@ func (j *fileJournal) recordedHolder(run RunID) (LockHolder, bool) {
 func (j *fileJournal) lockState(run RunID) LockState {
 	var st LockState
 	path := filepath.Join(j.runDir(run), "lock")
+	f, err := safefs.OpenFileNoFollow(j.dir, path, os.O_RDONLY, 0, 0)
+	if err != nil {
+		st.Known = isNotExist(err) // no lock file: nothing holds it
+		return st
+	}
+	defer f.Close()
 	var fi syscall.Stat_t
-	if err := syscall.Stat(path, &fi); err != nil {
-		st.Known = errors.Is(err, fs.ErrNotExist) // no lock file: nothing holds it
+	if err := syscall.Fstat(int(f.Fd()), &fi); err != nil {
 		return st
 	}
 	candidate := 0
-	if f, err := os.Open(path); err == nil {
-		if h, ok := readHolder(f); ok {
-			st.Holder = &h
-			candidate = h.localPid()
-		}
-		f.Close()
+	if h, ok := readHolder(f); ok {
+		st.Holder = &h
+		candidate = h.localPid()
 	}
 	st.Held, st.Pid, st.Known = lockTableHolder(fi, candidate)
 	return st
@@ -1382,15 +1428,16 @@ func (j *fileJournal) lockState(run RunID) LockState {
 // holder record in the file outlives its holder and is not read. A table that
 // cannot be read is not known.
 func (j *fileJournal) heldNow(run RunID) (held, known bool) {
+	f, err := safefs.OpenFileNoFollow(j.dir, filepath.Join(j.runDir(run), "lock"), os.O_RDONLY, 0, 0)
+	if err != nil {
+		return false, isNotExist(err)
+	}
+	defer f.Close()
 	var st syscall.Stat_t
-	if err := syscall.Stat(filepath.Join(j.runDir(run), "lock"), &st); err != nil {
-		return false, errors.Is(err, fs.ErrNotExist)
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		return false, false
 	}
-	candidate := 0
-	if f, err := os.Open(filepath.Join(j.runDir(run), "lock")); err == nil {
-		candidate = recordPid(f)
-		f.Close()
-	}
+	candidate := recordPid(f)
 	held, _, known = lockTableHolder(st, candidate)
 	return held, known
 }

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // Per-intent liveness locks (sw-sojf).
@@ -39,15 +41,18 @@ func intentLockPath(runDir string, seq int64) string {
 // fails) drops the flock without unlinking so probes observe an unlocked file.
 func acquireIntentLock(runDir string, seq int64) (release func(remove bool), err error) {
 	p := intentLockPath(runDir, seq)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
+	dir, base, err := safefs.OpenParent(runDir, p, true, 0o755)
 	if err != nil {
 		return nil, err
 	}
+	f, err := dir.OpenFileNoFollow(base, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		_ = dir.Close()
+		return nil, err
+	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
+		_ = f.Close()
+		_ = dir.Close()
 		return nil, fmt.Errorf("intent %d lock: %w", seq, err)
 	}
 	released := false
@@ -57,9 +62,10 @@ func acquireIntentLock(runDir string, seq int64) (release func(remove bool), err
 		}
 		released = true
 		if remove {
-			_ = os.Remove(p)
+			_ = dir.Remove(base)
 		}
 		_ = f.Close()
+		_ = dir.Close()
 	}, nil
 }
 
@@ -70,7 +76,7 @@ func intentLockHeld(runDir string, seq int64) bool {
 	if runDir == "" || seq <= 0 {
 		return false
 	}
-	f, err := os.OpenFile(intentLockPath(runDir, seq), os.O_RDWR, 0)
+	f, err := safefs.OpenFileNoFollow(runDir, intentLockPath(runDir, seq), os.O_RDWR, 0, 0)
 	if err != nil {
 		return false
 	}
@@ -85,7 +91,7 @@ func removeStaleIntentLock(runDir string, seq int64) {
 	if runDir == "" || seq <= 0 {
 		return
 	}
-	_ = os.Remove(intentLockPath(runDir, seq))
+	_ = safefs.Remove(runDir, intentLockPath(runDir, seq))
 }
 
 func (c *cycle) intentInFlight(seq int64) bool {

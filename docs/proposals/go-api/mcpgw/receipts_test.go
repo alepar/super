@@ -1,12 +1,16 @@
 package mcpgw
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 type faultInjectFile struct {
@@ -449,5 +453,200 @@ func TestLookupLaunchInventoryPerLaunchIndexO1WithoutScanningHistory(t *testing.
 	gotFallback, existedFB, truncFB, errFB := NewReceiptInventoryCache().LookupLaunchInventory(path, "r-o1", "L-target", []string{"alpha", "beta"})
 	if errFB != nil || !existedFB || truncFB || gotFallback["alpha"].Status != InventoryVerified || gotFallback["beta"].Status != InventoryVerified {
 		t.Fatalf("fallback LookupLaunchInventory without index = (%+v, existed=%v, trunc=%v, err=%v)", gotFallback, existedFB, truncFB, errFB)
+	}
+}
+
+func TestInventoryProofStoreAndLaunchEventReceipts(t *testing.T) {
+	runDir := filepath.Join(t.TempDir(), "run-1")
+	invDir := filepath.Join(runDir, "mcpgw", "inventory")
+	store, err := NewInventoryProofStore(runDir, invDir, 0o640)
+	if err != nil {
+		t.Fatalf("NewInventoryProofStore: %v", err)
+	}
+
+	instID, err := MintToken()
+	if err != nil {
+		t.Fatalf("MintToken inst: %v", err)
+	}
+	digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	launchID, seed, err := MintCommittedLaunch(digest, []string{"alpha", "beta"})
+	if err != nil {
+		t.Fatalf("MintCommittedLaunch: %v", err)
+	}
+	proofAlpha, _ := DeriveServerInventoryProof(seed, "alpha")
+	proofBeta, _ := DeriveServerInventoryProof(seed, "beta")
+
+	if err := store.RecordInventory(InventoryReceipt{
+		RunID:          "run-1",
+		LaunchID:       launchID,
+		Server:         "alpha",
+		CatalogDigest:  digest,
+		ToolCount:      2,
+		PagesServed:    1,
+		Status:         InventoryVerified,
+		InventoryProof: proofAlpha,
+	}, instID); err != nil {
+		t.Fatalf("RecordInventory alpha: %v", err)
+	}
+	if err := store.RecordInventory(InventoryReceipt{
+		RunID:          "run-1",
+		LaunchID:       launchID,
+		Server:         "beta",
+		CatalogDigest:  digest,
+		ToolCount:      1,
+		PagesServed:    1,
+		Status:         InventoryVerified,
+		InventoryProof: proofBeta,
+	}, instID); err != nil {
+		t.Fatalf("RecordInventory beta: %v", err)
+	}
+
+	doc, found, err := ReadLaunchInventoryProof(runDir, invDir, launchID)
+	if err != nil || !found {
+		t.Fatalf("ReadLaunchInventoryProof = (%+v, found=%v, err=%v)", doc, found, err)
+	}
+	if doc.InstanceID != instID || doc.Revoked || len(doc.Servers) != 2 {
+		t.Fatalf("unexpected LaunchInventoryProofDoc: %+v", doc)
+	}
+	proofs := map[string]string{
+		"alpha": doc.Servers["alpha"].InventoryProof,
+		"beta":  doc.Servers["beta"].InventoryProof,
+	}
+	if !VerifyCommittedInventoryProofs(launchID, digest, []string{"alpha", "beta"}, proofs) {
+		t.Fatal("VerifyCommittedInventoryProofs returned false")
+	}
+
+	proofFilePath, ok := InventoryProofPath(invDir, launchID)
+	if !ok {
+		t.Fatal("InventoryProofPath returned false")
+	}
+	rawProof, err := os.ReadFile(proofFilePath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", proofFilePath, err)
+	}
+	if bytes.Contains(rawProof, []byte("unavailableCause")) || bytes.Contains(rawProof, []byte("argsDigest")) {
+		t.Fatalf("public inventory proof leaked call fields: %s", string(rawProof))
+	}
+
+	if err := store.RecordRevoked("run-1", launchID, instID, "graceful close", time.Now().UTC()); err != nil {
+		t.Fatalf("RecordRevoked: %v", err)
+	}
+	docAfter, found, err := ReadLaunchInventoryProof(runDir, invDir, launchID)
+	if err != nil || !found || !docAfter.Revoked || docAfter.RevokeReason != "graceful close" {
+		t.Fatalf("ReadLaunchInventoryProof after revoke = (%+v, found=%v, err=%v)", docAfter, found, err)
+	}
+
+	// LaunchEventReceipt round-trips through OpenReceiptLogAnchored / ReadReceiptLogAnchored.
+	privDir := filepath.Join(t.TempDir(), "private-receipts")
+	logPath := filepath.Join(privDir, "run-1", "receipts.jsonl")
+	rlog, err := OpenReceiptLogAnchored(privDir, logPath)
+	if err != nil {
+		t.Fatalf("OpenReceiptLogAnchored: %v", err)
+	}
+	if err := rlog.AppendLaunchEvent(LaunchEventReceipt{
+		RunID:      "run-1",
+		LaunchID:   launchID,
+		InstanceID: instID,
+		Event:      "revoked",
+		Reason:     "graceful close",
+	}); err != nil {
+		t.Fatalf("AppendLaunchEvent: %v", err)
+	}
+	if err := rlog.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	recs, existed, trunc, err := ReadReceiptLogAnchored(privDir, logPath)
+	if err != nil || !existed || trunc || len(recs) != 1 || recs[0].Kind != ReceiptKindLaunchEvent || recs[0].LaunchEvent == nil || recs[0].LaunchEvent.Reason != "graceful close" {
+		t.Fatalf("ReadReceiptLogAnchored = (%+v, existed=%v, trunc=%v, err=%v)", recs, existed, trunc, err)
+	}
+}
+
+func TestInventoryProofStoreRollbackAndAnchoredRunDirSymlink(t *testing.T) {
+	stateDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	// 1. Symlinked <stateDir>/runs/<runID> is rejected when anchored on stateDir.
+	if err := os.MkdirAll(filepath.Join(stateDir, "runs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symRunDir := filepath.Join(stateDir, "runs", "run-sym")
+	if err := os.Symlink(outsideDir, symRunDir); err != nil {
+		t.Fatal(err)
+	}
+	symInvDir := filepath.Join(symRunDir, "mcpgw", "inventory")
+	symStore, err := NewInventoryProofStore(stateDir, symInvDir, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := symStore.RecordInventory(InventoryReceipt{
+		RunID:         "run-sym",
+		LaunchID:      "L-sym",
+		Server:        "alpha",
+		CatalogDigest: "sha256:" + strings.Repeat("a", 64),
+		Status:        InventoryVerified,
+	}, "gw-1"); !errors.Is(err, safefs.ErrUnsafePath) {
+		t.Fatalf("RecordInventory through symlinked runDir = %v, want ErrUnsafePath", err)
+	}
+	if _, _, err := ReadLaunchInventoryProof(stateDir, symInvDir, "L-sym"); !errors.Is(err, safefs.ErrUnsafePath) {
+		t.Fatalf("ReadLaunchInventoryProof through symlinked runDir = %v, want ErrUnsafePath", err)
+	}
+	cache := NewReceiptInventoryCache()
+	if _, _, _, err := cache.LookupLaunchInventoryAnchored(stateDir, filepath.Join(symRunDir, "mcpgw", "receipts.jsonl"), "run-sym", "L-sym", []string{"alpha"}); !errors.Is(err, safefs.ErrUnsafePath) {
+		t.Fatalf("LookupLaunchInventoryAnchored through symlinked runDir = %v, want ErrUnsafePath", err)
+	}
+
+	// 2. RecordRevoked rolls back cached s.docs[launchID] mutation if writeDocLocked fails.
+	realRunDir := filepath.Join(stateDir, "runs", "run-real")
+	realInvDir := filepath.Join(realRunDir, "mcpgw", "inventory")
+	store, err := NewInventoryProofStore(stateDir, realInvDir, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := "sha256:" + strings.Repeat("b", 64)
+	if err := store.RecordInventory(InventoryReceipt{
+		RunID:         "run-real",
+		LaunchID:      "L-rb",
+		Server:        "alpha",
+		CatalogDigest: digest,
+		ToolCount:     1,
+		PagesServed:   1,
+		Status:        InventoryVerified,
+	}, "gw-1"); err != nil {
+		t.Fatalf("initial RecordInventory: %v", err)
+	}
+
+	// Replace realInvDir with a symlink so RecordRevoked's writeDocLocked fails.
+	movedInvDir := filepath.Join(stateDir, "moved-inv")
+	if err := os.Rename(realInvDir, movedInvDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, realInvDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordRevoked("run-real", "L-rb", "gw-1", "failed revoke", time.Now().UTC()); !errors.Is(err, safefs.ErrUnsafePath) {
+		t.Fatalf("RecordRevoked over symlink = %v, want ErrUnsafePath", err)
+	}
+
+	// Restore realInvDir and update inventory: rolled-back cache must NOT persist Revoked=true.
+	if err := os.Remove(realInvDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(movedInvDir, realInvDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordInventory(InventoryReceipt{
+		RunID:         "run-real",
+		LaunchID:      "L-rb",
+		Server:        "beta",
+		CatalogDigest: digest,
+		ToolCount:     2,
+		PagesServed:   1,
+		Status:        InventoryVerified,
+	}, "gw-1"); err != nil {
+		t.Fatalf("post-rollback RecordInventory: %v", err)
+	}
+	doc, found, err := ReadLaunchInventoryProof(stateDir, realInvDir, "L-rb")
+	if err != nil || !found || doc.Revoked || doc.RevokeReason != "" || !doc.RevokedAt.IsZero() || len(doc.Servers) != 2 {
+		t.Fatalf("doc after failed RecordRevoked rollback = (%+v, found=%v, err=%v), want unrevoked with 2 servers", doc, found, err)
 	}
 }

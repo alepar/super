@@ -1290,7 +1290,6 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 
 func TestMCPGatewaySeedSharedLogicalToolSigAndOfflineInventoryGate(t *testing.T) {
 	resolver := newGWTestResolver()
-	resolver.servers[0].ReadOnlySeed = true
 
 	// Upstream agent (model opus) -> Map of 2 downstream agents with ForkFrom(upstream) (model sonnet)
 	// so SeedShared creates a 1-turn cross-model bridge seed under the MCP gateway!
@@ -1443,5 +1442,208 @@ func TestMCPGatewaySeedSharedLogicalToolSigAndOfflineInventoryGate(t *testing.T)
 	readyBad, childSeedBad := runCase(t, false)
 	if len(readyBad) != 0 || childSeedBad != "" {
 		t.Fatalf("expected offline SeedShared inventory gate to reject unverified seed, got seeds=%v childSeed=%q", readyBad, childSeedBad)
+	}
+}
+
+type writableRecordingGWResolver struct {
+	*gwTestResolver
+	mu            sync.Mutex
+	seedWritables []bool
+}
+
+func (r *writableRecordingGWResolver) Factory() mcpgw.ResolverFactory {
+	return func(_ context.Context, ref mcpgw.RunRef) (mcpgw.Resolver, error) {
+		r.gwTestResolver.mu.Lock()
+		r.gwTestResolver.lastRunRef = ref
+		r.gwTestResolver.mu.Unlock()
+		return r, nil
+	}
+}
+
+func (r *writableRecordingGWResolver) Catalog(ctx context.Context, meta mcpgw.LaunchMeta) ([]mcpgw.Server, error) {
+	if meta.IsSeed {
+		r.mu.Lock()
+		r.seedWritables = append(r.seedWritables, meta.Writable)
+		r.mu.Unlock()
+	}
+	base, err := r.gwTestResolver.Catalog(ctx, meta)
+	if err != nil || !meta.Writable {
+		return base, err
+	}
+	out := slices.Clone(base)
+	out[0].Tools = append(slices.Clone(out[0].Tools), mcpgw.Tool{
+		Name:        "write_note",
+		Description: "writable-only tool",
+		InputSchema: json.RawMessage(`{"type":"object"}`),
+	})
+	return out, nil
+}
+
+func TestMCPGatewaySeedSharedDeepStateTmpFallbackWritableParityAndSymlinkRunDir(t *testing.T) {
+	recResolver := &writableRecordingGWResolver{gwTestResolver: newGWTestResolver()}
+
+	d := New("gw-seed-writable-tmp")
+	up := NewAgent[gwAskA, gwAns](d)
+	leaf := New("gw-seed-writable-leaf")
+	Typed[string, gwAns](leaf)
+	la := NewAgent[gwAskB, gwAns](leaf)
+	lEnd := NewTerminal[gwDone](leaf, Success)
+	lStop := NewTerminal[gwStop](leaf, Stopped)
+	leaf.OnFailure(Blocked, lStop)
+	la.Spec(PromptText("writable forked child"), Retry[gwAskB](Const(1), la.To(lStop, "stop")))
+	la.Dispatch(OnFamily(FamilyNamed("claude")), Model("claude-sonnet-4-6"), Writable())
+	toLEnd := la.To(lEnd, "ok")
+	la.Route(func(gwAns, Ctx) Edge[gwAskB] { return toLEnd }, toLEnd)
+	Yield(lEnd, func(c Ctx) gwAns { return OutputOf(c, la) })
+
+	m := NewMap[gwMap](d, FromValues("x", "y"), func(s string) string { return s }, Typed[string, gwAns](leaf))
+	m.Dispatch(ForkFrom(up))
+	rEnd := NewTerminal[gwDone](d, Success)
+	rStop := NewTerminal[gwStop](d, Stopped)
+	d.OnFailure(Blocked, rStop)
+	up.Spec(PromptText("upstream"), Retry[gwAskA](Const(1), up.To(rStop, "stop")))
+	up.Dispatch(OnFamily(FamilyNamed("claude")), Model("claude-opus-4-6"))
+	toMap := up.To(m, "fan")
+	up.Route(func(gwAns, Ctx) Edge[gwAskA] { return toMap }, toMap)
+	m.Join(AllOK(), m.To(rEnd, "done"), m.To(rStop, "stop"))
+
+	deepState := filepath.Join(t.TempDir(), strings.Repeat("deep-seed-state-", 6))
+	if err := os.MkdirAll(deepState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wsDir := t.TempDir()
+	claudeHome := t.TempDir()
+	fakeBin := t.TempDir()
+	fakeClaude := filepath.Join(fakeBin, "claude")
+	if err := os.WriteFile(fakeClaude, []byte("#!/bin/sh\necho '2.1.0'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedEnv := []string{"PATH=" + fakeBin, "TMPDIR=" + filepath.Join(deepState, "ambient-long-tmp")}
+	proc := newGWMockProc()
+	gwClient, err := newInProcessGatewayClient(recResolver.Factory(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gwClient.Close(context.Background()) }()
+
+	eng := NewEngine(FileJournal(deepState), NewAdapters(), EngineOptions{
+		Defs:      []*Def{d},
+		RunID:     "r-seed-deep",
+		Workspace: wsDir,
+		StateRoot: deepState,
+		RunDir:    func(id RunID) string { return filepath.Join(deepState, "runs", string(id)) },
+		Harness:   "generic",
+		Headless: &HeadlessConfig{
+			Bins:  map[string]string{"claude": fakeClaude},
+			Homes: map[string]string{"claude": claudeHome},
+		},
+		HeadlessProcess: proc,
+		HeadlessCheck: func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
+			return HarnessCheckedData{Available: true}
+		},
+		MCPGateway:       gwClient,
+		MCPGatewayConfig: &MCPGatewayRunConfig{Required: true},
+	}).(*Engine)
+	eng.skipForkSessionVerify = true
+
+	runID, err := eng.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := Coordinator{Harness: "generic", Session: "coord-deep", Program: true}
+
+	upIns, err := eng.HandOutAs(runID, 1, co)
+	if err != nil || len(upIns) != 1 {
+		t.Fatalf("upstream HandOutAs = (%+v, %v)", upIns, err)
+	}
+	upSp, err := eng.SpawnWith(runID, upIns[0].Claim, co, seedEnv, SpawnOptions{SingleShot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upRec := proc.record(upSp.Pid)
+	performMCPHandshakeAndCallWithEnv(t, extractMCPConfigPathFromArgv(upRec.argv), upRec.env, "alpha", "echo", map[string]string{"text": "up"})
+	writeClaudeInitStream(t, upRec.stdoutPath, upSp.Session, []string{"alpha"}, true)
+	if _, err := eng.Done(runID, upSp.Unit, Submission{Output: json.RawMessage(`{"msg":"up-ok"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	proc.setState(upSp.Pid, HeadlessExited)
+
+	downIns, err := eng.HandOutAs(runID, 10, co)
+	if err != nil || len(downIns) != 2 {
+		t.Fatalf("downstream HandOutAs = (%+v, %v)", downIns, err)
+	}
+	claims := []string{downIns[0].Claim, downIns[1].Claim}
+
+	var seedTmpDir string
+	var seedAddDirs []string
+	proc.onStart = func(rec *gwLaunchRecord) error {
+		seedTmpDir = envValue(rec.env, "TMPDIR")
+		for i := 0; i+1 < len(rec.argv); i++ {
+			if rec.argv[i] == "--add-dir" {
+				seedAddDirs = append(seedAddDirs, rec.argv[i+1])
+			}
+		}
+		if cfgPath := extractMCPConfigPathFromArgv(rec.argv); cfgPath != "" {
+			performMCPHandshakeAndCallWithEnv(t, cfgPath, rec.env, "", "", nil)
+		}
+		sess := "bridge-deep-1"
+		if idx := slices.Index(rec.argv, "--session-id"); idx >= 0 && idx+1 < len(rec.argv) {
+			sess = rec.argv[idx+1]
+		}
+		lines := `{"type":"system","subtype":"hook_response","hook_event":"SessionStart","stderr":"wf-seed-guard\n","exit_code":0}` + "\n" +
+			`{"type":"system","subtype":"init","session_id":"` + sess + `","permissionMode":"dontAsk","mcp_servers":[{"name":"alpha","status":"connected"}],"tools":["Read","mcp__alpha__echo","mcp__alpha__secret","mcp__alpha__write_note"]}` + "\n" +
+			`{"type":"assistant","message":{"content":[{"type":"text","text":"READY"}]}}` + "\n" +
+			`{"type":"result","subtype":"success","session_id":"` + sess + `","is_error":false,"num_turns":1}` + "\n"
+		_ = os.MkdirAll(filepath.Dir(rec.stdoutPath), 0o755)
+		_ = os.WriteFile(rec.stdoutPath, []byte(lines), 0o600)
+		_ = os.WriteFile(rec.statusPath, []byte(`{"exited":true,"code":0}`), 0o600)
+		rec.state = HeadlessExited
+		return nil
+	}
+
+	seeds, err := eng.SeedShared(runID, claims, 2, co, seedEnv)
+	if err != nil || len(seeds) != 1 {
+		t.Fatalf("SeedShared = (%v, %v), want 1 ready seed", seeds, err)
+	}
+	proc.onStart = nil
+
+	maxClaudeTmp := unixSocketPathLimit() - harness.HeadlessFor("claude").Spec().Env.TmpDirSocketReserve
+	if seedTmpDir == "" || len(seedTmpDir) > maxClaudeTmp {
+		t.Fatalf("seed TMPDIR = %q (len=%d), want non-empty <= %d bytes", seedTmpDir, len(seedTmpDir), maxClaudeTmp)
+	}
+	if !slices.Contains(seedAddDirs, seedTmpDir) {
+		t.Fatalf("seed --add-dir = %v, missing short TMPDIR %q", seedAddDirs, seedTmpDir)
+	}
+	if _, statErr := os.Lstat(seedTmpDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected short seed TMPDIR %q to be cleaned up after exit, got Lstat err=%v", seedTmpDir, statErr)
+	}
+
+	recResolver.mu.Lock()
+	writables := slices.Clone(recResolver.seedWritables)
+	recResolver.mu.Unlock()
+	if len(writables) == 0 || slices.Contains(writables, false) {
+		t.Fatalf("seed LaunchMeta.Writable across preview/register = %v, want all true", writables)
+	}
+
+	childSp, err := eng.SpawnWith(runID, claims[0], co, seedEnv, SpawnOptions{SingleShot: true, Seeds: seeds})
+	if err != nil || childSp.Seed != seeds[0] {
+		t.Fatalf("child SpawnWith = (seed=%q, err=%v), want seed=%q", childSp.Seed, err, seeds[0])
+	}
+
+	// Symlinked <stateRoot>/runs/<runID> is rejected by both in-proc OpenRun and verifyOfflineGatewayInventory.
+	outsideRun := t.TempDir()
+	symRunPath := filepath.Join(deepState, "runs", "r-sym-gw")
+	if err := os.Symlink(outsideRun, symRunPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gwClient.OpenRun(context.Background(), mcpgw.RunRef{
+		RunID:    "r-sym-gw",
+		StateDir: deepState,
+		RunDir:   symRunPath,
+	}); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("OpenRun over symlinked <stateRoot>/runs/<runID> = %v, want ErrUnsafePath", err)
+	}
+	if err := verifyOfflineGatewayInventory(symRunPath, "r-sym-gw", "L-1", "sha256:abc", []string{"alpha"}, eng.trustedRoots("r-sym-gw")...); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("verifyOfflineGatewayInventory over symlinked <stateRoot>/runs/<runID> = %v, want ErrUnsafePath", err)
 	}
 }

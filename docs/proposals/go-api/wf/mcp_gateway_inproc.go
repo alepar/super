@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 )
 
@@ -49,13 +52,24 @@ func (e *inProcOpenRun) conflictsWith(rawRef, effectiveRef mcpgw.RunRef, canonBi
 	return false
 }
 
+type inProcGatewayConfig struct {
+	Factory            mcpgw.ResolverFactory
+	DefaultBinding     json.RawMessage
+	ReceiptsDir        string
+	InventoryProofMode os.FileMode
+	ServerOptions      []mcpgw.ServerOption
+}
+
 // inProcessGatewayClient hosts one in-process loopback mcpgw.GatewayServer and
 // mcpgw.ReceiptLog per open run inside RunDriver (Mode A).
 type inProcessGatewayClient struct {
-	factory        mcpgw.ResolverFactory
-	defaultBinding json.RawMessage
-	canonDefault   []byte
-	serverOpts     []mcpgw.ServerOption
+	factory            mcpgw.ResolverFactory
+	instanceID         string
+	defaultBinding     json.RawMessage
+	canonDefault       []byte
+	receiptsDir        string
+	inventoryProofMode os.FileMode
+	serverOpts         []mcpgw.ServerOption
 
 	mu            sync.Mutex
 	closed        bool
@@ -69,37 +83,56 @@ type inProcessGatewayClient struct {
 var _ GatewayClient = (*inProcessGatewayClient)(nil)
 
 func newInProcessGatewayClient(factory mcpgw.ResolverFactory, defaultBinding json.RawMessage, opts ...mcpgw.ServerOption) (*inProcessGatewayClient, error) {
-	if factory == nil {
+	return newInProcessGatewayClientWithConfig(inProcGatewayConfig{
+		Factory:        factory,
+		DefaultBinding: defaultBinding,
+		ServerOptions:  opts,
+	})
+}
+
+func newInProcessGatewayClientWithConfig(cfg inProcGatewayConfig) (*inProcessGatewayClient, error) {
+	if cfg.Factory == nil {
 		return nil, errors.New("wf: nil MCP gateway ResolverFactory")
 	}
 	var canonDefault []byte
 	var clonedBinding json.RawMessage
-	if !isNullOrWhitespaceBinding(defaultBinding) {
+	if !isNullOrWhitespaceBinding(cfg.DefaultBinding) {
 		var err error
-		canonDefault, err = form.CanonicalJSON(defaultBinding)
+		canonDefault, err = form.CanonicalJSON(cfg.DefaultBinding)
 		if err != nil {
 			return nil, fmt.Errorf("wf: invalid MCP gateway binding JSON: %w", err)
 		}
-		clonedBinding = slices.Clone(defaultBinding)
+		clonedBinding = slices.Clone(cfg.DefaultBinding)
+	}
+	instID, err := mcpgw.MintToken()
+	if err != nil {
+		return nil, err
+	}
+	var cleanReceiptsDir string
+	if cfg.ReceiptsDir != "" {
+		cleanReceiptsDir = filepath.Clean(cfg.ReceiptsDir)
 	}
 	return &inProcessGatewayClient{
-		factory:        factory,
-		defaultBinding: clonedBinding,
-		canonDefault:   canonDefault,
-		serverOpts:     slices.Clone(opts),
-		runs:           make(map[string]*inProcOpenRun),
-		launchToRun:    make(map[string]string),
-		receiptLogs:    make(map[string]*inProcSharedReceiptLog),
+		factory:            cfg.Factory,
+		instanceID:         instID,
+		defaultBinding:     clonedBinding,
+		canonDefault:       canonDefault,
+		receiptsDir:        cleanReceiptsDir,
+		inventoryProofMode: cfg.InventoryProofMode,
+		serverOpts:         slices.Clone(cfg.ServerOptions),
+		runs:               make(map[string]*inProcOpenRun),
+		launchToRun:        make(map[string]string),
+		receiptLogs:        make(map[string]*inProcSharedReceiptLog),
 	}, nil
 }
 
-func (c *inProcessGatewayClient) acquireReceiptLogLocked(path string) (*mcpgw.ReceiptLog, error) {
+func (c *inProcessGatewayClient) acquireReceiptLogLocked(anchorRoot, path string) (*mcpgw.ReceiptLog, error) {
 	cleanPath := filepath.Clean(path)
 	if existing, ok := c.receiptLogs[cleanPath]; ok {
 		existing.refs++
 		return existing.log, nil
 	}
-	rlog, err := mcpgw.OpenReceiptLog(cleanPath)
+	rlog, err := mcpgw.OpenReceiptLogAnchored(anchorRoot, cleanPath)
 	if err != nil {
 		return nil, err
 	}
@@ -151,6 +184,17 @@ func composeGatewayHooks(primary, secondary mcpgw.Hooks) mcpgw.Hooks {
 			}
 			return nil
 		},
+		OnCallDelivered: func(r mcpgw.DeliveryReceipt) error {
+			if primary.OnCallDelivered != nil {
+				if err := primary.OnCallDelivered(r); err != nil {
+					return err
+				}
+			}
+			if secondary.OnCallDelivered != nil {
+				return secondary.OnCallDelivered(r)
+			}
+			return nil
+		},
 		OnLaunchRevoked: func(launchID, reason string) {
 			if primary.OnLaunchRevoked != nil {
 				primary.OnLaunchRevoked(launchID, reason)
@@ -168,7 +212,13 @@ func (c *inProcessGatewayClient) OpenRun(ctx context.Context, ref mcpgw.RunRef) 
 	}
 	effectiveRef := ref
 	if effectiveRef.RunDir == "" && effectiveRef.StateDir != "" {
+		if !form.IsSafeSinglePathSegment(effectiveRef.RunID) {
+			return "", fmt.Errorf("wf: invalid RunRef.RunID %q", effectiveRef.RunID)
+		}
 		effectiveRef.RunDir = filepath.Join(effectiveRef.StateDir, "runs", effectiveRef.RunID)
+	}
+	if c.receiptsDir != "" && !form.IsSafeSinglePathSegment(effectiveRef.RunID) {
+		return "", fmt.Errorf("wf: invalid RunRef.RunID %q", effectiveRef.RunID)
 	}
 	canonBinding := []byte("null")
 	if isNullOrWhitespaceBinding(effectiveRef.Binding) {
@@ -212,13 +262,33 @@ func (c *inProcessGatewayClient) OpenRun(ctx context.Context, ref mcpgw.RunRef) 
 		return "", err
 	}
 
-	receiptBaseDir := effectiveRef.RunDir
-	if receiptBaseDir == "" {
-		receiptBaseDir = effectiveRef.StateDir
+	var receiptAnchor, receiptPath string
+	if c.receiptsDir != "" {
+		receiptAnchor = c.receiptsDir
+		receiptPath = filepath.Clean(filepath.Join(c.receiptsDir, effectiveRef.RunID, "receipts.jsonl"))
+	} else {
+		receiptBaseDir := effectiveRef.RunDir
+		if receiptBaseDir == "" {
+			receiptBaseDir = effectiveRef.StateDir
+		}
+		if receiptBaseDir != "" {
+			receiptPath = filepath.Clean(mcpGatewayReceiptsPath(receiptBaseDir))
+			receiptAnchor = safefs.AnchorRoot(receiptPath, effectiveRef.StateDir, effectiveRef.RunDir)
+		}
 	}
-	var receiptPath string
-	if receiptBaseDir != "" {
-		receiptPath = filepath.Clean(mcpGatewayReceiptsPath(receiptBaseDir))
+
+	var proofStore *mcpgw.InventoryProofStore
+	if effectiveRef.RunDir != "" {
+		invDir := filepath.Join(effectiveRef.RunDir, "mcpgw", "inventory")
+		proofStore, err = mcpgw.NewInventoryProofStore(
+			safefs.AnchorRoot(invDir, effectiveRef.StateDir, effectiveRef.RunDir),
+			invDir,
+			c.inventoryProofMode,
+		)
+		if err != nil {
+			_ = resolver.Close(ctx)
+			return "", err
+		}
 	}
 
 	var baseCfg mcpgw.ServerConfig
@@ -249,7 +319,7 @@ func (c *inProcessGatewayClient) OpenRun(ctx context.Context, ref mcpgw.RunRef) 
 	}
 	var rlog *mcpgw.ReceiptLog
 	if receiptPath != "" {
-		rlog, err = c.acquireReceiptLogLocked(receiptPath)
+		rlog, err = c.acquireReceiptLogLocked(receiptAnchor, receiptPath)
 		if err != nil {
 			c.mu.Unlock()
 			_ = resolver.Close(ctx)
@@ -271,13 +341,57 @@ func (c *inProcessGatewayClient) OpenRun(ctx context.Context, ref mcpgw.RunRef) 
 	}
 
 	var logHooks mcpgw.Hooks
-	if rlog != nil {
-		logHooks = rlog.Hooks()
+	if rlog != nil || proofStore != nil {
+		runID := effectiveRef.RunID
+		instID := c.instanceID
+		logHooks = mcpgw.Hooks{
+			OnInventory: func(r mcpgw.InventoryReceipt) error {
+				if rlog != nil {
+					if err := rlog.AppendInventory(r); err != nil {
+						return err
+					}
+				}
+				if proofStore != nil {
+					if err := proofStore.RecordInventory(r, instID); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+			OnCallComplete: func(r mcpgw.CallReceipt) error {
+				if rlog != nil {
+					return rlog.AppendCall(r)
+				}
+				return nil
+			},
+			OnCallDelivered: func(r mcpgw.DeliveryReceipt) error {
+				if rlog != nil {
+					return rlog.AppendDelivery(r)
+				}
+				return nil
+			},
+			OnLaunchRevoked: func(launchID, reason string) {
+				at := time.Now().UTC()
+				if rlog != nil {
+					_ = rlog.AppendLaunchEvent(mcpgw.LaunchEventReceipt{
+						RunID:      runID,
+						LaunchID:   launchID,
+						InstanceID: instID,
+						Event:      "revoked",
+						Reason:     reason,
+						At:         at,
+					})
+				}
+				if proofStore != nil {
+					_ = proofStore.RecordRevoked(runID, launchID, instID, reason, at)
+				}
+			},
+		}
 	}
 	combined := composeGatewayHooks(baseCfg.Hooks, logHooks)
-	runOpts := make([]mcpgw.ServerOption, 0, len(c.serverOpts)+2)
+	runOpts := make([]mcpgw.ServerOption, 0, len(c.serverOpts)+3)
 	runOpts = append(runOpts, c.serverOpts...)
-	runOpts = append(runOpts, mcpgw.WithListenAddr("127.0.0.1:0"), mcpgw.WithHooks(combined))
+	runOpts = append(runOpts, mcpgw.WithListenAddr("127.0.0.1:0"), mcpgw.WithInstanceID(c.instanceID), mcpgw.WithHooks(combined))
 
 	srv, err := mcpgw.NewServer(resolver, runOpts...)
 	if err != nil {
@@ -448,8 +562,22 @@ func (c *inProcessGatewayClient) RevokeLaunch(ctx context.Context, launchID stri
 	return entry.server.RevokeLaunch(launchID, reason)
 }
 
+func (c *inProcessGatewayClient) configuredCallTimeoutMS() int64 {
+	var cfg mcpgw.ServerConfig
+	for _, opt := range c.serverOpts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.CallTimeout > 0 {
+		return cfg.CallTimeout.Milliseconds()
+	}
+	return 0
+}
+
 func (c *inProcessGatewayClient) Healthy(ctx context.Context) (mcpgw.GatewayHealth, error) {
 	runID := gatewayRunIDFromContext(ctx)
+	defaultTimeoutMS := c.configuredCallTimeoutMS()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -459,13 +587,20 @@ func (c *inProcessGatewayClient) Healthy(ctx context.Context) (mcpgw.GatewayHeal
 		entry := c.runs[runID]
 		c.mu.Unlock()
 		if entry == nil {
-			return mcpgw.GatewayHealth{RunOpen: false, ActiveLaunches: 0}, nil
+			return mcpgw.GatewayHealth{
+				InstanceID:     c.instanceID,
+				RunOpen:        false,
+				ActiveLaunches: 0,
+				CallTimeoutMS:  defaultTimeoutMS,
+			}, nil
 		}
 		ids := entry.server.ActiveLaunchIDs()
 		return mcpgw.GatewayHealth{
+			InstanceID:      c.instanceID,
 			RunOpen:         true,
 			ActiveLaunches:  len(ids),
 			ActiveLaunchIDs: ids,
+			CallTimeoutMS:   entry.server.CallTimeout().Milliseconds(),
 		}, nil
 	}
 	entries := make([]*inProcOpenRun, 0, len(c.runs))
@@ -476,7 +611,11 @@ func (c *inProcessGatewayClient) Healthy(ctx context.Context) (mcpgw.GatewayHeal
 
 	active := 0
 	var activeIDs []string
-	for _, entry := range entries {
+	timeoutMS := defaultTimeoutMS
+	for i, entry := range entries {
+		if i == 0 {
+			timeoutMS = entry.server.CallTimeout().Milliseconds()
+		}
 		ids := entry.server.ActiveLaunchIDs()
 		active += len(ids)
 		activeIDs = append(activeIDs, ids...)
@@ -485,9 +624,11 @@ func (c *inProcessGatewayClient) Healthy(ctx context.Context) (mcpgw.GatewayHeal
 		slices.Sort(activeIDs)
 	}
 	return mcpgw.GatewayHealth{
+		InstanceID:      c.instanceID,
 		RunOpen:         len(entries) > 0,
 		ActiveLaunches:  active,
 		ActiveLaunchIDs: activeIDs,
+		CallTimeoutMS:   timeoutMS,
 	}, nil
 }
 

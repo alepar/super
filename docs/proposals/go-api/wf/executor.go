@@ -457,6 +457,10 @@ type RunStatus struct {
 	// prompt-cache read fell below half their parent session's final context.
 	// Informational only; does not disable subsequent forking.
 	ForkCacheWarnings []ForkCacheWarning `json:"forkCacheWarnings,omitempty"`
+	// CacheResetWarnings lists fork parents and run totals where mid-session
+	// prompt-cache resets occurred on at least 5% of compared turns (with at
+	// least 10 compared turns). Informational only.
+	CacheResetWarnings []CacheResetWarning `json:"cacheResetWarnings,omitempty"`
 	// Segments are the run's harness segments in journal order.
 	Segments []SegmentView `json:",omitempty"`
 	// Models is what the current segment spawns with: its bound
@@ -930,9 +934,16 @@ type RunStartedData struct {
 // MCPGatewayJournalConfig records the MCP gateway policy and binding pinned in
 // RunStartedData.
 type MCPGatewayJournalConfig struct {
-	Required      bool            `json:"required,omitempty"`
-	Binding       json.RawMessage `json:"binding,omitempty"`
-	BindingDigest string          `json:"bindingDigest,omitempty"`
+	Required            bool            `json:"required,omitempty"`
+	Binding             json.RawMessage `json:"binding,omitempty"`
+	BindingDigest       string          `json:"bindingDigest,omitempty"`
+	BindingOmitted      bool            `json:"bindingOmitted,omitempty"`
+	ToolTimeout         time.Duration   `json:"toolTimeout,omitempty"`
+	StartupTimeout      time.Duration   `json:"startupTimeout,omitempty"`
+	ServerTimeoutMargin time.Duration   `json:"serverTimeoutMargin,omitempty"`
+	TokenEnvVar         string          `json:"tokenEnvVar,omitempty"`
+	LaunchConfigDir     string          `json:"launchConfigDir,omitempty"`
+	LaunchConfigPrefix  string          `json:"launchConfigPrefix,omitempty"`
 }
 
 // InstructionIssuedData is the payload of instruction_issued: the whole
@@ -1245,6 +1256,11 @@ const (
 	// on a harness without CrossModelFork support; the child launched fresh
 	// (FORKED=false).
 	DegradedForkSkipped DegradedKind = "fork skipped"
+	// DegradedMCPTimeoutMargin: an external Mode B MCP gateway reported a
+	// server call timeout equal to or exceeding the run's client tool timeout in
+	// auto mode; the run continued with a warning that slow MCP calls may abort
+	// as client disconnects rather than server timeout receipts.
+	DegradedMCPTimeoutMargin DegradedKind = "mcp timeout margin"
 )
 
 // DegradedData is the payload of degraded: one recovered failure or
@@ -1798,6 +1814,9 @@ type HeadlessStartedData struct {
 	// ForkOf is the parent session ID actually forked by this launch (an
 	// upstream agent session or a 1-turn cross-model bridge session).
 	ForkOf string `json:",omitempty"`
+	// ForkParentUnit names the parent unit (or "seed:<session>" bridge/shard)
+	// whose session ForkOf forked from.
+	ForkParentUnit string `json:",omitempty"`
 	// ForkBaseline is the raw cumulative lineage usage of ForkOf at fork
 	// time, subtracted for harnesses with cumulative fork counters/costs.
 	ForkBaseline *harness.Usage `json:",omitempty"`
@@ -1838,6 +1857,8 @@ type HeadlessStartedData struct {
 	LaunchDirID          string   `json:",omitempty"`
 	GatewayCatalogDigest string   `json:",omitempty"`
 	GatewayServers       []string `json:",omitempty"`
+	GatewayInstanceID    string   `json:",omitempty"`
+	GatewayLiveAddr      string   `json:",omitempty"`
 }
 
 func (hs HeadlessStartedData) gatewayLaunchDirID() string {
@@ -1872,9 +1893,12 @@ type HeadlessSeedData struct {
 	ErrLog    string         `json:",omitempty"`
 	Labels    []string       `json:",omitempty"`
 	Usage     *harness.Usage `json:",omitempty"`
-	// ForkOf names the upstream parent session this 1-turn cross-model bridge
-	// forked from.
+	// ForkOf names the upstream parent session this 1-turn bridge forked from.
 	ForkOf string `json:",omitempty"`
+	// Shard is the 0-based shard index within a ForkShardSize pool (0 for an
+	// unsharded cross-model bridge or first cross-model shard; >= 1 for
+	// same-model shard bridges of ForkOf).
+	Shard int `json:",omitempty"`
 	// ForkBaseline is the parent session's raw cumulative lineage usage
 	// subtracted to compute Usage on a cross-model bridge fork.
 	ForkBaseline *harness.Usage `json:",omitempty"`
@@ -1900,6 +1924,8 @@ type HeadlessSeedData struct {
 	LaunchDirID          string                  `json:",omitempty"`
 	GatewayCatalogDigest string                  `json:",omitempty"`
 	GatewayServers       []string                `json:",omitempty"`
+	GatewayInstanceID    string                  `json:",omitempty"`
+	GatewayLiveAddr      string                  `json:",omitempty"`
 }
 
 func (s HeadlessSeedData) gatewayLaunchDirID() string {

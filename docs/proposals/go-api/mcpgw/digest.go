@@ -247,6 +247,7 @@ type validatedTool struct {
 	inputSchema  json.RawMessage
 	outputSchema json.RawMessage
 	annotations  json.RawMessage
+	meta         json.RawMessage
 }
 
 type validatedServer struct {
@@ -302,11 +303,16 @@ func validateCatalog(servers []Server) ([]validatedServer, error) {
 			if err != nil {
 				return nil, fmt.Errorf("server %q tool %q: %w", srv.Name, tl.Name, err)
 			}
+			metaCanon, err := canonicalOptionalJSONObject(tl.Meta, "_meta")
+			if err != nil {
+				return nil, fmt.Errorf("server %q tool %q: %w", srv.Name, tl.Name, err)
+			}
 			vTools = append(vTools, validatedTool{
 				tool:         tl,
 				inputSchema:  inCanon,
 				outputSchema: outCanon,
 				annotations:  annCanon,
+				meta:         metaCanon,
 			})
 		}
 		out = append(out, validatedServer{
@@ -350,13 +356,14 @@ func cloneTool(vt validatedTool) Tool {
 	cp.InputSchema = slices.Clone(vt.tool.InputSchema)
 	cp.OutputSchema = slices.Clone(vt.tool.OutputSchema)
 	cp.Annotations = slices.Clone(vt.tool.Annotations)
+	cp.Meta = slices.Clone(vt.tool.Meta)
 	return cp
 }
 
 // CatalogDigest validates servers and computes a deterministic lowercase hex
 // SHA-256 digest over the sorted server and tool catalog with canonicalized
-// InputSchema, OutputSchema, and Annotations JSON. Server.ReadOnlySeed is
-// excluded so bridge seeds and forked children share identical digests.
+// InputSchema, OutputSchema, Annotations, and Meta (_meta) JSON. Server.PageSize
+// is excluded so transport pagination slice sizing does not perturb prompt-cache keys.
 func CatalogDigest(servers []Server) (string, error) {
 	validated, err := validateCatalog(servers)
 	if err != nil {
@@ -370,6 +377,7 @@ func CatalogDigest(servers []Server) (string, error) {
 		InputSchema  json.RawMessage `json:"inputSchema"`
 		OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
 		Annotations  json.RawMessage `json:"annotations,omitempty"`
+		Meta         json.RawMessage `json:"_meta,omitempty"`
 	}
 	type canonServer struct {
 		Name         string      `json:"name"`
@@ -397,6 +405,7 @@ func CatalogDigest(servers []Server) (string, error) {
 				InputSchema:  vt.inputSchema,
 				OutputSchema: vt.outputSchema,
 				Annotations:  vt.annotations,
+				Meta:         vt.meta,
 			})
 		}
 		cServers = append(cServers, canonServer{

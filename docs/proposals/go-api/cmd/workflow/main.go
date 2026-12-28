@@ -121,9 +121,8 @@ type mcpgwDemoResolver struct{}
 func (mcpgwDemoResolver) Catalog(context.Context, mcpgw.LaunchMeta) ([]mcpgw.Server, error) {
 	return []mcpgw.Server{
 		{
-			Name:         "demo",
-			Version:      "1.0.0",
-			ReadOnlySeed: true,
+			Name:    "demo",
+			Version: "1.0.0",
 			Tools: []mcpgw.Tool{
 				{
 					Name:        "echo",

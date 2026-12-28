@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // Send-back (sw-3op4): a downstream state returns work to the agent state
@@ -236,23 +238,34 @@ func (c *cycle) copyReturnedArtifacts(in *instance, n *node) error {
 		if src == dst {
 			continue
 		}
-		if _, err := os.Lstat(dst); err == nil || !errors.Is(err, fs.ErrNotExist) {
+		dstRoot := safefs.AnchorRoot(dst, c.trustedRoots()...)
+		dstDir, dstBase, err := safefs.OpenParent(dstRoot, dst, true, 0o755)
+		if err != nil {
+			return fmt.Errorf("copying returned artifact %s: %w", a.name, err)
+		}
+		exists, err := dstDir.ExistsNoFollow(dstBase)
+		if err != nil || exists {
+			_ = dstDir.Close()
 			continue
 		}
 		fi, err := os.Lstat(src)
 		if err != nil || !fi.Mode().IsRegular() {
+			_ = dstDir.Close()
 			continue
 		}
-		b, err := os.ReadFile(src)
+		srcRoot := safefs.AnchorRoot(src, append(c.trustedRoots(), c.workdir(in))...)
+		b, err := safefs.ReadFileNoFollow(srcRoot, src)
 		if err != nil {
+			_ = dstDir.Close()
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafePath) {
+				continue
+			}
 			return fmt.Errorf("copying returned artifact %s: %w", a.name, err)
 		}
-		tmp := dst + ".returned.tmp"
-		if err := os.WriteFile(tmp, b, fi.Mode().Perm()); err != nil {
-			return fmt.Errorf("copying returned artifact %s: %w", a.name, err)
-		}
-		if err := os.Rename(tmp, dst); err != nil {
-			return fmt.Errorf("copying returned artifact %s: %w", a.name, err)
+		werr := dstDir.WriteFileAtomic(dstBase, b, fi.Mode().Perm(), false)
+		_ = dstDir.Close()
+		if werr != nil {
+			return fmt.Errorf("copying returned artifact %s: %w", a.name, werr)
 		}
 	}
 	return nil

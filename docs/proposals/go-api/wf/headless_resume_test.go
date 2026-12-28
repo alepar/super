@@ -1864,9 +1864,9 @@ func TestHeadlessResumeSQLiteCacheAndReplay(t *testing.T) {
 		db.Close()
 		t.Fatal(err)
 	}
-	if gotCacheVer != 16 {
+	if gotCacheVer != 19 {
 		db.Close()
-		t.Fatalf("cache_schema_version = %d, want 16", gotCacheVer)
+		t.Fatalf("cache_schema_version = %d, want 19", gotCacheVer)
 	}
 	if _, err := db.Exec(`UPDATE store_meta SET cache_schema_version = 7 WHERE id = 1; PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
 		db.Close()
@@ -2215,9 +2215,11 @@ func TestCodexResumedMultiCallRolloutNoDoubleCountedCacheDrops(t *testing.T) {
 		byUnit[u.UnitName] = u
 	}
 	scoutRow := byUnit["hrScout#1"]
-	// Total drops across Launch 1 (1 drop = 7000) + Launch 2 (1 drop = 9000) MUST be 2 (16000), never 3 (23000)!
-	if scoutRow.CacheDropCount != 2 || scoutRow.CacheDropLostTokens != 16000 {
-		t.Fatalf("resumed scout cache drops = (%d, %d), want (2, 16000)", scoutRow.CacheDropCount, scoutRow.CacheDropLostTokens)
+	// Total drops across Launch 1 (1 drop = 2500, 1 compared) + Launch 2 (1 drop = 4000, 2 compared)
+	// MUST be 2 drops (6500 lost) over 3 compared turns, never double-counted as 3 drops (9000) over 4 turns!
+	if scoutRow.CacheComparedTurns != 3 || scoutRow.CacheDropCount != 2 || scoutRow.CacheDropLostTokens != 6500 {
+		t.Fatalf("resumed scout cache drops = (compared=%d, drops=%d, lost=%d), want (3, 2, 6500)",
+			scoutRow.CacheComparedTurns, scoutRow.CacheDropCount, scoutRow.CacheDropLostTokens)
 	}
 	// FirstTurn* comes from Call 1 (2000 uncached, 10000 cached).
 	if scoutRow.FirstTurnInputTokens != 2000 || scoutRow.FirstTurnCacheReadTokens != 10000 {

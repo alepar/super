@@ -923,4 +923,138 @@ trust_level = "trusted"
 			t.Errorf("LaunchBridgeSeed missing startup_timeout_sec=2:\n%s", seedArgv)
 		}
 	})
+
+	t.Run("MCPTokenEnvVar excludes launch bearer token and minted HTTP header vars from Codex shell_environment_policy while preserving config.toml excludes", func(t *testing.T) {
+		origHome := t.TempDir()
+		if err := os.WriteFile(filepath.Join(origHome, "config.toml"), []byte(`
+[shell_environment_policy]
+exclude = ["USER_EXISTING_SECRET"]
+`), 0o600); err != nil {
+			t.Fatalf("write config.toml: %v", err)
+		}
+		mcpCfg := filepath.Join(t.TempDir(), "launch-mcp.json")
+		if err := os.WriteFile(mcpCfg, []byte(`{
+  "mcpServers": {
+    "alpha": {
+      "type": "http",
+      "url": "http://127.0.0.1:43111/mcp/alpha",
+      "headers": {
+        "Authorization": "Bearer ${NEUTRAL_RPC_TOKEN}"
+      }
+    }
+  }
+}`), 0o600); err != nil {
+			t.Fatalf("write launch-mcp.json: %v", err)
+		}
+
+		plan, err := cx.BuildLaunch(harness.LaunchContext{
+			Dir: t.TempDir(),
+			Env: []string{"CODEX_HOME=" + origHome},
+		}, harness.HeadlessSpawn{
+			StateDir:       "/s",
+			LaunchDir:      filepath.Join(t.TempDir(), "launch-dir"),
+			MCPTokenEnvVar: "NEUTRAL_RPC_TOKEN",
+			Tools: harness.ToolPolicy{
+				MCP: harness.MCPPolicy{Mode: harness.MCPOnly, Config: mcpCfg},
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildLaunch: %v", err)
+		}
+		argvStr := strings.Join(plan.Argv, " ")
+		wantExclude := `-c shell_environment_policy.exclude=["NEUTRAL_RPC_TOKEN", "USER_EXISTING_SECRET", "WF_MCP_HDR_ALPHA_0"]`
+		if !strings.Contains(argvStr, wantExclude) {
+			t.Fatalf("argv missing %s:\n%s", wantExclude, argvStr)
+		}
+
+		// Invalid MCPTokenEnvVar reports UnsupportedOption without crashing.
+		badPlan, err := cx.BuildLaunch(harness.LaunchContext{
+			Dir: t.TempDir(),
+		}, harness.HeadlessSpawn{
+			StateDir:       "/s",
+			MCPTokenEnvVar: "123-INVALID",
+		})
+		if err != nil {
+			t.Fatalf("BuildLaunch invalid MCPTokenEnvVar: %v", err)
+		}
+		foundUnsup := false
+		for _, u := range badPlan.Unsupported {
+			if u.Feature == "mcp-token-env" {
+				foundUnsup = true
+			}
+		}
+		if !foundUnsup {
+			t.Fatalf("expected mcp-token-env UnsupportedOption, got %+v", badPlan.Unsupported)
+		}
+	})
+
+	t.Run("overlay strips apps and plugins tables and gates -c features.apps=false / features.plugins=false on codex features list", func(t *testing.T) {
+		harness.ResetCodexMCPListCache()
+		origHome := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(origHome, "plugins", "my-plugin"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(origHome, "config.toml"), []byte(`
+model = "gpt-5.4"
+[features]
+apps = true
+plugins = true
+[apps.calendar]
+enabled = true
+[plugins.helper]
+enabled = true
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		launchDir := filepath.Join(t.TempDir(), "launch-features")
+		plan, err := cx.BuildLaunch(harness.LaunchContext{
+			Bin: "/opt/bin/codex-modern",
+			Dir: t.TempDir(),
+			Env: []string{"CODEX_HOME=" + origHome},
+			RunCheck: func(argv, _ []string, _ string) ([]byte, int) {
+				if slices.Equal(argv, []string{"/opt/bin/codex-modern", "features", "list"}) {
+					return []byte("apps\tstable\ttrue\nplugins\tstable\ttrue\nshell_tool\tstable\ttrue\n"), 0
+				}
+				return nil, 1
+			},
+		}, harness.HeadlessSpawn{
+			Bin:       "/opt/bin/codex-modern",
+			StateDir:  "/s",
+			LaunchDir: launchDir,
+			Tools:     harness.ToolPolicy{MCP: harness.MCPPolicy{Mode: harness.MCPNone}},
+		})
+		if err != nil {
+			t.Fatalf("BuildLaunch: %v", err)
+		}
+		argvStr := strings.Join(plan.Argv, " ")
+		for _, want := range []string{"-c features.apps=false", "-c features.plugins=false"} {
+			if !strings.Contains(argvStr, want) {
+				t.Errorf("argv missing %q:\n%s", want, argvStr)
+			}
+		}
+
+		overlayDir := filepath.Join(launchDir, "codex-home")
+		if _, err := os.Lstat(filepath.Join(overlayDir, "plugins")); !os.IsNotExist(err) {
+			t.Errorf("overlay must not symlink plugins directory, err=%v", err)
+		}
+		rawCfg, err := os.ReadFile(filepath.Join(overlayDir, "config.toml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded := map[string]any{}
+		if err := toml.Unmarshal(rawCfg, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if _, has := decoded["apps"]; has {
+			t.Errorf("overlay config.toml retained [apps]:\n%s", rawCfg)
+		}
+		if _, has := decoded["plugins"]; has {
+			t.Errorf("overlay config.toml retained [plugins]:\n%s", rawCfg)
+		}
+		feats, _ := decoded["features"].(map[string]any)
+		if feats["apps"] != false || feats["plugins"] != false {
+			t.Errorf("overlay config.toml [features] = %+v, want apps=false and plugins=false", feats)
+		}
+	})
 }

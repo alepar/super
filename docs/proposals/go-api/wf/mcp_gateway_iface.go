@@ -17,6 +17,15 @@ const MCPGatewayControlVar = "SUPER_WF_MCP_GATEWAY_CONTROL"
 // shared state files on disk.
 const MCPGatewayLaunchTokenVar = "SUPER_WF_MCP_GATEWAY_TOKEN"
 
+// MCPGatewayReceiptsDirVar names the environment variable configuring an
+// out-of-state private directory (<dir>/<runID>/receipts.jsonl) for gateway call
+// receipts on read and owner commands.
+const MCPGatewayReceiptsDirVar = "SUPER_WF_MCP_GATEWAY_RECEIPTS_DIR"
+
+// DefaultMCPGatewayLaunchConfigPrefix is the default filename prefix for
+// per-launch MCP configuration files (<prefix><launchID>.mcp.json).
+const DefaultMCPGatewayLaunchConfigPrefix = "launch-"
+
 // GatewayClient is the two-implementation seam (*inProcessGatewayClient and
 // *httpGatewayClient) through which the engine manages run and launch routes on
 // an attached mcpgw host.

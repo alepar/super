@@ -37,6 +37,7 @@ func (e *Engine) stopWithCtx(ctx context.Context, run RunID, reason string) erro
 		c.runCtx = ctx
 		runDir = c.gatewayRunDir()
 		if c.st.ended {
+			stoppedLaunches = c.cleanupEndedGatewayLaunches(reason)
 			return nil
 		}
 		if !c.st.paused {
@@ -75,6 +76,7 @@ func (e *Engine) stopGatewayLaunches(ctx context.Context, run RunID, reason stri
 		c.runCtx = ctx
 		runDir = c.gatewayRunDir()
 		if c.st.ended {
+			stoppedLaunches = c.cleanupEndedGatewayLaunches(reason)
 			return nil
 		}
 		var err error
@@ -109,7 +111,7 @@ func (e *Engine) finishStopDrainAndGatewayClose(ctx context.Context, run RunID, 
 			e.waitHeadlessLaunchesExitedCtx(ctx, stoppedLaunches, rem)
 		}
 	}
-	e.cleanupExitedGatewayLaunches(runDir, stoppedLaunches)
+	e.cleanupExitedGatewayLaunches(run, runDir, stoppedLaunches)
 	if gw := e.opts.MCPGateway; gw != nil && !e.recordedReplay {
 		closeCtx := ctx
 		if closeCtx.Err() != nil {

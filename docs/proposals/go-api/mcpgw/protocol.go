@@ -3,7 +3,9 @@ package mcpgw
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -80,42 +82,81 @@ func hasMalformedTokenForServerSegment(path string) bool {
 	return form.CheckMCPGatewayServerName(srv) == nil
 }
 
-func writeRPCMessage(w http.ResponseWriter, statusCode int, sseOnly bool, resp jsonRPCResponse) {
+type rpcDeliveryResult struct {
+	wireBytes  int
+	wireSHA256 string
+	writeErr   error
+}
+
+func writeRPCMessage(w http.ResponseWriter, statusCode int, sseOnly bool, resp jsonRPCResponse) rpcDeliveryResult {
 	if len(bytes.TrimSpace(resp.ID)) == 0 {
 		resp.ID = json.RawMessage("null")
 	}
 	payload, err := json.Marshal(resp)
 	if err != nil {
 		http.Error(w, "internal encoding error", http.StatusInternalServerError)
-		return
+		return rpcDeliveryResult{writeErr: err}
 	}
+
+	hasher := sha256.New()
+	totalWritten := 0
+	var writeErr error
+	writeChunk := func(chunk []byte) {
+		if writeErr != nil || len(chunk) == 0 {
+			return
+		}
+		n, err := w.Write(chunk)
+		if n > 0 {
+			totalWritten += n
+			_, _ = hasher.Write(chunk[:n])
+		}
+		if err != nil {
+			writeErr = err
+		} else if n < len(chunk) {
+			writeErr = io.ErrShortWrite
+		}
+	}
+
 	if sseOnly {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(statusCode)
-		_, _ = w.Write([]byte("event: message\ndata: "))
-		_, _ = w.Write(payload)
-		_, _ = w.Write([]byte("\n\n"))
-		if fl, ok := w.(http.Flusher); ok {
-			fl.Flush()
-		}
-		return
+		writeChunk([]byte("event: message\ndata: "))
+		writeChunk(payload)
+		writeChunk([]byte("\n\n"))
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		writeChunk(payload)
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(statusCode)
-	_, _ = w.Write(payload)
+
+	if flErr := http.NewResponseController(w).Flush(); flErr != nil && !errors.Is(flErr, http.ErrNotSupported) {
+		if writeErr == nil {
+			writeErr = flErr
+		}
+	}
+
+	var wireSHA string
+	if totalWritten > 0 {
+		wireSHA = hex.EncodeToString(hasher.Sum(nil))
+	}
+	return rpcDeliveryResult{
+		wireBytes:  totalWritten,
+		wireSHA256: wireSHA,
+		writeErr:   writeErr,
+	}
 }
 
-func writeRPCResult(w http.ResponseWriter, sseOnly bool, id json.RawMessage, result any) {
-	writeRPCMessage(w, http.StatusOK, sseOnly, jsonRPCResponse{
+func writeRPCResult(w http.ResponseWriter, sseOnly bool, id json.RawMessage, result any) rpcDeliveryResult {
+	return writeRPCMessage(w, http.StatusOK, sseOnly, jsonRPCResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result:  result,
 	})
 }
 
-func writeRPCError(w http.ResponseWriter, statusCode int, sseOnly bool, id json.RawMessage, code int, msg string) {
-	writeRPCMessage(w, statusCode, sseOnly, jsonRPCResponse{
+func writeRPCError(w http.ResponseWriter, statusCode int, sseOnly bool, id json.RawMessage, code int, msg string) rpcDeliveryResult {
+	return writeRPCMessage(w, statusCode, sseOnly, jsonRPCResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Error: &jsonRPCErrorObj{
@@ -139,6 +180,27 @@ func (s *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Reject percent-encoded path tricks (such as %2F or %2E) before route matching.
 	if r.URL.RawPath != "" && r.URL.RawPath != r.URL.Path {
 		http.NotFound(w, r)
+		return
+	}
+
+	if r.URL.Path == form.MCPGatewayLivePath {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		raw, err := json.Marshal(LiveProbeResponse{
+			Live:       s.IsLaunchLive(q.Get("launchId"), q.Get("instanceId")),
+			InstanceID: s.instanceID,
+		})
+		if err != nil {
+			http.Error(w, "internal encoding error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
 		return
 	}
 
@@ -234,18 +296,19 @@ func (s *GatewayServer) handleDeleteSession(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	delete(srvState.sessions, sid)
-	var cancels []context.CancelFunc
+	var cancels []*inFlightCall
 	for k, bySeq := range launch.inFlightCancels {
 		if k.serverName == srvName && k.sessionID == sid {
-			for _, fn := range bySeq {
-				cancels = append(cancels, fn)
+			for _, fc := range bySeq {
+				fc.recordCause(CancelSourceClientDisconnect, "session deleted")
+				cancels = append(cancels, fc)
 			}
 		}
 	}
 	s.mu.Unlock()
 
-	for _, fn := range cancels {
-		fn()
+	for _, fc := range cancels {
+		fc.cancelWith(CancelSourceClientDisconnect, "session deleted")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -426,6 +489,7 @@ func (s *GatewayServer) handleNotificationCancelled(launch *launchState, srvName
 	}
 	var params struct {
 		RequestID json.RawMessage `json:"requestId"`
+		Reason    string          `json:"reason"`
 	}
 	if err := json.Unmarshal(rawParams, &params); err != nil {
 		return
@@ -442,13 +506,14 @@ func (s *GatewayServer) handleNotificationCancelled(launch *launchState, srvName
 
 	s.mu.Lock()
 	bySeq := launch.inFlightCancels[key]
-	var cancels []context.CancelFunc
-	for _, fn := range bySeq {
-		cancels = append(cancels, fn)
+	var cancels []*inFlightCall
+	for _, fc := range bySeq {
+		fc.recordCause(CancelSourceProtocolCancel, params.Reason)
+		cancels = append(cancels, fc)
 	}
 	s.mu.Unlock()
-	for _, fn := range cancels {
-		fn()
+	for _, fc := range cancels {
+		fc.cancelWith(CancelSourceProtocolCancel, params.Reason)
 	}
 }
 
@@ -523,7 +588,10 @@ func (s *GatewayServer) handleToolsList(w http.ResponseWriter, r *http.Request, 
 
 	now := time.Now().UTC()
 	tools := srvState.server.Tools
-	pageSize := s.cfg.PageSize
+	pageSize := srvState.server.PageSize
+	if pageSize <= 0 {
+		pageSize = s.cfg.PageSize
+	}
 
 	var (
 		offset        int
@@ -672,7 +740,36 @@ func (s *GatewayServer) handleToolsList(w http.ResponseWriter, r *http.Request, 
 type wireCallToolResult struct {
 	Content           []ContentBlock  `json:"content"`
 	StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
+	Meta              json.RawMessage `json:"_meta,omitempty"`
 	IsError           bool            `json:"isError,omitempty"`
+}
+
+func prepareWireResultMeta(raw json.RawMessage) (json.RawMessage, error) {
+	if isEmptyOrNullJSON(raw) {
+		return nil, nil
+	}
+	canon, err := form.CanonicalJSON(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(canon) < 2 || canon[0] != '{' || canon[len(canon)-1] != '}' {
+		return nil, errors.New("resultMeta must be a JSON object")
+	}
+	return slices.Clone(raw), nil
+}
+
+func applyReceiptRedaction(r CallReceipt, red ReceiptRedaction) CallReceipt {
+	if red.OmitPrivateMeta {
+		r.Meta = nil
+		r.UnavailableCause = ""
+		r.CacheHit = false
+		r.CacheEntryID = ""
+	}
+	if red.OmitDigests {
+		r.ArgsDigest = ""
+		r.ReplyDigest = ""
+	}
+	return r
 }
 
 func digestWireCallResult(res wireCallToolResult) string {
@@ -687,7 +784,15 @@ func digestWireCallResult(res wireCallToolResult) string {
 	return d
 }
 
+func (s *GatewayServer) schemaValidator() func(schema, doc json.RawMessage) error {
+	if s.cfg.SchemaValidator != nil {
+		return s.cfg.SchemaValidator
+	}
+	return ValidateJSONSchema
+}
+
 func (s *GatewayServer) commitCallReceipt(w http.ResponseWriter, sseOnly bool, rawID json.RawMessage, launch *launchState, receipt CallReceipt) bool {
+	receipt = applyReceiptRedaction(receipt, s.cfg.ReceiptRedaction)
 	if s.cfg.Hooks.OnCallComplete != nil {
 		if err := s.cfg.Hooks.OnCallComplete(receipt); err != nil {
 			s.logf("mcpgw: OnCallComplete hook error launch=%s call=%s: %v", launch.meta.LaunchID, receipt.CallID, err)
@@ -701,6 +806,35 @@ func (s *GatewayServer) commitCallReceipt(w http.ResponseWriter, sseOnly bool, r
 	launch.calls = append(launch.calls, cp)
 	s.mu.Unlock()
 	return true
+}
+
+func (s *GatewayServer) recordCallDelivery(launch *launchState, receipt CallReceipt, deliv rpcDeliveryResult) {
+	wireSHA := deliv.wireSHA256
+	if s.cfg.ReceiptRedaction.OmitDigests {
+		wireSHA = ""
+	}
+	var errMsg string
+	if deliv.writeErr != nil {
+		errMsg = deliv.writeErr.Error()
+	}
+	dr := DeliveryReceipt{
+		CallID:      receipt.CallID,
+		RunID:       receipt.RunID,
+		LaunchID:    receipt.LaunchID,
+		WireBytes:   deliv.wireBytes,
+		WireSHA256:  wireSHA,
+		WriteOK:     deliv.writeErr == nil,
+		WriteError:  errMsg,
+		DeliveredAt: time.Now().UTC(),
+	}
+	s.mu.Lock()
+	launch.deliveries = append(launch.deliveries, dr)
+	s.mu.Unlock()
+	if s.cfg.Hooks.OnCallDelivered != nil {
+		if err := s.cfg.Hooks.OnCallDelivered(dr); err != nil {
+			s.logf("mcpgw: OnCallDelivered hook error launch=%s call=%s: %v", launch.meta.LaunchID, receipt.CallID, err)
+		}
+	}
 }
 
 func (s *GatewayServer) handleToolsCall(w http.ResponseWriter, r *http.Request, sseOnly bool, rawID, rawParams json.RawMessage, sid string, launch *launchState, srvName string, srvState *launchServerState) {
@@ -769,7 +903,7 @@ func (s *GatewayServer) handleToolsCall(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 	}
-	_, toolAllowed := srvState.toolMap[params.Name]
+	toolDef, toolAllowed := srvState.toolMap[params.Name]
 	isSeed := launch.meta.IsSeed
 	metaClone := launch.meta.Clone()
 	s.mu.Unlock()
@@ -796,7 +930,8 @@ func (s *GatewayServer) handleToolsCall(w http.ResponseWriter, r *http.Request, 
 		if !s.commitCallReceipt(w, sseOnly, rawID, launch, receipt) {
 			return
 		}
-		writeRPCError(w, http.StatusOK, sseOnly, rawID, rpcErrInvalidParams, "tool not found or not allowed")
+		deliv := writeRPCError(w, http.StatusOK, sseOnly, rawID, rpcErrInvalidParams, "tool not found or not allowed")
+		s.recordCallDelivery(launch, receipt, deliv)
 		return
 	}
 
@@ -827,8 +962,37 @@ func (s *GatewayServer) handleToolsCall(w http.ResponseWriter, r *http.Request, 
 		if !s.commitCallReceipt(w, sseOnly, rawID, launch, receipt) {
 			return
 		}
-		writeRPCResult(w, sseOnly, rawID, wireRes)
+		deliv := writeRPCResult(w, sseOnly, rawID, wireRes)
+		s.recordCallDelivery(launch, receipt, deliv)
 		return
+	}
+
+	if s.cfg.ValidateToolInputs && !isEmptyOrNullJSON(toolDef.InputSchema) {
+		if valErr := s.schemaValidator()(toolDef.InputSchema, normArgs); valErr != nil {
+			completedAt := time.Now().UTC()
+			receipt := CallReceipt{
+				CallID:           callID,
+				RunID:            metaClone.RunID,
+				LaunchID:         metaClone.LaunchID,
+				SessionID:        sid,
+				Server:           srvName,
+				Tool:             params.Name,
+				ArgsDigest:       argsDigest,
+				Status:           CallStatusDenied,
+				IsError:          true,
+				Completeness:     CompletenessUnavailable,
+				UnavailableCause: "invalid-arguments",
+				StartedAt:        startedAt,
+				CompletedAt:      completedAt,
+				DurationMS:       max(0, completedAt.Sub(startedAt).Milliseconds()),
+			}
+			if !s.commitCallReceipt(w, sseOnly, rawID, launch, receipt) {
+				return
+			}
+			deliv := writeRPCError(w, http.StatusOK, sseOnly, rawID, rpcErrInvalidParams, "invalid tool arguments: "+valErr.Error())
+			s.recordCallDelivery(launch, receipt, deliv)
+			return
+		}
 	}
 
 	callCtx, callCancel := context.WithCancel(r.Context())
@@ -848,6 +1012,7 @@ func (s *GatewayServer) handleToolsCall(w http.ResponseWriter, r *http.Request, 
 		sessionID:  sid,
 		requestID:  canonReqID,
 	}
+	fc := &inFlightCall{cancel: callCancel}
 
 	s.mu.Lock()
 	if !launch.active || s.closed || s.closing || s.shuttingDown {
@@ -869,13 +1034,35 @@ func (s *GatewayServer) handleToolsCall(w http.ResponseWriter, r *http.Request, 
 	s.nextCallSeq++
 	callSeq := s.nextCallSeq
 	if launch.inFlightCancels[fKey] == nil {
-		launch.inFlightCancels[fKey] = make(map[uint64]context.CancelFunc, 1)
+		launch.inFlightCancels[fKey] = make(map[uint64]*inFlightCall, 1)
 	}
-	launch.inFlightCancels[fKey][callSeq] = callCancel
+	launch.inFlightCancels[fKey][callSeq] = fc
 	revokeCtx := launch.revokeCtx
+	serverCtx := s.serverCtx
 	s.mu.Unlock()
 
-	stopRevokeWatch := context.AfterFunc(revokeCtx, callCancel)
+	stopClientWatch := context.AfterFunc(r.Context(), func() {
+		fc.recordCause(CancelSourceClientDisconnect, "")
+	})
+	defer stopClientWatch()
+
+	if timeoutCtx != nil {
+		stopTimeoutWatch := context.AfterFunc(timeoutCtx, func() {
+			if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
+				fc.recordCause(CancelSourceServerTimeout, "")
+			}
+		})
+		defer stopTimeoutWatch()
+	}
+
+	stopServerWatch := context.AfterFunc(serverCtx, func() {
+		fc.cancelWith(CancelSourceServerShutdown, "")
+	})
+	defer stopServerWatch()
+
+	stopRevokeWatch := context.AfterFunc(revokeCtx, func() {
+		fc.cancelWith(CancelSourceLaunchRevoked, "")
+	})
 	defer stopRevokeWatch()
 
 	defer func() {
@@ -915,12 +1102,34 @@ func (s *GatewayServer) handleToolsCall(w http.ResponseWriter, r *http.Request, 
 		s.logf("mcpgw: resolver error launch=%s server=%s tool=%s call=%s: %v",
 			metaClone.LaunchID, srvName, params.Name, callID, resolveErr)
 		status := CallStatusResolverError
-		switch {
-		case (timeoutCtx != nil && errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) && callCtx.Err() == nil) ||
-			errors.Is(resolveErr, context.DeadlineExceeded):
-			status = CallStatusTimedOut
-		case callCtx.Err() != nil || errors.Is(resolveErr, context.Canceled):
-			status = CallStatusCancelled
+		var cancelSrc CancelSource
+		var cancelReason string
+		if cause := fc.cause.Load(); cause != nil {
+			cancelSrc = cause.source
+			cancelReason = cause.reason
+			if cancelSrc == CancelSourceServerTimeout {
+				status = CallStatusTimedOut
+			} else {
+				status = CallStatusCancelled
+			}
+		} else {
+			switch {
+			case (timeoutCtx != nil && errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) && callCtx.Err() == nil) ||
+				errors.Is(resolveErr, context.DeadlineExceeded):
+				status = CallStatusTimedOut
+				cancelSrc = CancelSourceServerTimeout
+			case r.Context().Err() != nil:
+				status = CallStatusCancelled
+				cancelSrc = CancelSourceClientDisconnect
+			case serverCtx.Err() != nil:
+				status = CallStatusCancelled
+				cancelSrc = CancelSourceServerShutdown
+			case revokeCtx.Err() != nil:
+				status = CallStatusCancelled
+				cancelSrc = CancelSourceLaunchRevoked
+			case callCtx.Err() != nil || errors.Is(resolveErr, context.Canceled):
+				status = CallStatusCancelled
+			}
 		}
 		wireRes = wireCallToolResult{
 			Content: []ContentBlock{TextContent("tool temporarily unavailable")},
@@ -936,6 +1145,8 @@ func (s *GatewayServer) handleToolsCall(w http.ResponseWriter, r *http.Request, 
 			ArgsDigest:   argsDigest,
 			ReplyDigest:  digestWireCallResult(wireRes),
 			Status:       status,
+			CancelSource: cancelSrc,
+			CancelReason: cancelReason,
 			IsError:      true,
 			Completeness: CompletenessUnavailable,
 			StartedAt:    startedAt,
@@ -943,80 +1154,173 @@ func (s *GatewayServer) handleToolsCall(w http.ResponseWriter, r *http.Request, 
 			DurationMS:   durMS,
 		}
 	} else if reply.Completeness == CompletenessUnavailable {
-		content := slices.Clone(reply.Content)
-		if len(content) == 0 {
-			content = []ContentBlock{TextContent("tool unavailable")}
-		}
-		var structured json.RawMessage
-		if !isEmptyOrNullJSON(reply.StructuredContent) {
-			structured = slices.Clone(reply.StructuredContent)
-		}
-		wireRes = wireCallToolResult{
-			Content:           content,
-			StructuredContent: structured,
-			IsError:           true,
-		}
-		receipt = CallReceipt{
-			CallID:           callID,
-			RunID:            metaClone.RunID,
-			LaunchID:         metaClone.LaunchID,
-			SessionID:        sid,
-			Server:           srvName,
-			Tool:             params.Name,
-			ArgsDigest:       argsDigest,
-			ReplyDigest:      digestWireCallResult(wireRes),
-			Status:           CallStatusUnavailable,
-			IsError:          true,
-			Completeness:     CompletenessUnavailable,
-			UnavailableCause: reply.UnavailableCause,
-			CacheHit:         reply.CacheHit,
-			CacheEntryID:     reply.CacheEntryID,
-			StartedAt:        startedAt,
-			CompletedAt:      completedAt,
-			DurationMS:       durMS,
-			Meta:             maps.Clone(reply.Meta),
+		resultMeta, metaErr := prepareWireResultMeta(reply.ResultMeta)
+		if metaErr != nil {
+			s.logf("mcpgw: resolver returned invalid ResultMeta launch=%s server=%s tool=%s call=%s: %v",
+				metaClone.LaunchID, srvName, params.Name, callID, metaErr)
+			wireRes = wireCallToolResult{
+				Content: []ContentBlock{TextContent("tool temporarily unavailable")},
+				IsError: true,
+			}
+			receipt = CallReceipt{
+				CallID:       callID,
+				RunID:        metaClone.RunID,
+				LaunchID:     metaClone.LaunchID,
+				SessionID:    sid,
+				Server:       srvName,
+				Tool:         params.Name,
+				ArgsDigest:   argsDigest,
+				ReplyDigest:  digestWireCallResult(wireRes),
+				Status:       CallStatusResolverError,
+				IsError:      true,
+				Completeness: CompletenessUnavailable,
+				StartedAt:    startedAt,
+				CompletedAt:  completedAt,
+				DurationMS:   durMS,
+			}
+		} else {
+			content := slices.Clone(reply.Content)
+			if len(content) == 0 {
+				content = []ContentBlock{TextContent("tool unavailable")}
+			}
+			var structured json.RawMessage
+			if !isEmptyOrNullJSON(reply.StructuredContent) {
+				structured = slices.Clone(reply.StructuredContent)
+			}
+			wireRes = wireCallToolResult{
+				Content:           content,
+				StructuredContent: structured,
+				Meta:              resultMeta,
+				IsError:           true,
+			}
+			receipt = CallReceipt{
+				CallID:           callID,
+				RunID:            metaClone.RunID,
+				LaunchID:         metaClone.LaunchID,
+				SessionID:        sid,
+				Server:           srvName,
+				Tool:             params.Name,
+				ArgsDigest:       argsDigest,
+				ReplyDigest:      digestWireCallResult(wireRes),
+				Status:           CallStatusUnavailable,
+				IsError:          true,
+				Completeness:     CompletenessUnavailable,
+				UnavailableCause: reply.UnavailableCause,
+				CacheHit:         reply.CacheHit,
+				CacheEntryID:     reply.CacheEntryID,
+				StartedAt:        startedAt,
+				CompletedAt:      completedAt,
+				DurationMS:       durMS,
+				Meta:             maps.Clone(reply.Meta),
+			}
 		}
 	} else {
-		completeness := reply.Completeness
-		if completeness == "" {
-			completeness = CompletenessComplete
-		}
-		status := CallStatusOK
-		if reply.IsError {
-			status = CallStatusToolError
-		}
-		content := slices.Clone(reply.Content)
-		if content == nil {
-			content = []ContentBlock{}
-		}
-		var structured json.RawMessage
-		if !isEmptyOrNullJSON(reply.StructuredContent) {
-			structured = slices.Clone(reply.StructuredContent)
-		}
-		wireRes = wireCallToolResult{
-			Content:           content,
-			StructuredContent: structured,
-			IsError:           reply.IsError,
-		}
-		receipt = CallReceipt{
-			CallID:           callID,
-			RunID:            metaClone.RunID,
-			LaunchID:         metaClone.LaunchID,
-			SessionID:        sid,
-			Server:           srvName,
-			Tool:             params.Name,
-			ArgsDigest:       argsDigest,
-			ReplyDigest:      digestWireCallResult(wireRes),
-			Status:           status,
-			IsError:          reply.IsError,
-			Completeness:     completeness,
-			UnavailableCause: reply.UnavailableCause,
-			CacheHit:         reply.CacheHit,
-			CacheEntryID:     reply.CacheEntryID,
-			StartedAt:        startedAt,
-			CompletedAt:      completedAt,
-			DurationMS:       durMS,
-			Meta:             maps.Clone(reply.Meta),
+		resultMeta, metaErr := prepareWireResultMeta(reply.ResultMeta)
+		if metaErr != nil {
+			s.logf("mcpgw: resolver returned invalid ResultMeta launch=%s server=%s tool=%s call=%s: %v",
+				metaClone.LaunchID, srvName, params.Name, callID, metaErr)
+			wireRes = wireCallToolResult{
+				Content: []ContentBlock{TextContent("tool temporarily unavailable")},
+				IsError: true,
+			}
+			receipt = CallReceipt{
+				CallID:       callID,
+				RunID:        metaClone.RunID,
+				LaunchID:     metaClone.LaunchID,
+				SessionID:    sid,
+				Server:       srvName,
+				Tool:         params.Name,
+				ArgsDigest:   argsDigest,
+				ReplyDigest:  digestWireCallResult(wireRes),
+				Status:       CallStatusResolverError,
+				IsError:      true,
+				Completeness: CompletenessUnavailable,
+				StartedAt:    startedAt,
+				CompletedAt:  completedAt,
+				DurationMS:   durMS,
+			}
+		} else {
+			outputInvalid := false
+			if s.cfg.ValidateToolOutputs && !reply.IsError && !isEmptyOrNullJSON(toolDef.OutputSchema) {
+				if isEmptyOrNullJSON(reply.StructuredContent) {
+					s.logf("mcpgw: resolver omitted structuredContent required by outputSchema launch=%s server=%s tool=%s call=%s",
+						metaClone.LaunchID, srvName, params.Name, callID)
+					outputInvalid = true
+				} else if valErr := s.schemaValidator()(toolDef.OutputSchema, reply.StructuredContent); valErr != nil {
+					s.logf("mcpgw: resolver output failed outputSchema validation launch=%s server=%s tool=%s call=%s: %v",
+						metaClone.LaunchID, srvName, params.Name, callID, valErr)
+					outputInvalid = true
+				}
+			}
+			if outputInvalid {
+				wireRes = wireCallToolResult{
+					Content: []ContentBlock{TextContent("tool temporarily unavailable")},
+					IsError: true,
+				}
+				receipt = CallReceipt{
+					CallID:           callID,
+					RunID:            metaClone.RunID,
+					LaunchID:         metaClone.LaunchID,
+					SessionID:        sid,
+					Server:           srvName,
+					Tool:             params.Name,
+					ArgsDigest:       argsDigest,
+					ReplyDigest:      digestWireCallResult(wireRes),
+					Status:           CallStatusResolverError,
+					IsError:          true,
+					Completeness:     CompletenessUnavailable,
+					UnavailableCause: "output-schema-mismatch",
+					CacheHit:         reply.CacheHit,
+					CacheEntryID:     reply.CacheEntryID,
+					StartedAt:        startedAt,
+					CompletedAt:      completedAt,
+					DurationMS:       durMS,
+					Meta:             maps.Clone(reply.Meta),
+				}
+			} else {
+				completeness := reply.Completeness
+				if completeness == "" {
+					completeness = CompletenessComplete
+				}
+				status := CallStatusOK
+				if reply.IsError {
+					status = CallStatusToolError
+				}
+				content := slices.Clone(reply.Content)
+				if content == nil {
+					content = []ContentBlock{}
+				}
+				var structured json.RawMessage
+				if !isEmptyOrNullJSON(reply.StructuredContent) {
+					structured = slices.Clone(reply.StructuredContent)
+				}
+				wireRes = wireCallToolResult{
+					Content:           content,
+					StructuredContent: structured,
+					Meta:              resultMeta,
+					IsError:           reply.IsError,
+				}
+				receipt = CallReceipt{
+					CallID:           callID,
+					RunID:            metaClone.RunID,
+					LaunchID:         metaClone.LaunchID,
+					SessionID:        sid,
+					Server:           srvName,
+					Tool:             params.Name,
+					ArgsDigest:       argsDigest,
+					ReplyDigest:      digestWireCallResult(wireRes),
+					Status:           status,
+					IsError:          reply.IsError,
+					Completeness:     completeness,
+					UnavailableCause: reply.UnavailableCause,
+					CacheHit:         reply.CacheHit,
+					CacheEntryID:     reply.CacheEntryID,
+					StartedAt:        startedAt,
+					CompletedAt:      completedAt,
+					DurationMS:       durMS,
+					Meta:             maps.Clone(reply.Meta),
+				}
+			}
 		}
 	}
 
@@ -1050,5 +1354,6 @@ func (s *GatewayServer) handleToolsCall(w http.ResponseWriter, r *http.Request, 
 	if !s.commitCallReceipt(w, sseOnly, rawID, launch, receipt) {
 		return
 	}
-	writeRPCResult(w, sseOnly, rawID, wireRes)
+	deliv := writeRPCResult(w, sseOnly, rawID, wireRes)
+	s.recordCallDelivery(launch, receipt, deliv)
 }

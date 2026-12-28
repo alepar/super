@@ -6,12 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/prompttmpl"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
@@ -436,14 +436,13 @@ func (c *cycle) promptSpill(u *unit, attempt int, packet *PromptPacket) func(fee
 		if err != nil {
 			return "", err
 		}
-		if fi, err := os.Stat(file); err != nil || fi.Size() != int64(len(b.Payload)) {
-			if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
-				return "", err
-			}
-			if err := os.WriteFile(file+".tmp", []byte(b.Payload), 0o644); err != nil {
-				return "", err
-			}
-			if err := os.Rename(file+".tmp", file); err != nil {
+		dir, base, err := safefs.OpenParent(root, file, true, 0o755)
+		if err != nil {
+			return "", err
+		}
+		defer dir.Close()
+		if size, _, ok, err := dir.LstatRegular(base); err != nil || !ok || size != int64(len(b.Payload)) {
+			if err := dir.WriteFileAtomic(base, []byte(b.Payload), 0o644, false); err != nil {
 				return "", err
 			}
 		}

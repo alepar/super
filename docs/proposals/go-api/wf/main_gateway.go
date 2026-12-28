@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -19,8 +20,12 @@ import (
 	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 )
 
+func defineReceiptsGatewayFlag(fs *flag.FlagSet, f *flags) {
+	fs.StringVar(&f.mcpGatewayReceiptsDir, "mcp-gateway-receipts-dir", "", "private directory outside --state-dir (--mcp-gateway-receipts-dir) for MCP gateway receipts (<dir>/<run-id>/receipts.jsonl)")
+}
+
 func defineOwnerGatewayFlags(fs *flag.FlagSet, f *flags) {
-	fs.Func("mcp-gateway", "MCP gateway mode (--mcp-gateway): off, auto, or required (default auto)", func(v string) error {
+	fs.Func("mcp-gateway", "MCP gateway mode (--mcp-gateway): off, auto (attach when available, otherwise run without gateway), or required (fail closed without healthy gateway; default auto)", func(v string) error {
 		mode, err := form.ParseMCPGatewayMode(v)
 		if err != nil {
 			return err
@@ -30,6 +35,9 @@ func defineOwnerGatewayFlags(fs *flag.FlagSet, f *flags) {
 	})
 	fs.StringVar(&f.mcpGatewayBinding, "mcp-gateway-binding", "", "canonical JSON object or @file (--mcp-gateway-binding) bound into the run's MCP gateway digest")
 	fs.StringVar(&f.mcpGatewayControl, "mcp-gateway-control", "", "path to 0600 control file (--mcp-gateway-control) of an external '<bin> gateway serve <def>' host")
+	defineReceiptsGatewayFlag(fs, f)
+	fs.DurationVar(&f.mcpGatewayToolTimeout, "mcp-gateway-tool-timeout", 0, "per-call MCP gateway tool timeout passed to headless clients (--mcp-gateway-tool-timeout, e.g. 2m; Mode A embedded server uses a shorter deadline margin)")
+	fs.DurationVar(&f.mcpGatewayStartupTimeout, "mcp-gateway-startup-timeout", 0, "MCP gateway server startup/handshake timeout passed to headless clients (--mcp-gateway-startup-timeout, e.g. 30s)")
 }
 
 func defineAttachGatewayFlags(fs *flag.FlagSet, f *flags) {
@@ -95,6 +103,33 @@ func (c *cli) effectiveGatewayControlPath(f *flags, mode string) string {
 	return ""
 }
 
+func (c *cli) effectiveGatewayReceiptsDir(verb, stateDir string, f *flags) (string, int) {
+	var raw string
+	explicit := f != nil && f.set["mcp-gateway-receipts-dir"]
+	if explicit {
+		raw = f.mcpGatewayReceiptsDir
+	} else if c != nil && c.env != nil {
+		raw = c.env(MCPGatewayReceiptsDirVar)
+	}
+	if raw == "" {
+		if c != nil {
+			c.mcpGatewayReceiptsDir = ""
+		}
+		return "", exitOK
+	}
+	absDir, err := filepath.Abs(raw)
+	if err != nil {
+		return "", c.failf(exitUsage, "%s: --mcp-gateway-receipts-dir: %v", verb, err)
+	}
+	if err := checkGatewayReceiptsDir(absDir, stateDir); err != nil {
+		return "", c.failf(exitUsage, "%s: --mcp-gateway-receipts-dir: %v", verb, err)
+	}
+	if c != nil {
+		c.mcpGatewayReceiptsDir = absDir
+	}
+	return absDir, exitOK
+}
+
 func (c *cli) configureAttachGateway(verb string, f *flags) int {
 	controlPath := c.effectiveGatewayControlPath(f, form.MCPGatewayModeAuto)
 	if controlPath == "" {
@@ -109,11 +144,57 @@ func (c *cli) configureAttachGateway(verb string, f *flags) int {
 	return exitOK
 }
 
-func (c *cli) configureStartGateway(reg *Registration, workspace string, attachingLive bool, f *flags) int {
+func (c *cli) validateGatewayTimeoutFlags(verb, mode string, f *flags) int {
+	if f == nil {
+		return exitOK
+	}
+	if f.mcpGatewayToolTimeout < 0 {
+		return c.failf(exitUsage, "%s: --mcp-gateway-tool-timeout must be 0 or more", verb)
+	}
+	if f.mcpGatewayStartupTimeout < 0 {
+		return c.failf(exitUsage, "%s: --mcp-gateway-startup-timeout must be 0 or more", verb)
+	}
+	if mode == form.MCPGatewayModeOff {
+		if f.set["mcp-gateway-tool-timeout"] {
+			return c.failf(exitUsage, "%s: --mcp-gateway-tool-timeout cannot be combined with --mcp-gateway=off", verb)
+		}
+		if f.set["mcp-gateway-startup-timeout"] {
+			return c.failf(exitUsage, "%s: --mcp-gateway-startup-timeout cannot be combined with --mcp-gateway=off", verb)
+		}
+	}
+	return exitOK
+}
+
+func resolveGatewayTimeouts(reg *Registration, f *flags) (toolTimeout, startupTimeout, serverMargin time.Duration) {
+	if reg != nil {
+		toolTimeout = reg.GatewayToolTimeout
+		startupTimeout = reg.GatewayStartupTimeout
+		serverMargin = reg.GatewayServerTimeoutMargin
+	}
+	if f != nil {
+		if f.set["mcp-gateway-tool-timeout"] {
+			toolTimeout = f.mcpGatewayToolTimeout
+		}
+		if f.set["mcp-gateway-startup-timeout"] {
+			startupTimeout = f.mcpGatewayStartupTimeout
+		}
+	}
+	return toolTimeout, startupTimeout, serverMargin
+}
+
+func (c *cli) configureStartGateway(reg *Registration, stateDir, workspace string, attachingLive bool, f *flags) int {
 	mode, err := c.resolveGatewayMode(f)
 	if err != nil {
 		return c.failf(exitUsage, "run: %v", err)
 	}
+	if code := c.validateGatewayTimeoutFlags("run", mode, f); code != exitOK {
+		return code
+	}
+	receiptsDir, rcode := c.effectiveGatewayReceiptsDir("run", stateDir, f)
+	if rcode != exitOK {
+		return rcode
+	}
+	redactBinding := f != nil && f.mcpGatewayRedactBinding
 	bindingSet := f != nil && f.set["mcp-gateway-binding"]
 	var binding json.RawMessage
 	if bindingSet {
@@ -125,6 +206,12 @@ func (c *cli) configureStartGateway(reg *Registration, workspace string, attachi
 	if mode == form.MCPGatewayModeOff {
 		if bindingSet {
 			return c.failf(exitUsage, "run: --mcp-gateway-binding cannot be combined with --mcp-gateway=off")
+		}
+		if redactBinding {
+			return c.failf(exitUsage, "run: --mcp-gateway-redact-binding cannot be combined with --mcp-gateway=off")
+		}
+		if f != nil && f.set["mcp-gateway-receipts-dir"] {
+			return c.failf(exitUsage, "run: --mcp-gateway-receipts-dir cannot be combined with --mcp-gateway=off")
 		}
 		if !attachingLive && reg != nil && reg.RequireGateway {
 			return c.failf(exitUsage, "run: definition %s requires MCP gateway interception (--mcp-gateway=off refused)", reg.Def.name)
@@ -157,22 +244,34 @@ func (c *cli) configureStartGateway(reg *Registration, workspace string, attachi
 	if httpClient != nil {
 		c.mcpGatewayClient = httpClient
 	}
+	toolTimeout, startupTimeout, serverMargin := resolveGatewayTimeouts(reg, f)
+	timeoutFlagsSet := f != nil && (f.set["mcp-gateway-tool-timeout"] || f.set["mcp-gateway-startup-timeout"])
 
 	if attachingLive {
 		c.mcpGatewayCfg = &MCPGatewayRunConfig{
-			Required:             req,
-			Binding:              binding,
-			inheritJournalPolicy: true,
-			explicitRequiredSet:  (f != nil && f.set["mcp-gateway"] && mode == form.MCPGatewayModeRequired) || (reg != nil && reg.RequireGateway),
-			explicitBindingSet:   bindingSet,
+			Required:               req,
+			Binding:                binding,
+			OmitBindingFromJournal: redactBinding,
+			ToolTimeout:            toolTimeout,
+			StartupTimeout:         startupTimeout,
+			ServerTimeoutMargin:    serverMargin,
+			ReceiptsDir:            receiptsDir,
+			inheritJournalPolicy:   true,
+			explicitRequiredSet:    (f != nil && f.set["mcp-gateway"] && mode == form.MCPGatewayModeRequired) || (reg != nil && reg.RequireGateway),
+			explicitBindingSet:     bindingSet,
 		}
 		return exitOK
 	}
 
-	if httpClient != nil || hasEmbedded || req || bindingSet {
+	if httpClient != nil || hasEmbedded || req || bindingSet || redactBinding || timeoutFlagsSet {
 		c.mcpGatewayCfg = &MCPGatewayRunConfig{
-			Required: req,
-			Binding:  binding,
+			Required:               req,
+			Binding:                binding,
+			OmitBindingFromJournal: redactBinding,
+			ToolTimeout:            toolTimeout,
+			StartupTimeout:         startupTimeout,
+			ServerTimeoutMargin:    serverMargin,
+			ReceiptsDir:            receiptsDir,
 		}
 	} else {
 		c.mcpGatewayCfg = nil
@@ -180,10 +279,17 @@ func (c *cli) configureStartGateway(reg *Registration, workspace string, attachi
 	return exitOK
 }
 
-func (c *cli) configureResumeGateway(verb, baseDir string, f *flags) int {
+func (c *cli) configureResumeGateway(verb, stateDir, baseDir string, f *flags) int {
 	mode, err := c.resolveGatewayMode(f)
 	if err != nil {
 		return c.failf(exitUsage, "%s: %v", verb, err)
+	}
+	if code := c.validateGatewayTimeoutFlags(verb, mode, f); code != exitOK {
+		return code
+	}
+	receiptsDir, rcode := c.effectiveGatewayReceiptsDir(verb, stateDir, f)
+	if rcode != exitOK {
+		return rcode
 	}
 	bindingSet := f != nil && f.set["mcp-gateway-binding"]
 	var binding json.RawMessage
@@ -196,6 +302,9 @@ func (c *cli) configureResumeGateway(verb, baseDir string, f *flags) int {
 	if mode == form.MCPGatewayModeOff {
 		if bindingSet {
 			return c.failf(exitUsage, "%s: --mcp-gateway-binding cannot be combined with --mcp-gateway=off", verb)
+		}
+		if f != nil && f.set["mcp-gateway-receipts-dir"] {
+			return c.failf(exitUsage, "%s: --mcp-gateway-receipts-dir cannot be combined with --mcp-gateway=off", verb)
 		}
 		c.mcpGatewayClient = nil
 		c.mcpGatewayCfg = &MCPGatewayRunConfig{ExplicitDisable: true}
@@ -211,9 +320,19 @@ func (c *cli) configureResumeGateway(verb, baseDir string, f *flags) int {
 		}
 		c.mcpGatewayClient = client
 	}
+	var toolTimeout, startupTimeout time.Duration
+	if f != nil && f.set["mcp-gateway-tool-timeout"] {
+		toolTimeout = f.mcpGatewayToolTimeout
+	}
+	if f != nil && f.set["mcp-gateway-startup-timeout"] {
+		startupTimeout = f.mcpGatewayStartupTimeout
+	}
 	c.mcpGatewayCfg = &MCPGatewayRunConfig{
 		Required:             mode == form.MCPGatewayModeRequired,
 		Binding:              binding,
+		ToolTimeout:          toolTimeout,
+		StartupTimeout:       startupTimeout,
+		ReceiptsDir:          receiptsDir,
 		inheritJournalPolicy: true,
 		explicitRequiredSet:  f != nil && f.set["mcp-gateway"] && mode == form.MCPGatewayModeRequired,
 		explicitBindingSet:   bindingSet,
@@ -273,6 +392,13 @@ func (c *cli) resolveDriveGateway(verb, stateDir string, run RunID, f *flags) (d
 	if err != nil {
 		return out, c.failf(exitUsage, "%s: %v", verb, err)
 	}
+	if code := c.validateGatewayTimeoutFlags(verb, mode, f); code != exitOK {
+		return out, code
+	}
+	receiptsDir, rcode := c.effectiveGatewayReceiptsDir(verb, stateDir, f)
+	if rcode != exitOK {
+		return out, rcode
+	}
 	baseDir := workspaceOrDot(c.workspace)
 	if started.Workspace != "" && c.workspace == "" {
 		baseDir = started.Workspace
@@ -289,6 +415,9 @@ func (c *cli) resolveDriveGateway(verb, stateDir string, run RunID, f *flags) (d
 		if bindingSet {
 			return out, c.failf(exitUsage, "%s: --mcp-gateway-binding cannot be combined with --mcp-gateway=off", verb)
 		}
+		if f != nil && f.set["mcp-gateway-receipts-dir"] {
+			return out, c.failf(exitUsage, "%s: --mcp-gateway-receipts-dir cannot be combined with --mcp-gateway=off", verb)
+		}
 		out.cfg = &MCPGatewayRunConfig{ExplicitDisable: true}
 		return out, exitOK
 	}
@@ -303,11 +432,17 @@ func (c *cli) resolveDriveGateway(verb, stateDir string, run RunID, f *flags) (d
 	}
 
 	req := mode == form.MCPGatewayModeRequired || (out.reg != nil && out.reg.RequireGateway)
+	toolTimeout, startupTimeout, serverMargin := resolveGatewayTimeouts(out.reg, f)
+	timeoutFlagsSet := f != nil && (f.set["mcp-gateway-tool-timeout"] || f.set["mcp-gateway-startup-timeout"])
 	runWantsGateway := started.MCPGateway != nil || req || bindingSet
-	if runWantsGateway || out.external != nil {
+	if runWantsGateway || out.external != nil || receiptsDir != "" || timeoutFlagsSet {
 		out.cfg = &MCPGatewayRunConfig{
 			Required:             req,
 			Binding:              binding,
+			ToolTimeout:          toolTimeout,
+			StartupTimeout:       startupTimeout,
+			ServerTimeoutMargin:  serverMargin,
+			ReceiptsDir:          receiptsDir,
 			inheritJournalPolicy: true,
 			explicitRequiredSet:  (f != nil && f.set["mcp-gateway"] && mode == form.MCPGatewayModeRequired) || (out.reg != nil && out.reg.RequireGateway),
 			explicitBindingSet:   bindingSet,
@@ -459,16 +594,22 @@ func (c *cli) gatewayCommand(args []string) int {
 	fs := flag.NewFlagSet("gateway serve", flag.ContinueOnError)
 	fs.SetOutput(c.stderr)
 	var (
-		listenAddr  string
-		controlFile string
-		stateDir    string
-		bindingRaw  string
-		pageSize    int
-		callTimeout time.Duration
+		listenAddr         string
+		controlFile        string
+		stateDir           string
+		receiptsDir        string
+		inventoryProofMode string
+		redactReceipts     string
+		bindingRaw         string
+		pageSize           int
+		callTimeout        time.Duration
 	)
 	fs.StringVar(&listenAddr, "listen", "127.0.0.1:0", "loopback TCP listen address")
 	fs.StringVar(&controlFile, "control-file", "", "path to write 0600 JSON discovery descriptor (default: 0700 runtime/temp directory outside --state-dir)")
 	fs.StringVar(&stateDir, "state-dir", c.cfg.stateDir(), "default state directory for runs hosted by this daemon")
+	fs.StringVar(&receiptsDir, "receipts-dir", "", "private directory outside --state-dir for call receipts (<dir>/<run-id>/receipts.jsonl)")
+	fs.StringVar(&inventoryProofMode, "inventory-proof-mode", "", "octal file mode for <run-dir>/mcpgw/inventory/<launch-id>.json (default 0600, e.g. 0640 or 0644)")
+	fs.StringVar(&redactReceipts, "redact-receipts", form.MCPReceiptRedactionNone, "redact persisted CallReceipts: none, private, or all")
 	fs.StringVar(&bindingRaw, "binding", "", "default canonical JSON binding object (or @file)")
 	fs.IntVar(&pageSize, "page-size", 0, "tools/list pagination slice size (0 serves all tools in one page)")
 	fs.DurationVar(&callTimeout, "call-timeout", 0, "optional per-call timeout")
@@ -488,6 +629,12 @@ func (c *cli) gatewayCommand(args []string) int {
 		}
 		return exitUsage
 	}
+	callTimeoutExplicit := false
+	fs.Visit(func(fl *flag.Flag) {
+		if fl.Name == "call-timeout" {
+			callTimeoutExplicit = true
+		}
+	})
 	if defName == "" && fs.NArg() == 1 {
 		defName = fs.Arg(0)
 	} else if fs.NArg() > 0 {
@@ -504,6 +651,18 @@ func (c *cli) gatewayCommand(args []string) int {
 	}
 	if callTimeout < 0 {
 		return c.failf(exitUsage, "gateway serve: --call-timeout must be 0 or more")
+	}
+	omitPrivateMeta, omitDigests, err := form.ParseMCPReceiptRedaction(redactReceipts)
+	if err != nil {
+		return c.failf(exitUsage, "gateway serve: --redact-receipts: %v", err)
+	}
+	var proofMode os.FileMode
+	if inventoryProofMode != "" {
+		parsedMode, perr := strconv.ParseUint(inventoryProofMode, 8, 32)
+		if perr != nil || parsedMode == 0 || parsedMode > 0o777 {
+			return c.failf(exitUsage, "gateway serve: --inventory-proof-mode %q must be a non-zero octal permission mask <= 0777", inventoryProofMode)
+		}
+		proofMode = os.FileMode(parsedMode)
 	}
 
 	reg := c.registration(defName)
@@ -525,10 +684,27 @@ func (c *cli) gatewayCommand(args []string) int {
 			return c.failf(exitInfra, "gateway serve: %v", err)
 		}
 	}
+	var absReceiptsDir string
+	if receiptsDir == "" && c != nil && c.env != nil {
+		receiptsDir = c.env(MCPGatewayReceiptsDirVar)
+	}
+	if receiptsDir != "" {
+		absReceiptsDir, err = filepath.Abs(receiptsDir)
+		if err != nil {
+			return c.failf(exitUsage, "gateway serve: --receipts-dir: %v", err)
+		}
+		if err := checkGatewayReceiptsDir(absReceiptsDir, absStateDir); err != nil {
+			return c.failf(exitUsage, "gateway serve: --receipts-dir: %v", err)
+		}
+	}
 
 	adminToken, err := mintGatewayAdminToken()
 	if err != nil {
 		return c.failf(exitInfra, "gateway serve: mint admin token: %v", err)
+	}
+
+	if !callTimeoutExplicit && callTimeout == 0 && reg.GatewayToolTimeout > 0 {
+		callTimeout = ServerCallTimeoutWithMargin(reg.GatewayToolTimeout, reg.GatewayServerTimeoutMargin)
 	}
 
 	var srvOpts []mcpgw.ServerOption
@@ -538,14 +714,22 @@ func (c *cli) gatewayCommand(args []string) int {
 	if callTimeout > 0 {
 		srvOpts = append(srvOpts, mcpgw.WithCallTimeout(callTimeout))
 	}
+	if omitPrivateMeta || omitDigests {
+		srvOpts = append(srvOpts, mcpgw.WithReceiptRedaction(mcpgw.ReceiptRedaction{
+			OmitPrivateMeta: omitPrivateMeta,
+			OmitDigests:     omitDigests,
+		}))
+	}
 
 	cs, err := mcpgw.NewControlServer(mcpgw.ControlServerConfig{
-		AdminToken:      adminToken,
-		Factory:         reg.ResolverFactory,
-		ListenAddr:      listenAddr,
-		DefaultBinding:  defaultBinding,
-		DefaultStateDir: absStateDir,
-		ServerOptions:   srvOpts,
+		AdminToken:         adminToken,
+		Factory:            reg.ResolverFactory,
+		ListenAddr:         listenAddr,
+		DefaultBinding:     defaultBinding,
+		DefaultStateDir:    absStateDir,
+		ReceiptsDir:        absReceiptsDir,
+		InventoryProofMode: proofMode,
+		ServerOptions:      srvOpts,
 	})
 	if err != nil {
 		return c.failf(exitUsage, "gateway serve: %v", err)

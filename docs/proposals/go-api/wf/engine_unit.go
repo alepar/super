@@ -192,7 +192,10 @@ type unit struct {
 	ResumeClaim string `json:",omitempty"`
 	// launchCause records why this unit attempt was launched, pinned at creation
 	// (unexported so it stays out of runState.digest(), mirrored in cachedInstance).
-	launchCause LaunchCause
+	launchCause       LaunchCause
+	firstHeadlessAt   time.Time
+	forkParentSession string
+	forkParentUnit    string
 }
 
 type headlessResumePending struct {
@@ -477,17 +480,20 @@ func (st *runState) tokenForName(name string) (string, bool) {
 // context so a late wf started or post-settlement TranscriptResolver harvest
 // can still attach metadata and usage to it.
 type endedUnit struct {
-	State        string
-	Claim        unitClaim
-	Headless     *HeadlessStartedData `json:",omitempty"`
-	Backoff      bool                 // old engines could journal liveness after this retirement
-	Bound        string               `json:",omitempty"`
-	HandedAt     time.Time            `json:",omitzero"`
-	HandHarness  string               `json:",omitempty"`
-	HandSession  string               `json:",omitempty"`
-	HandRoot     string               `json:",omitempty"`
-	ErrLog       string               `json:",omitempty"`
-	ChildHarness string               `json:",omitempty"`
+	State             string
+	Claim             unitClaim
+	Headless          *HeadlessStartedData `json:",omitempty"`
+	Backoff           bool                 // old engines could journal liveness after this retirement
+	Bound             string               `json:",omitempty"`
+	HandedAt          time.Time            `json:",omitzero"`
+	HandHarness       string               `json:",omitempty"`
+	HandSession       string               `json:",omitempty"`
+	HandRoot          string               `json:",omitempty"`
+	ErrLog            string               `json:",omitempty"`
+	ChildHarness      string               `json:",omitempty"`
+	FirstHeadlessAt   time.Time            `json:",omitzero"`
+	ForkParentSession string               `json:",omitempty"`
+	ForkParentUnit    string               `json:",omitempty"`
 }
 
 // retire takes a unit's name out of use for good. A unit that was claimed and
@@ -508,16 +514,19 @@ func (st *runState) retire(u *unit, state string) {
 			handedAt = u.FirstHandedAt
 		}
 		st.endedUnits[u.Name] = endedUnit{
-			State:        state,
-			Claim:        *u.Claim,
-			Headless:     effectiveHeadlessOf(u),
-			Bound:        bound,
-			HandedAt:     handedAt,
-			HandHarness:  u.HandHarness,
-			HandSession:  handParent(u, bound),
-			HandRoot:     u.HandRoot,
-			ErrLog:       u.errLogOf(bound),
-			ChildHarness: u.ChildHarness,
+			State:             state,
+			Claim:             *u.Claim,
+			Headless:          effectiveHeadlessOf(u),
+			Bound:             bound,
+			HandedAt:          handedAt,
+			HandHarness:       u.HandHarness,
+			HandSession:       handParent(u, bound),
+			HandRoot:          u.HandRoot,
+			ErrLog:            u.errLogOf(bound),
+			ChildHarness:      u.ChildHarness,
+			FirstHeadlessAt:   u.firstHeadlessAt,
+			ForkParentSession: u.forkParentSession,
+			ForkParentUnit:    u.forkParentUnit,
 		}
 	}
 }
@@ -652,6 +661,13 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		}
 		hs := *d
 		u.Headless, u.HeadlessAt = &hs, r.At
+		if d.Pid > 0 && u.firstHeadlessAt.IsZero() {
+			u.firstHeadlessAt = r.At
+		}
+		if d.ForkOf != "" {
+			u.forkParentSession = d.ForkOf
+			u.forkParentUnit = cmp.Or(d.ForkParentUnit, st.findUnitBySessionID(d.ForkOf))
+		}
 		if d.ResumeOf != "" {
 			if d.Pid > 0 {
 				if o, ok := u.Origins[d.Claim]; ok && o.Session != "" && o.Call != 0 {
@@ -884,7 +900,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			st.turns-- // a unit withdrawn before its start costs no turn
 		} else if !st.forkOrphans[d.Name] {
 			st.recordRetiredHeadless(u)
-			if d.Reason == LostCauseGatewayInventory {
+			if isGatewayLoss(d.Reason) {
 				if hs := effectiveHeadlessOf(u); hs != nil {
 					st.recordRetiredNeedStop(in.ID, u.Name, *hs)
 				}

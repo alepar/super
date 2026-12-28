@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // Rewind is a fork, never a truncation (converge E2). Rewind(run, "died")
@@ -262,20 +263,9 @@ func (e *Engine) markFork(fork RunID, d RewoundData) error {
 		return nil
 	}
 	dir := e.opts.RunDir(fork)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(filepath.Join(dir, forkMarker), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err = fmt.Fprint(f, forkIdentity(d)); err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	return err
+	target := filepath.Join(dir, forkMarker)
+	root := safefs.AnchorRoot(target, e.trustedRoots(fork)...)
+	return safefs.WriteFileAtomic(root, target, []byte(forkIdentity(d)), 0o600, 0o700, true)
 }
 
 // forkPending reports whether fork's marker names d's source and seq.
@@ -283,7 +273,9 @@ func (e *Engine) forkPending(fork RunID, d RewoundData) bool {
 	if e.opts.RunDir == nil {
 		return false
 	}
-	b, err := os.ReadFile(filepath.Join(e.opts.RunDir(fork), forkMarker))
+	target := filepath.Join(e.opts.RunDir(fork), forkMarker)
+	root := safefs.AnchorRoot(target, e.trustedRoots(fork)...)
+	b, err := safefs.ReadFileNoFollow(root, target)
 	return err == nil && string(b) == forkIdentity(d)
 }
 
@@ -441,7 +433,9 @@ func (e *Engine) unmarkFork(fork RunID) error {
 	if e.opts.RunDir == nil {
 		return nil
 	}
-	if err := os.Remove(filepath.Join(e.opts.RunDir(fork), forkMarker)); err != nil && !os.IsNotExist(err) {
+	target := filepath.Join(e.opts.RunDir(fork), forkMarker)
+	root := safefs.AnchorRoot(target, e.trustedRoots(fork)...)
+	if err := safefs.Remove(root, target); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

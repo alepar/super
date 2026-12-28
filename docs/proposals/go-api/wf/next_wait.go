@@ -201,7 +201,10 @@ func (e *Engine) NextWait(run RunID, n int, co Coordinator, timeout time.Duratio
 			if claimedAtStart < 0 {
 				claimedAtStart = counts.Running
 			} else if counts.Running < claimedAtStart && counts.Ready > 0 {
-				res.Freed = true
+				admissible := c.filterOrderByForkConcurrency(c.handOutOrder(append(c.expiredHandOuts(), c.pendingUnits()...)))
+				if len(admissible) > 0 {
+					res.Freed = true
+				}
 			}
 			// next 0 asks for no units: one pass, nothing to wait for.
 			done = n == 0 || len(res.Instructions) > 0 || res.Blocked != nil || len(res.Stalled) > 0 || len(res.Quiet) > 0 || res.Freed

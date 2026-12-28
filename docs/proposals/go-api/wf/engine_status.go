@@ -76,8 +76,8 @@ func (c *cycle) statusUnits(rs *RunStatus, now time.Time) {
 			us.Harness = u.ChildHarness
 			if hs := headlessOf(u); hs != nil {
 				us.Pid, us.Stream, us.Handle = hs.Pid, hs.Out, hs.Handle
-				if u.State == UnitHanded && !c.e.recordedReplay && c.e.headlessProcess().State(*hs) == HeadlessExited {
-					us.StartErr = strings.TrimPrefix(errTailText(hs.ErrLog), "; its stderr ends: ")
+				if u.State == UnitHanded && !c.e.recordedReplay && c.headlessProc().State(*hs) == HeadlessExited {
+					us.StartErr = strings.TrimPrefix(errTailText(hs.ErrLog, c.trustedRoots()...), "; its stderr ends: ")
 					if us.StartErr == "" {
 						us.StartErr = "exited before fetching its prompt; its stderr (" + hs.ErrLog + ") is empty"
 					}

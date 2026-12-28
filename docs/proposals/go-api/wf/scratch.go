@@ -4,9 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"os"
 	"path/filepath"
 	"strconv"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // scratchName is the builtin placeholder for the scratch directory of the
@@ -37,7 +38,7 @@ func (c *cycle) scratchDir(in *instance) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return abs, os.MkdirAll(abs, 0o755)
+	return abs, safefs.MkdirAll(dir, abs, 0o755)
 }
 
 // scratchLeaf is a scratch directory's name: the qualified state as a file
@@ -85,7 +86,7 @@ func (c *cycle) notesFilePath(in *instance, n *node) (string, error) {
 	if err := c.checkForkFile(abs, "notes file"); err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+	if err := safefs.MkdirAll(dir, filepath.Dir(abs), 0o755); err != nil {
 		return "", err
 	}
 	return abs, nil

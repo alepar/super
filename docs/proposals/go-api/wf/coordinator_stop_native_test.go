@@ -277,3 +277,74 @@ func TestNativeTurnIgnoresUnrelatedEventsAndMissingBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeTurnStopWorkdirAdvicePerHarness(t *testing.T) {
+	const adviceNeedle = "shell tool working-directory (workdir/cwd)"
+	type stopAsk struct{}
+	type stopDone struct{}
+	type stopFail struct{}
+
+	d := New("stop-workdir-def")
+	a := NewAgent[stopAsk, ssAnswer](d)
+	done := NewTerminal[stopDone](d, Success)
+	fail := NewTerminal[stopFail](d, Stopped)
+	d.OnFailure(Blocked, fail)
+	a.Spec(PromptText("work"), Retry[stopAsk](Const(1), a.To(fail, "failed")))
+	okEdge := a.To(done, "ok")
+	a.Route(func(ssAnswer, Ctx) Edge[stopAsk] { return okEdge }, okEdge)
+
+	for _, tc := range []struct {
+		hook       string
+		env        map[string]string
+		payload    string
+		wantAdvice bool
+	}{
+		{
+			hook:       "claude",
+			env:        map[string]string{"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "sess-stop"},
+			payload:    `{"session_id":"sess-stop","hook_event_name":"Stop","stop_hook_active":false}`,
+			wantAdvice: false,
+		},
+		{
+			hook:       "codex",
+			env:        map[string]string{"CODEX_CI": "1", "CODEX_THREAD_ID": "sess-stop"},
+			payload:    `{"session_id":"sess-stop","turn_id":"t1","hook_event_name":"Stop","stop_hook_active":false}`,
+			wantAdvice: true,
+		},
+	} {
+		t.Run(tc.hook, func(t *testing.T) {
+			ws, state, regDir := t.TempDir(), t.TempDir(), t.TempDir()
+			cfg := MainConfig{Binary: "super", Defs: []Registration{{Def: d}}}
+			envFn := func(k string) string {
+				if k == "XDG_STATE_HOME" || k == "XDG_CONFIG_HOME" {
+					return regDir
+				}
+				return tc.env[k]
+			}
+			var out, errb bytes.Buffer
+			runArgs := []string{"run", "--workspace", ws, "--state-dir", state, "--run-id", "r-stop", "--harness", tc.hook}
+			if tc.hook == "claude" {
+				runArgs = append(runArgs, "--model-map", "all=sonnet")
+			}
+			if code := CLIWithEnv(cfg, runArgs, &out, &errb, envFn); code != 0 {
+				t.Fatalf("run(%s): %d %s", tc.hook, code, errb.String())
+			}
+			out.Reset()
+			errb.Reset()
+			if code := CLIWithEnv(cfg, []string{"wf", "attach-coordinator", "--initial", "--workspace", ws, "--state-dir", state, "--run-id", "r-stop"}, &out, &errb, envFn); code != 0 {
+				t.Fatalf("attach-coordinator(%s): %d %s", tc.hook, code, errb.String())
+			}
+			c := &cli{cfg: cfg, workspace: ws, env: envFn}
+			continuation, diag := c.nativeTurnResult(tc.hook, ws, strings.NewReader(tc.payload))
+			if diag != "" || continuation == "" {
+				t.Fatalf("nativeTurnResult(%s) = (%q, %q), want non-empty continuation", tc.hook, continuation, diag)
+			}
+			if got := strings.Contains(continuation, adviceNeedle); got != tc.wantAdvice {
+				t.Fatalf("nativeTurnResult(%s) hasAdvice=%v, want %v:\n%s", tc.hook, got, tc.wantAdvice, continuation)
+			}
+			if !strings.Contains(continuation, NextStopContinue+"\ncd "+ws+" && ") {
+				t.Fatalf("nativeTurnResult(%s) missing continuation cd command:\n%s", tc.hook, continuation)
+			}
+		})
+	}
+}

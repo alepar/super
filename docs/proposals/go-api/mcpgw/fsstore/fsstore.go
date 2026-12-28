@@ -4,9 +4,12 @@
 package fsstore
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,26 +30,76 @@ import (
 
 const numStripes = 64
 
+// DigestFunc computes the expected StoreEntry.Digest for non-empty payload bytes.
+type DigestFunc func(payload []byte) (string, error)
+
+// CanonicalJSONDigest computes the canonical SHA-256 JSON digest via mcpgw.CanonicalJSONDigest.
+// This is the default DigestFunc used by Open.
+func CanonicalJSONDigest(payload []byte) (string, error) {
+	return mcpgw.CanonicalJSONDigest(json.RawMessage(payload))
+}
+
+// RawSHA256Digest computes the lowercase hex SHA-256 digest over exact payload bytes.
+func RawSHA256Digest(payload []byte) (string, error) {
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// OpaqueDigest disables payload digest verification when passed to WithDigestFunc.
+var OpaqueDigest DigestFunc
+
+type storeConfig struct {
+	digestFn DigestFunc
+}
+
+// Option configures a Store opened via Open.
+type Option func(*storeConfig)
+
+// WithDigestFunc configures the payload digest verification function used on Put
+// and Lookup/LookupRaw when len(entry.Payload) > 0. Pass OpaqueDigest (or nil)
+// to disable payload digest verification.
+func WithDigestFunc(fn DigestFunc) Option {
+	return func(cfg *storeConfig) {
+		cfg.digestFn = fn
+	}
+}
+
 // Store persists content-addressed mcpgw.StoreEntry records on disk without
-// startup directory scans.
+// startup directory scans, preserving exact payload bytes via base64 framing.
+// Revoked keys leave permanent anti-resurrection tombstones; replacing a
+// revoked answer uses a versioned namespace (e.g. "ns-v2") or a generation-
+// tagged key.
 type Store struct {
-	root    string
-	stripes [numStripes]sync.Mutex
+	root     string
+	digestFn DigestFunc
+	stripes  [numStripes]sync.Mutex
 }
 
 var _ mcpgw.Store = (*Store)(nil)
 
 // Open initializes a Store rooted at rootDir (creating rootDir 0700 if absent)
-// with zero startup directory scanning.
-func Open(rootDir string) (*Store, error) {
+// with zero startup directory scanning. By default, non-empty payloads are
+// verified against CanonicalJSONDigest on both Put and Lookup.
+func Open(rootDir string, opts ...Option) (*Store, error) {
 	if rootDir == "" {
 		return nil, errors.New("fsstore: empty root directory")
+	}
+	cfg := storeConfig{
+		digestFn: CanonicalJSONDigest,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 	clean := filepath.Clean(rootDir)
 	if err := os.MkdirAll(clean, 0o700); err != nil {
 		return nil, err
 	}
-	return &Store{root: clean}, nil
+	return &Store{
+		root:     clean,
+		digestFn: cfg.digestFn,
+	}, nil
 }
 
 func validateNamespaceAndKey(namespace, key string) error {
@@ -105,6 +158,54 @@ func (s *Store) withKeyLock(shardDir, lockPath string, stripeIdx uint8, fn func(
 	return fn()
 }
 
+type diskStoreEntry struct {
+	Namespace  string            `json:"namespace,omitempty"`
+	Key        string            `json:"key,omitempty"`
+	Digest     string            `json:"digest"`
+	PayloadB64 string            `json:"payloadB64,omitempty"`
+	Payload    json.RawMessage   `json:"payload,omitempty"` // legacy read fallback only; never populated on write
+	CreatedAt  time.Time         `json:"createdAt,omitzero"`
+	Revoked    bool              `json:"revoked,omitempty"`
+	RevokedAt  time.Time         `json:"revokedAt,omitzero"`
+	Meta       map[string]string `json:"meta,omitempty"`
+}
+
+func marshalDiskStoreEntry(entry mcpgw.StoreEntry) ([]byte, error) {
+	disk := diskStoreEntry{
+		Namespace: entry.Namespace,
+		Key:       entry.Key,
+		Digest:    entry.Digest,
+		CreatedAt: entry.CreatedAt,
+		Revoked:   entry.Revoked,
+		RevokedAt: entry.RevokedAt,
+		Meta:      entry.Meta,
+	}
+	if len(entry.Payload) > 0 {
+		disk.PayloadB64 = base64.StdEncoding.EncodeToString(entry.Payload)
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(disk); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func (s *Store) verifyEntryDigest(entry mcpgw.StoreEntry) error {
+	if s.digestFn == nil || len(entry.Payload) == 0 {
+		return nil
+	}
+	want, err := s.digestFn(entry.Payload)
+	if err != nil {
+		return fmt.Errorf("%w: %w", mcpgw.ErrStoreDigestMismatch, err)
+	}
+	if subtle.ConstantTimeCompare([]byte(entry.Digest), []byte(want)) != 1 {
+		return fmt.Errorf("%w: got %q, want %q", mcpgw.ErrStoreDigestMismatch, entry.Digest, want)
+	}
+	return nil
+}
+
 func readEntryFile(path string) (mcpgw.StoreEntry, bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -113,19 +214,38 @@ func readEntryFile(path string) (mcpgw.StoreEntry, bool, error) {
 		}
 		return mcpgw.StoreEntry{}, false, err
 	}
-	var entry mcpgw.StoreEntry
-	if err := json.Unmarshal(raw, &entry); err != nil {
+	var disk diskStoreEntry
+	if err := json.Unmarshal(raw, &disk); err != nil {
 		return mcpgw.StoreEntry{}, false, fmt.Errorf("fsstore: decode %s: %w", path, err)
+	}
+	var payload json.RawMessage
+	if disk.PayloadB64 != "" {
+		decoded, err := base64.StdEncoding.DecodeString(disk.PayloadB64)
+		if err != nil {
+			return mcpgw.StoreEntry{}, false, fmt.Errorf("fsstore: decode payloadB64 in %s: %w", path, err)
+		}
+		payload = json.RawMessage(decoded)
+	} else if len(disk.Payload) > 0 {
+		payload = slices.Clone(disk.Payload)
+	}
+	entry := mcpgw.StoreEntry{
+		Namespace: disk.Namespace,
+		Key:       disk.Key,
+		Digest:    disk.Digest,
+		Payload:   payload,
+		CreatedAt: disk.CreatedAt,
+		Revoked:   disk.Revoked,
+		RevokedAt: disk.RevokedAt,
+		Meta:      disk.Meta,
 	}
 	return entry, true, nil
 }
 
 func writeAtomicEntry(shardDir, entryPath string, entry mcpgw.StoreEntry) error {
-	raw, err := json.Marshal(entry)
+	raw, err := marshalDiskStoreEntry(entry)
 	if err != nil {
 		return err
 	}
-	raw = append(raw, '\n')
 
 	tmp, err := os.CreateTemp(shardDir, ".entry-*.tmp")
 	if err != nil {
@@ -164,11 +284,10 @@ func writeQuarantineExcl(quarantineDir, hexKey string, entry mcpgw.StoreEntry) e
 	if err := os.MkdirAll(quarantineDir, 0o700); err != nil {
 		return err
 	}
-	raw, err := json.Marshal(entry)
+	raw, err := marshalDiskStoreEntry(entry)
 	if err != nil {
 		return err
 	}
-	raw = append(raw, '\n')
 
 	for attempt := 0; attempt < 32; attempt++ {
 		var nonce [8]byte
@@ -230,6 +349,11 @@ func (s *Store) LookupRaw(ctx context.Context, namespace, key string) (mcpgw.Sto
 	if entry.Key != key {
 		return mcpgw.StoreEntry{}, false, fmt.Errorf("%w: stored key mismatch", mcpgw.ErrStoreConflict)
 	}
+	if !entry.Revoked {
+		if err := s.verifyEntryDigest(entry); err != nil {
+			return mcpgw.StoreEntry{}, false, err
+		}
+	}
 	return cloneStoreEntry(entry), true, nil
 }
 
@@ -254,6 +378,9 @@ func (s *Store) Put(ctx context.Context, namespace, key string, entry mcpgw.Stor
 	}
 	if entry.Digest == "" {
 		return fmt.Errorf("%w: empty entry digest", mcpgw.ErrStoreInvalidKey)
+	}
+	if err := s.verifyEntryDigest(entry); err != nil {
+		return err
 	}
 
 	toWrite := cloneStoreEntry(entry)
@@ -288,7 +415,9 @@ func (s *Store) Put(ctx context.Context, namespace, key string, entry mcpgw.Stor
 
 // Revoke atomically marks (namespace, key) as revoked with reason so subsequent
 // Lookup calls miss and subsequent Put calls refuse silent resurrection with
-// mcpgw.ErrStoreConflict.
+// mcpgw.ErrStoreConflict. Tombstones are permanent anti-resurrection guards; to
+// replace a revoked answer, write under a new versioned namespace (e.g. "ns-v2")
+// or a generation-versioned key.
 func (s *Store) Revoke(ctx context.Context, namespace, key, reason string) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()

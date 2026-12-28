@@ -1531,3 +1531,129 @@ func verifySpillBlobOnDisk(t *testing.T, traceDir string, ref harness.CodexMCPSp
 		t.Errorf("spill blob canonicalSha256 = (%s, %v), want %s", canonDigest, err, ref.CanonicalSHA256)
 	}
 }
+
+func TestCodexAppServerStreamTouchAndSpillIgnorePlantedSymlinks(t *testing.T) {
+	cx := harness.HeadlessFor("codex")
+	ctx := appServerProbeCtx(t)
+
+	extDir := t.TempDir()
+	sentinel := filepath.Join(extDir, "sentinel.txt")
+	wantBody := []byte("codex stream sentinel - must not be touched or overwritten\n")
+	if err := os.WriteFile(sentinel, wantBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixed := time.Date(2024, 2, 3, 4, 5, 6, 0, time.UTC)
+	if err := os.Chtimes(sentinel, fixed, fixed); err != nil {
+		t.Fatal(err)
+	}
+	st0, err := os.Lstat(sentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMod := st0.ModTime()
+
+	traceDir := filepath.Join(t.TempDir(), "trace")
+	if err := os.MkdirAll(traceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+		Workspace: "/w",
+		StateDir:  "/s",
+		TraceDir:  traceDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bigText := strings.Repeat("s", (256<<10)+1024)
+	bigRes := map[string]any{"content": []any{map[string]any{"type": "text", "text": bigText}}}
+	rawBigRes, err := json.Marshal(bigRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(rawBigRes)
+	expectedSpillFile := filepath.Join(traceDir, hex.EncodeToString(sum[:])+".json")
+	if err := os.Symlink(sentinel, expectedSpillFile); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace outPath on disk with a symlink to sentinel as soon as OnInit fires,
+	// before turn notifications trigger touchStream and MCP spill writes.
+	outPath, _, _, driveErr := runFakeCodexPeer(t, context.Background(), plan, "Check symlink safety",
+		func(streamPath string, _ harness.HeadlessInit) error {
+			if err := os.Remove(streamPath); err != nil {
+				return err
+			}
+			return os.Symlink(sentinel, streamPath)
+		},
+		func(t *testing.T, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+			for {
+				f, ok := readPeerFrame(r, rec)
+				if !ok {
+					return
+				}
+				switch f.Method {
+				case "initialize":
+					writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+				case "thread/start":
+					writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-sym"}}})
+				case "mcpServerStatus/list":
+					writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+				case "turn/start":
+					writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-sym"}}})
+					writeFrame(map[string]any{
+						"method": "turn/plan/updated",
+						"params": map[string]any{"threadId": "tid-sym", "turnId": "turn-sym"},
+					})
+					writeFrame(map[string]any{
+						"method": "item/completed",
+						"params": map[string]any{
+							"threadId": "tid-sym",
+							"turnId":   "turn-sym",
+							"item": map[string]any{
+								"id":        "call-sym",
+								"type":      "mcpToolCall",
+								"server":    "gw",
+								"tool":      "spilled",
+								"status":    "completed",
+								"arguments": map[string]any{},
+								"result":    bigRes,
+							},
+						},
+					})
+					writeFrame(map[string]any{
+						"method": "turn/completed",
+						"params": map[string]any{"threadId": "tid-sym", "turn": map[string]any{"id": "turn-sym", "status": "completed"}},
+					})
+				case "thread/unsubscribe":
+					writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					return
+				}
+			}
+		})
+	if driveErr != nil {
+		t.Fatalf("DriveLaunch: %v", driveErr)
+	}
+
+	// Verify outPath on disk is still the symlink we planted, while sentinel's bytes and mtime are untouched!
+	if lst, err := os.Lstat(outPath); err != nil || lst.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("outPath lstat = %v, %v; expected planted symlink still at path", lst, err)
+	}
+	stAfter, err := os.Lstat(sentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stAfter.ModTime().Equal(wantMod) {
+		t.Fatalf("sentinel mtime mutated by touchStream: got %v, want %v", stAfter.ModTime(), wantMod)
+	}
+	gotBody, err := os.ReadFile(sentinel)
+	if err != nil || string(gotBody) != string(wantBody) {
+		t.Fatalf("sentinel content mutated: got %q, err=%v", gotBody, err)
+	}
+
+	// Verify spill file replaced the planted symlink with a regular 0600 file.
+	spillInfo, err := os.Lstat(expectedSpillFile)
+	if err != nil || !spillInfo.Mode().IsRegular() {
+		t.Fatalf("expectedSpillFile lstat = %v, %v; want regular file", spillInfo, err)
+	}
+}

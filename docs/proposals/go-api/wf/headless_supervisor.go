@@ -17,6 +17,7 @@ import (
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // HeadlessSupervisorVerb is the hidden subcommand the spawn verb re-executes
@@ -243,8 +244,12 @@ func formatInitEvalFault(expectKind string, eval initEvalResult) string {
 func headlessInitPolicyPath(status string) string { return status + ".init-policy.json" }
 
 func readInitPolicy(path string) (supervisorInitPolicy, error) {
+	return readInitPolicyIn(filepath.Dir(filepath.Clean(path)), path)
+}
+
+func readInitPolicyIn(root, path string) (supervisorInitPolicy, error) {
 	var pol supervisorInitPolicy
-	b, err := os.ReadFile(path)
+	b, err := safefs.ReadFileNoFollow(root, path)
 	if err != nil {
 		return pol, err
 	}
@@ -252,34 +257,27 @@ func readInitPolicy(path string) (supervisorInitPolicy, error) {
 }
 
 func writeInitPolicy(status string, pol supervisorInitPolicy) error {
+	return writeInitPolicyIn(filepath.Dir(filepath.Clean(status)), status, pol)
+}
+
+func writeInitPolicyIn(root, status string, pol supervisorInitPolicy) error {
 	b, err := json.Marshal(pol)
 	if err != nil {
 		return err
 	}
 	path := headlessInitPolicyPath(status)
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
-	if err != nil {
-		return err
-	}
-	_, werr := tmp.Write(b)
-	if werr == nil {
-		werr = tmp.Sync()
-	}
-	if cerr := tmp.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr != nil {
-		_ = os.Remove(tmp.Name())
-		return werr
-	}
-	return os.Rename(tmp.Name(), path)
+	return safefs.WriteFileAtomic(safefs.AnchorRoot(path, root), path, b, 0o600, 0o755, true)
 }
 
 func headlessDriverPath(status string) string { return status + ".driver.json" }
 
 func readLaunchDriver(path string) (harness.LaunchDriver, error) {
+	return readLaunchDriverIn(filepath.Dir(filepath.Clean(path)), path)
+}
+
+func readLaunchDriverIn(root, path string) (harness.LaunchDriver, error) {
 	var drv harness.LaunchDriver
-	b, err := os.ReadFile(path)
+	b, err := safefs.ReadFileNoFollow(root, path)
 	if err != nil {
 		return drv, err
 	}
@@ -287,27 +285,16 @@ func readLaunchDriver(path string) (harness.LaunchDriver, error) {
 }
 
 func writeLaunchDriver(status string, drv harness.LaunchDriver) error {
+	return writeLaunchDriverIn(filepath.Dir(filepath.Clean(status)), status, drv)
+}
+
+func writeLaunchDriverIn(root, status string, drv harness.LaunchDriver) error {
 	b, err := json.Marshal(drv)
 	if err != nil {
 		return err
 	}
 	path := headlessDriverPath(status)
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
-	if err != nil {
-		return err
-	}
-	_, werr := tmp.Write(b)
-	if werr == nil {
-		werr = tmp.Sync()
-	}
-	if cerr := tmp.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr != nil {
-		_ = os.Remove(tmp.Name())
-		return werr
-	}
-	return os.Rename(tmp.Name(), path)
+	return safefs.WriteFileAtomic(safefs.AnchorRoot(path, root), path, b, 0o600, 0o755, true)
 }
 
 // headlessAlivePath is the supervisor's heartbeat file, beside its status
@@ -338,12 +325,27 @@ func startSupervisedWithPolicy(argv, env []string, dir, stdin, stdout, stderr, s
 }
 
 func startSupervisedWithLaunch(argv, env []string, dir, stdin, stdout, stderr, status, mcpHarness, initPolicyPath, driverPath string) (int, uint64, error) {
+	return startSupervisedWithRoots(argv, env, dir, stdin, stdout, stderr, status, mcpHarness, initPolicyPath, driverPath, nil)
+}
+
+func startSupervisedWithRoots(argv, env []string, dir, stdin, stdout, stderr, status, mcpHarness, initPolicyPath, driverPath string, roots []string) (int, uint64, error) {
+	return startSupervisedWithCleanup(argv, env, dir, stdin, stdout, stderr, status, mcpHarness, initPolicyPath, driverPath, "", roots)
+}
+
+func startSupervisedWithCleanup(argv, env []string, dir, stdin, stdout, stderr, status, mcpHarness, initPolicyPath, driverPath, cleanupTmpDir string, roots []string) (int, uint64, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return 0, 0, err
 	}
-	for _, p := range []string{status, headlessAlivePath(status), headlessStopPath(status), headlessSettledPath(status)} {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+	statusRoot := safefs.AnchorRoot(status, roots...)
+	supDir, statusBase, err := safefs.OpenParent(statusRoot, status, false, 0o755)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer supDir.Close()
+
+	for _, name := range []string{statusBase, statusBase + ".alive", statusBase + ".stop", statusBase + ".settled"} {
+		if err := supDir.RemoveTree(name); err != nil {
 			return 0, 0, err
 		}
 	}
@@ -352,12 +354,19 @@ func startSupervisedWithLaunch(argv, env []string, dir, stdin, stdout, stderr, s
 		return 0, 0, err
 	}
 	defer null.Close()
-	log, err := os.OpenFile(stderr, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+
+	var log *os.File
+	if filepath.Dir(filepath.Clean(stderr)) == filepath.Dir(filepath.Clean(status)) {
+		log, err = supDir.OpenFileNoFollow(filepath.Base(stderr), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	} else {
+		log, err = safefs.OpenFileNoFollow(safefs.AnchorRoot(stderr, roots...), stderr, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600, 0o755)
+	}
 	if err != nil {
 		return 0, 0, err
 	}
 	defer log.Close()
-	args := []string{HeadlessSupervisorVerb, "--status", status, "--dir", dir, "--stdin", stdin, "--stdout", stdout, "--stderr", stderr, "--beat", headlessBeat.String()}
+
+	args := []string{HeadlessSupervisorVerb, "--root", statusRoot, "--status", status, "--dir", dir, "--stdin", stdin, "--stdout", stdout, "--stderr", stderr, "--beat", headlessBeat.String()}
 	if initPolicyPath != "" {
 		args = append(args, "--init-policy", initPolicyPath)
 	} else if mcpHarness != "" {
@@ -365,6 +374,9 @@ func startSupervisedWithLaunch(argv, env []string, dir, stdin, stdout, stderr, s
 	}
 	if driverPath != "" {
 		args = append(args, "--driver", driverPath)
+	}
+	if cleanupTmpDir != "" {
+		args = append(args, "--cleanup-tmp-dir", cleanupTmpDir)
 	}
 	args = append(append(args, "--"), argv...)
 	cmd := exec.Command(exe, args...)
@@ -379,7 +391,7 @@ func startSupervisedWithLaunch(argv, env []string, dir, stdin, stdout, stderr, s
 	exited := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(exited) }() // reaped if it ends while this process lives
 	for deadline := time.Now().Add(headlessStartWait); ; {
-		if st, err := readHeadlessStatus(status); err == nil {
+		if st, err := readHeadlessStatusDir(supDir, statusBase); err == nil {
 			switch {
 			case st.Err != "":
 				return 0, 0, errors.New(st.Err) // the caller names what it started
@@ -389,7 +401,7 @@ func startSupervisedWithLaunch(argv, env []string, dir, stdin, stdout, stderr, s
 		}
 		select {
 		case <-exited:
-			if st, err := readHeadlessStatus(status); err == nil && (st.Pid > 0 || st.Err != "") {
+			if st, err := readHeadlessStatusDir(supDir, statusBase); err == nil && (st.Pid > 0 || st.Err != "") {
 				continue // it wrote the status just before it ended
 			}
 			return 0, 0, fmt.Errorf("the headless supervisor (%s %s) ended before starting %s; see %s", exe, HeadlessSupervisorVerb, argv[0], stderr)
@@ -407,16 +419,20 @@ func startSupervisedWithLaunch(argv, env []string, dir, stdin, stdout, stderr, s
 // fresh heartbeat (a supervisor that holds the launch and has not started
 // the child yet among them), else unknown.
 func supervisedState(status string) HeadlessState {
-	st, err := readHeadlessStatus(status)
+	return supervisedStateIn(filepath.Dir(filepath.Clean(status)), status)
+}
+
+func supervisedStateIn(root, status string) HeadlessState {
+	st, err := readHeadlessStatusIn(root, status)
 	switch {
-	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrUnsafePath):
 		return HeadlessExited
 	case err != nil:
 		return HeadlessUnknown
 	case st.Exited || st.Err != "":
 		return HeadlessExited
 	}
-	if supervisorBeats(status) {
+	if supervisorBeatsIn(root, status) {
 		return HeadlessRunning
 	}
 	return HeadlessUnknown
@@ -425,8 +441,13 @@ func supervisedState(status string) HeadlessState {
 // supervisorBeats reports whether the supervisor of status touched its
 // heartbeat file within the stale bound: it is still there.
 func supervisorBeats(status string) bool {
-	info, err := os.Stat(headlessAlivePath(status))
-	return err == nil && time.Since(info.ModTime()) <= headlessStaleBeats*headlessBeat
+	return supervisorBeatsIn(filepath.Dir(filepath.Clean(status)), status)
+}
+
+func supervisorBeatsIn(root, status string) bool {
+	alive := headlessAlivePath(status)
+	_, modTime, ok, err := safefs.LstatRegular(safefs.AnchorRoot(alive, root), alive)
+	return err == nil && ok && time.Since(modTime) <= headlessStaleBeats*headlessBeat
 }
 
 // supervisedQuiet reports whether the supervisor of status said nothing of
@@ -434,13 +455,30 @@ func supervisorBeats(status string) bool {
 // supervisor's word alone: a reader that cannot see the child's pids, or a
 // supervisor that died before it said so, gets false.
 func supervisedQuiet(status string) bool {
-	st, err := readHeadlessStatus(status)
+	return supervisedQuietIn(filepath.Dir(filepath.Clean(status)), status)
+}
+
+func supervisedQuietIn(root, status string) bool {
+	st, err := readHeadlessStatusIn(root, status)
 	return err == nil && st.Quiet
 }
 
-func readHeadlessStatus(path string) (headlessStatus, error) {
+func readHeadlessStatus(path string, roots ...string) (headlessStatus, error) {
+	return readHeadlessStatusIn(safefs.AnchorRoot(path, roots...), path)
+}
+
+func readHeadlessStatusIn(root, path string) (headlessStatus, error) {
 	var st headlessStatus
-	b, err := os.ReadFile(path)
+	b, err := safefs.ReadFileNoFollow(safefs.AnchorRoot(path, root), path)
+	if err != nil {
+		return st, err
+	}
+	return st, json.Unmarshal(b, &st)
+}
+
+func readHeadlessStatusDir(d *safefs.Dir, base string) (headlessStatus, error) {
+	var st headlessStatus
+	b, err := d.ReadFileNoFollow(base)
 	if err != nil {
 		return st, err
 	}
@@ -450,26 +488,23 @@ func readHeadlessStatus(path string) (headlessStatus, error) {
 // writeHeadlessStatus replaces path atomically: a temporary file, fsync,
 // rename, so a reader sees the old status or the new one.
 func writeHeadlessStatus(path string, st headlessStatus) error {
+	return writeHeadlessStatusIn(filepath.Dir(filepath.Clean(path)), path, st)
+}
+
+func writeHeadlessStatusIn(root, path string, st headlessStatus) error {
 	b, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	return safefs.WriteFileAtomic(safefs.AnchorRoot(path, root), path, b, 0o600, 0o755, true)
+}
+
+func writeHeadlessStatusDir(d *safefs.Dir, base string, st headlessStatus) error {
+	b, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
-	_, werr := tmp.Write(b)
-	if werr == nil {
-		werr = tmp.Sync()
-	}
-	if cerr := tmp.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr != nil {
-		_ = os.Remove(tmp.Name())
-		return werr
-	}
-	return os.Rename(tmp.Name(), path)
+	return d.WriteFileAtomic(base, b, 0o600, true)
 }
 
 // claimHeadlessLaunch creates the status file path holding st, and reports
@@ -480,33 +515,23 @@ func writeHeadlessStatus(path string, st headlessStatus) error {
 // starts nothing. The file is linked into place whole, so no reader sees it
 // empty.
 func claimHeadlessLaunch(path string, st headlessStatus) (bool, error) {
+	return claimHeadlessLaunchIn(filepath.Dir(filepath.Clean(path)), path, st)
+}
+
+func claimHeadlessLaunchIn(root, path string, st headlessStatus) (bool, error) {
 	b, err := json.Marshal(st)
 	if err != nil {
 		return false, err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	return safefs.ClaimFileAtomic(safefs.AnchorRoot(path, root), path, b, 0o600, 0o755, true)
+}
+
+func claimHeadlessLaunchDir(d *safefs.Dir, base string, st headlessStatus) (bool, error) {
+	b, err := json.Marshal(st)
 	if err != nil {
 		return false, err
 	}
-	defer os.Remove(tmp.Name())
-	_, werr := tmp.Write(b)
-	if werr == nil {
-		werr = tmp.Sync()
-	}
-	if cerr := tmp.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr != nil {
-		return false, werr
-	}
-	switch err := os.Link(tmp.Name(), path); {
-	case err == nil:
-		return true, nil
-	case errors.Is(err, os.ErrExist):
-		return false, nil
-	default:
-		return false, err
-	}
+	return d.ClaimFileAtomic(base, b, 0o600, true)
 }
 
 // headlessAbandoned is the Err of a launch given up before any supervisor
@@ -517,17 +542,23 @@ const headlessAbandoned = "the launch was given up before its supervisor started
 // it yet: after it, a supervisor of that launch starts no child. It does
 // nothing to a launch a supervisor holds, which the stop request reaches.
 func abandonHeadlessLaunch(status string) error {
-	_, err := claimHeadlessLaunch(status, headlessStatus{Exited: true, Code: 127, At: time.Now(), Err: headlessAbandoned, Quiet: true})
+	return abandonHeadlessLaunchIn(filepath.Dir(filepath.Clean(status)), status)
+}
+
+func abandonHeadlessLaunchIn(root, status string) error {
+	_, err := claimHeadlessLaunchIn(root, status, headlessStatus{Exited: true, Code: 127, At: time.Now(), Err: headlessAbandoned, Quiet: true})
 	return err
 }
 
-// touch sets path's modification time to now, creating it if need be.
+// touch sets path's modification time to now, creating it if need be, without
+// following symlinks.
 func touch(path string) error {
-	now := time.Now()
-	if err := os.Chtimes(path, now, now); err == nil || !errors.Is(err, os.ErrNotExist) {
+	d, base, err := safefs.OpenParent(filepath.Dir(filepath.Clean(path)), path, true, 0o755)
+	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, nil, 0o600)
+	defer d.Close()
+	return d.Touch(base, 0o600)
 }
 
 // RunHeadlessSupervisor is the hidden verb: it starts `-- argv...` in --dir
@@ -549,7 +580,7 @@ func RunHeadlessSupervisor(args []string, stderr io.Writer) int {
 }
 
 func runHeadlessSupervisor(args []string, stderr io.Writer) int {
-	var status, dir, stdin, stdout, errPath, mcpHarness, initPolicyPath, driverPath string
+	var root, status, dir, stdin, stdout, errPath, mcpHarness, initPolicyPath, driverPath, cleanupTmpDir string
 	var argv []string
 	beat := headlessBeat
 	for i := 0; i < len(args); i++ {
@@ -563,6 +594,8 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		}
 		v := args[i+1]
 		switch args[i] {
+		case "--root":
+			root = v
 		case "--status":
 			status = v
 		case "--dir":
@@ -579,6 +612,8 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			initPolicyPath = v
 		case "--driver":
 			driverPath = v
+		case "--cleanup-tmp-dir":
+			cleanupTmpDir = v
 		case "--beat":
 			d, err := time.ParseDuration(v)
 			if err != nil || d <= 0 {
@@ -593,40 +628,90 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		i++
 	}
 	if status == "" || stdin == "" || stdout == "" || errPath == "" || len(argv) == 0 {
-		fmt.Fprintf(stderr, "usage: %s --status <path> --dir <dir> --stdin <path> --stdout <path> --stderr <path> [--beat <d>] -- argv...\n", HeadlessSupervisorVerb)
+		fmt.Fprintf(stderr, "usage: %s [--root <dir>] --status <path> --dir <dir> --stdin <path> --stdout <path> --stderr <path> [--beat <d>] -- argv...\n", HeadlessSupervisorVerb)
 		return 2
 	}
+	if cleanupTmpDir != "" {
+		if !filepath.IsAbs(cleanupTmpDir) || filepath.Clean(cleanupTmpDir) == "/" {
+			fmt.Fprintf(stderr, "%s: --cleanup-tmp-dir %q: want a non-root absolute path\n", HeadlessSupervisorVerb, cleanupTmpDir)
+			return 2
+		}
+		cleanupTmpDir = filepath.Clean(cleanupTmpDir)
+	}
+	cleanupTmp := func() {
+		if cleanupTmpDir != "" {
+			_ = os.RemoveAll(cleanupTmpDir)
+			cleanupTmpDir = ""
+		}
+	}
+	defer cleanupTmp()
+	if root == "" {
+		root = filepath.Dir(filepath.Clean(status))
+	}
+	statusRoot := safefs.AnchorRoot(status, root)
+	supDir, statusBase, err := safefs.OpenParent(statusRoot, status, false, 0o755)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
+		return 2
+	}
+	defer supDir.Close()
+
+	statusParentClean := filepath.Dir(filepath.Clean(status))
+	openSupervisedFile := func(target string, flags int, perm os.FileMode) (*os.File, error) {
+		if target == os.DevNull {
+			return os.OpenFile(os.DevNull, flags, 0)
+		}
+		if filepath.Dir(filepath.Clean(target)) == statusParentClean {
+			return supDir.OpenFileNoFollow(filepath.Base(target), flags, perm)
+		}
+		return safefs.OpenFileNoFollow(safefs.AnchorRoot(target, root), target, flags, perm, 0o755)
+	}
+	readSupervisedBytes := func(target string) ([]byte, error) {
+		if filepath.Dir(filepath.Clean(target)) == statusParentClean {
+			return supDir.ReadFileNoFollow(filepath.Base(target))
+		}
+		return safefs.ReadFileNoFollow(safefs.AnchorRoot(target, root), target)
+	}
+
 	var pol supervisorInitPolicy
 	switch {
 	case initPolicyPath != "":
-		loaded, err := readInitPolicy(initPolicyPath)
+		rawPol, err := readSupervisedBytes(initPolicyPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "%s: --init-policy %s: %v\n", HeadlessSupervisorVerb, initPolicyPath, err)
 			return 2
 		}
-		pol = loaded
+		if err := json.Unmarshal(rawPol, &pol); err != nil {
+			fmt.Fprintf(stderr, "%s: --init-policy %s: %v\n", HeadlessSupervisorVerb, initPolicyPath, err)
+			return 2
+		}
 	case mcpHarness != "":
 		pol = supervisorInitPolicy{Harness: mcpHarness, CheckFailed: true}
 	}
 	var drv harness.LaunchDriver
 	var driverHL harness.Headless
 	if driverPath != "" {
-		loaded, err := readLaunchDriver(driverPath)
+		rawDrv, err := readSupervisedBytes(driverPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "%s: --driver %s: %v\n", HeadlessSupervisorVerb, driverPath, err)
 			return 2
 		}
-		driverHL = harness.HeadlessFor(normalizeHarness(loaded.Harness))
-		if driverHL == nil {
-			fmt.Fprintf(stderr, "%s: --driver %s: unknown headless harness %q\n", HeadlessSupervisorVerb, driverPath, loaded.Harness)
+		if err := json.Unmarshal(rawDrv, &drv); err != nil {
+			fmt.Fprintf(stderr, "%s: --driver %s: %v\n", HeadlessSupervisorVerb, driverPath, err)
 			return 2
 		}
-		drv = loaded
+		driverHL = harness.HeadlessFor(normalizeHarness(drv.Harness))
+		if driverHL == nil {
+			fmt.Fprintf(stderr, "%s: --driver %s: unknown headless harness %q\n", HeadlessSupervisorVerb, driverPath, drv.Harness)
+			return 2
+		}
 	}
+	aliveBase := statusBase + ".alive"
+	stopBase := statusBase + ".stop"
 	// The launch is this supervisor's only once it created the status file:
 	// one given up meanwhile, or held by another supervisor, starts nothing.
-	_ = touch(headlessAlivePath(status))
-	if mine, err := claimHeadlessLaunch(status, headlessStatus{Starting: true}); err != nil {
+	_ = supDir.Touch(aliveBase, 0o600)
+	if mine, err := claimHeadlessLaunchDir(supDir, statusBase, headlessStatus{Starting: true}); err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
 		return 2
 	} else if !mine {
@@ -634,23 +719,24 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		return 0
 	}
 	fail := func(err error) int {
-		if werr := writeHeadlessStatus(status, headlessStatus{Exited: true, Code: 127, At: time.Now(), Err: err.Error(), Quiet: true}); werr != nil {
+		cleanupTmp()
+		if werr := writeHeadlessStatusDir(supDir, statusBase, headlessStatus{Exited: true, Code: 127, At: time.Now(), Err: err.Error(), Quiet: true}); werr != nil {
 			fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, werr)
 			return 2
 		}
 		return 0
 	}
-	in, err := os.Open(stdin)
+	in, err := openSupervisedFile(stdin, os.O_RDONLY, 0)
 	if err != nil {
 		return fail(err)
 	}
 	defer in.Close()
-	out, err := os.OpenFile(stdout, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	out, err := openSupervisedFile(stdout, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fail(err)
 	}
 	defer out.Close()
-	errf, err := os.OpenFile(errPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	errf, err := openSupervisedFile(errPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fail(err)
 	}
@@ -702,8 +788,8 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 	}
 	pid := cmd.Process.Pid
 	running := headlessStatus{Pid: pid, Start: procStart(pid)}
-	_ = touch(headlessAlivePath(status))
-	if err := writeHeadlessStatus(status, running); err != nil {
+	_ = supDir.Touch(aliveBase, 0o600)
+	if err := writeHeadlessStatusDir(supDir, statusBase, running); err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
 		if driverHL != nil {
 			closeChildStdin()
@@ -800,7 +886,7 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		running.MCPFailed = eval.Failed
 		running.MCPToolViolations = eval.ToolViolations
 		running.MCPParityMismatch = eval.ParityMismatch
-		_ = writeHeadlessStatus(status, running)
+		_ = writeHeadlessStatusDir(supDir, statusBase, running)
 		if len(eval.Failed) > 0 && len(eval.ToolViolations) == 0 && eval.ParityMismatch == nil {
 			fmt.Fprintf(stderr, "%s: child (pid %d) failed MCP server init: %s\n", HeadlessSupervisorVerb, pid, formatFailedMCP(eval.Failed))
 		} else {
@@ -866,7 +952,7 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		end = running
 		end.Exited, end.Code, end.At = true, finalCode, time.Now()
 		exitRecorded = true
-		if err := writeHeadlessStatus(status, end); err != nil {
+		if err := writeHeadlessStatusDir(supDir, statusBase, end); err != nil {
 			fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
 		}
 	}
@@ -920,18 +1006,19 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			// The whole group is gone, by an observation that succeeded
 			// (groupMembers is true for a group that could not be
 			// observed): only now is the launch quiet.
+			cleanupTmp()
 			end.Quiet = true
-			if err := writeHeadlessStatus(status, end); err != nil {
+			if err := writeHeadlessStatusDir(supDir, statusBase, end); err != nil {
 				fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
 			}
 			return 0
 		}
 		if now := time.Now(); now.Sub(lastBeat) >= beat {
-			_ = touch(headlessAlivePath(status))
+			_ = supDir.Touch(aliveBase, 0o600)
 			lastBeat = now
 		}
 		if termAt.IsZero() {
-			if _, err := os.Stat(headlessStopPath(status)); err == nil {
+			if ok, err := supDir.ExistsNoFollow(stopBase); err == nil && ok {
 				stopRequested = true
 				stopChild()
 			}

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
@@ -24,12 +26,17 @@ const defaultMaxBodyBytes int64 = 16 << 20 // 16 MiB
 
 // ServerConfig configures a standalone mcpgw Streamable HTTP server.
 type ServerConfig struct {
-	ListenAddr   string
-	PageSize     int
-	MaxBodyBytes int64
-	CallTimeout  time.Duration
-	Hooks        Hooks
-	Logger       func(format string, args ...any)
+	ListenAddr          string
+	PageSize            int
+	MaxBodyBytes        int64
+	CallTimeout         time.Duration
+	ReceiptRedaction    ReceiptRedaction
+	ValidateToolInputs  bool
+	ValidateToolOutputs bool
+	SchemaValidator     func(schema, doc json.RawMessage) error
+	Hooks               Hooks
+	Logger              func(format string, args ...any)
+	instanceID          string
 }
 
 // ServerOption mutates ServerConfig prior to Server construction.
@@ -75,6 +82,26 @@ func WithLogger(fn func(format string, args ...any)) ServerOption {
 	return func(cfg *ServerConfig) {
 		cfg.Logger = fn
 	}
+}
+
+// WithReceiptRedaction configures optional redaction of private resolver metadata
+// and/or argument and reply digests on persisted CallReceipts.
+func WithReceiptRedaction(r ReceiptRedaction) ServerOption {
+	return func(cfg *ServerConfig) {
+		cfg.ReceiptRedaction = r
+	}
+}
+
+// WithInstanceID pins the server's 128-bit hex InstanceID (validated by NewServer)
+// so multi-run gateway hosts share one process-lifetime instance identity.
+func WithInstanceID(id string) ServerOption {
+	return func(cfg *ServerConfig) {
+		cfg.instanceID = id
+	}
+}
+
+func withServerInstanceID(id string) ServerOption {
+	return WithInstanceID(id)
 }
 
 // MintToken generates a cryptographic 128-bit lowercase hex token matching form.MCPGatewayToken.
@@ -153,6 +180,33 @@ type launchServerState struct {
 	inventory          InventoryReceipt
 }
 
+type cancelCause struct {
+	source CancelSource
+	reason string
+}
+
+type inFlightCall struct {
+	cancel context.CancelFunc
+	cause  atomic.Pointer[cancelCause]
+}
+
+func (c *inFlightCall) recordCause(src CancelSource, reason string) {
+	if c == nil {
+		return
+	}
+	c.cause.CompareAndSwap(nil, &cancelCause{source: src, reason: reason})
+}
+
+func (c *inFlightCall) cancelWith(src CancelSource, reason string) {
+	if c == nil {
+		return
+	}
+	c.recordCause(src, reason)
+	if c.cancel != nil {
+		c.cancel()
+	}
+}
+
 type launchState struct {
 	meta            LaunchMeta
 	token           string
@@ -164,14 +218,16 @@ type launchState struct {
 	revokeCancel    context.CancelFunc
 	inFlight        int
 	drainedCh       chan struct{}
-	inFlightCancels map[inFlightKey]map[uint64]context.CancelFunc
+	inFlightCancels map[inFlightKey]map[uint64]*inFlightCall
 	calls           []CallReceipt
+	deliveries      []DeliveryReceipt
 }
 
 // GatewayServer serves authenticated per-launch MCP Streamable HTTP JSON-RPC 2.0 routes
 // over loopback TCP backed by a single Resolver.
 type GatewayServer struct {
 	cfg          ServerConfig
+	instanceID   string
 	resolver     Resolver
 	handler      http.Handler
 	serverCtx    context.Context
@@ -228,12 +284,23 @@ func NewServer(resolver Resolver, opts ...ServerOption) (*GatewayServer, error) 
 	}
 	cfg.ListenAddr = checkedAddr
 
+	instID := cfg.instanceID
+	if instID == "" {
+		instID, err = MintToken()
+		if err != nil {
+			return nil, err
+		}
+	} else if err := form.CheckMCPGatewayToken(instID); err != nil {
+		return nil, fmt.Errorf("mcpgw: invalid server instanceId: %w", err)
+	}
+
 	serverCtx, serverCancel := context.WithCancel(context.Background())
 	closedOps := make(chan struct{})
 	close(closedOps)
 
 	s := &GatewayServer{
 		cfg:            cfg,
+		instanceID:     instID,
 		resolver:       resolver,
 		serverCtx:      serverCtx,
 		serverCancel:   serverCancel,
@@ -305,11 +372,21 @@ func (s *GatewayServer) beginShutdown(reason string) {
 	}
 	s.shuttingDown = true
 	activeIDs := make([]string, 0, len(s.activeLaunches))
-	for id := range s.activeLaunches {
+	var inFlight []*inFlightCall
+	for id, ls := range s.activeLaunches {
 		activeIDs = append(activeIDs, id)
+		for _, bySeq := range ls.inFlightCancels {
+			for _, fc := range bySeq {
+				fc.recordCause(CancelSourceServerShutdown, reason)
+				inFlight = append(inFlight, fc)
+			}
+		}
 	}
 	s.mu.Unlock()
 
+	for _, fc := range inFlight {
+		fc.cancelWith(CancelSourceServerShutdown, reason)
+	}
 	s.serverCancel()
 	for _, id := range activeIDs {
 		_ = s.RevokeLaunch(id, reason)
@@ -405,6 +482,51 @@ func (s *GatewayServer) Start(ctx context.Context) error {
 func (s *GatewayServer) Addr() string {
 	addr, _ := s.effectiveAddrAndPort()
 	return addr
+}
+
+// InstanceID returns the 128-bit hex instance identifier minted for this server.
+func (s *GatewayServer) InstanceID() string {
+	return s.instanceID
+}
+
+// CallTimeout returns the configured per-call deadline applied to Resolver.Resolve (0 if none).
+func (s *GatewayServer) CallTimeout() time.Duration {
+	return s.cfg.CallTimeout
+}
+
+// LiveAddr returns the bound loopback TCP host:port when a real TCP listener is
+// active (either directly via Start or multiplexed under a started ControlServer),
+// or "" for unstarted in-memory Handler tests.
+func (s *GatewayServer) LiveAddr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started && s.boundAddr != "" {
+		return s.boundAddr
+	}
+	if s.extPort > 0 && s.extAddr != "" {
+		return s.extAddr
+	}
+	return ""
+}
+
+// IsLaunchLive reports whether instanceID matches this server's InstanceID and
+// launchID is currently active on this server.
+func (s *GatewayServer) IsLaunchLive(launchID, instanceID string) bool {
+	var dummy [32]byte
+	if launchID == "" || form.CheckMCPGatewayToken(instanceID) != nil {
+		_ = subtle.ConstantTimeCompare(dummy[:], dummy[:])
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(s.instanceID), []byte(instanceID)) != 1 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.closing || s.shuttingDown {
+		return false
+	}
+	ls := s.activeLaunches[launchID]
+	return ls != nil && ls.active
 }
 
 // URLFor formats the full loopback Streamable HTTP URL for token and serverName.
@@ -551,7 +673,7 @@ func (s *GatewayServer) RegisterLaunch(ctx context.Context, meta LaunchMeta, fil
 		revokeCtx:       revokeCtx,
 		revokeCancel:    revokeCancel,
 		drainedCh:       closedDrain,
-		inFlightCancels: make(map[inFlightKey]map[uint64]context.CancelFunc),
+		inFlightCancels: make(map[inFlightKey]map[uint64]*inFlightCall),
 	}
 
 	s.mu.Lock()
@@ -588,6 +710,8 @@ func (s *GatewayServer) RegisterLaunch(ctx context.Context, meta LaunchMeta, fil
 
 	return LaunchRegistration{
 		LaunchID:      meta.LaunchID,
+		InstanceID:    s.instanceID,
+		LiveAddr:      s.LiveAddr(),
 		Token:         tok,
 		CatalogDigest: digest,
 		Servers:       slices.Clone(serverNames),
@@ -643,18 +767,19 @@ func (s *GatewayServer) RevokeLaunch(launchID, reason string) error {
 		srvState.toolMap = nil
 		srvState.server.Tools = nil
 	}
-	var cancels []context.CancelFunc
+	var cancels []*inFlightCall
 	for _, bySeq := range ls.inFlightCancels {
-		for _, fn := range bySeq {
-			cancels = append(cancels, fn)
+		for _, fc := range bySeq {
+			fc.recordCause(CancelSourceLaunchRevoked, reason)
+			cancels = append(cancels, fc)
 		}
 	}
 	revokeCancel := ls.revokeCancel
 	s.mu.Unlock()
 
 	revokeCancel()
-	for _, fn := range cancels {
-		fn()
+	for _, fc := range cancels {
+		fc.cancelWith(CancelSourceLaunchRevoked, reason)
 	}
 	if s.cfg.Hooks.OnLaunchRevoked != nil {
 		s.cfg.Hooks.OnLaunchRevoked(launchID, reason)
@@ -716,6 +841,18 @@ func (s *GatewayServer) LaunchCalls(launchID string) []CallReceipt {
 		out[i] = cp
 	}
 	return out
+}
+
+// LaunchDeliveries returns a snapshot of all post-write DeliveryReceipts
+// recorded for launchID in delivery order.
+func (s *GatewayServer) LaunchDeliveries(launchID string) []DeliveryReceipt {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ls := s.launches[launchID]
+	if ls == nil || len(ls.deliveries) == 0 {
+		return nil
+	}
+	return slices.Clone(ls.deliveries)
 }
 
 // lookupActiveLaunchByToken finds the active launch matching candidateToken

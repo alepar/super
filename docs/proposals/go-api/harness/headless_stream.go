@@ -584,7 +584,7 @@ func codexHeadlessReadInit(stdout string) HeadlessInit {
 	return HeadlessInit{}
 }
 
-const cacheDropThreshold int64 = 5000
+const defaultCacheTokens int64 = 1024
 
 type turnCacheSample struct {
 	input      int64 // uncached input tokens
@@ -593,7 +593,14 @@ type turnCacheSample struct {
 	aggregated bool // multi-call turn summary (e.g. Codex turn with tool items)
 }
 
-func applyTurnCacheTelemetry(u *Usage, turns []turnCacheSample) {
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func applyTurnCacheTelemetry(u *Usage, turns []turnCacheSample, acc StreamAccounting, forkParentCtx int64) {
 	var valid []turnCacheSample
 	for _, t := range turns {
 		if t.input+t.cacheRead+t.cacheWrite > 0 {
@@ -614,14 +621,43 @@ func applyTurnCacheTelemetry(u *Usage, turns []turnCacheSample) {
 	} else {
 		u.LastTurnContextTokens = last.input + last.cacheRead + last.cacheWrite
 	}
+	minCacheable := acc.MinCacheableTokens
+	if minCacheable <= 0 {
+		minCacheable = defaultCacheTokens
+	}
+	block := acc.CacheBlockTokens
+	if block <= 0 {
+		block = defaultCacheTokens
+	}
+	parentCached := int64(0)
+	if forkParentCtx > 0 && !valid[0].aggregated && valid[0].cacheRead*2 >= forkParentCtx {
+		parentCached = valid[0].cacheRead
+	}
 	for i := 1; i < len(valid); i++ {
-		if valid[i-1].aggregated || valid[i].aggregated {
+		prev, cur := valid[i-1], valid[i]
+		if prev.aggregated || cur.aggregated {
 			continue
 		}
-		prevCached := valid[i-1].cacheRead + valid[i-1].cacheWrite
-		if drop := prevCached - valid[i].cacheRead; drop > cacheDropThreshold {
+		var expected int64
+		if acc.ImplicitCacheWrite {
+			expected = prev.input + prev.cacheRead + prev.cacheWrite
+		} else {
+			expected = prev.cacheRead + prev.cacheWrite
+		}
+		if expected < minCacheable {
+			continue
+		}
+		u.CacheComparedTurns++
+		shortfall := expected - cur.cacheRead
+		if shortfall > block {
 			u.CacheDropCount++
-			u.CacheDropLostTokens += drop
+			freshReRead := min(shortfall, cur.input+cur.cacheWrite)
+			u.CacheDropLostTokens += freshReRead
+			if forkParentCtx > 0 && cur.cacheRead > 0 {
+				if (parentCached > 0 && cur.cacheRead == parentCached) || abs64(cur.cacheRead-forkParentCtx) <= block {
+					u.CacheDropToParentCount++
+				}
+			}
 		}
 	}
 }
@@ -775,6 +811,10 @@ func claudeHeadlessReadTail(stdout string) HeadlessReading {
 // account's limit status; the result event ends the turn with its subtype,
 // is_error, usage, reported cost, and, for a failed API call, the HTTP status.
 func claudeHeadlessRead(stdout string) HeadlessReading {
+	return claudeHeadlessReadWith(stdout, 0)
+}
+
+func claudeHeadlessReadWith(stdout string, forkParentCtx int64) HeadlessReading {
 	type claudeTurnSlot struct {
 		usage   claudeAssistantUsage
 		costUSD *float64
@@ -1065,7 +1105,7 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 				u.UnpricedTurns = 1
 			}
 		}
-		applyTurnCacheTelemetry(&u, buildTurnSamples())
+		applyTurnCacheTelemetry(&u, buildTurnSamples(), (claudeHeadless{}).Spec().Accounting, forkParentCtx)
 		u.CostReported = u.UnpricedTurns == 0
 		u.Model = streamModel
 		u.Harness = "claude"
@@ -1090,7 +1130,7 @@ func claudeHeadlessRead(stdout string) HeadlessReading {
 				u.UnpricedTurns++
 			}
 		}
-		applyTurnCacheTelemetry(&u, buildTurnSamples())
+		applyTurnCacheTelemetry(&u, buildTurnSamples(), (claudeHeadless{}).Spec().Accounting, forkParentCtx)
 		u.TotalTokens = u.InputTokens + u.CacheWriteTokens + u.OutputTokens
 		u.CostReported = u.UnpricedTurns == 0
 		u.Model = streamModel
@@ -1251,6 +1291,10 @@ func codexHeadlessReadTail(stdout string) HeadlessReading {
 // events, byte-0 thread.init MCP/tool observations, thread.started model, and
 // structured rate-limit codes on turn.failed / error.
 func codexHeadlessRead(stdout string) HeadlessReading {
+	return codexHeadlessReadWith(stdout, 0)
+}
+
+func codexHeadlessReadWith(stdout string, forkParentCtx int64) HeadlessReading {
 	var r HeadlessReading
 	var u Usage
 	var streamModel string
@@ -1458,13 +1502,14 @@ func codexHeadlessRead(stdout string) HeadlessReading {
 		}
 	}
 	if hasUsage {
+		acc := (codexHeadless{}).Spec().Accounting
 		if len(perCallTurns) > 0 {
-			applyTurnCacheTelemetry(&u, perCallTurns)
+			applyTurnCacheTelemetry(&u, perCallTurns, acc, forkParentCtx)
 			r.PerCallTurnUsage = true
 			r.CumulativeCacheDrops = false
 			r.LastTurnAggregated = false
 		} else {
-			applyTurnCacheTelemetry(&u, turns)
+			applyTurnCacheTelemetry(&u, turns, acc, forkParentCtx)
 			r.LastTurnAggregated = u.LastTurnAggregated
 		}
 		u.TotalTokens = u.InputTokens + u.OutputTokens
@@ -1515,7 +1560,7 @@ type codexRolloutCall struct {
 	model    string
 }
 
-func codexEnrichUsage(env Env, sessionID string, r *HeadlessReading) {
+func codexEnrichUsage(env Env, sessionID string, forkParentCtx int64, r *HeadlessReading) {
 	if r == nil || r.PerCallTurnUsage || r.Usage.IsZero() || !validSessionID(sessionID) {
 		return
 	}
@@ -1632,9 +1677,11 @@ func codexEnrichUsage(env Env, sessionID string, r *HeadlessReading) {
 	}
 	// Reset drop counters before re-running applyTurnCacheTelemetry so any
 	// stdout-derived drops are never double-counted.
+	r.Usage.CacheComparedTurns = 0
 	r.Usage.CacheDropCount = 0
+	r.Usage.CacheDropToParentCount = 0
 	r.Usage.CacheDropLostTokens = 0
-	applyTurnCacheTelemetry(&r.Usage, calls)
+	applyTurnCacheTelemetry(&r.Usage, calls, (codexHeadless{}).Spec().Accounting, forkParentCtx)
 	r.LastTurnAggregated = false
 	r.PerCallTurnUsage = true
 	r.CumulativeCacheDrops = true

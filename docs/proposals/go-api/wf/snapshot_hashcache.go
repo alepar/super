@@ -8,10 +8,11 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // hashCache remembers the blob ids (fileIDs) of files a capture hashed, by
@@ -122,25 +123,13 @@ func (c *hashCache) save() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	tmp, err := os.CreateTemp(filepath.Dir(c.path), hashCacheName+".tmp-")
-	if err != nil {
+	var body bytes.Buffer
+	if err := writeHashCache(&body, c.used); err != nil {
 		return
 	}
-	var body bytes.Buffer
-	err = writeHashCache(&body, c.used)
-	if err == nil {
-		sum := sha256.Sum256(body.Bytes())
-		body.Write(sum[:])
-		_, err = tmp.Write(body.Bytes())
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(tmp.Name(), c.path)
-	}
-	if err != nil {
-		os.Remove(tmp.Name())
+	sum := sha256.Sum256(body.Bytes())
+	body.Write(sum[:])
+	if err := safefs.WriteFileAtomic(filepath.Dir(c.path), c.path, body.Bytes(), 0o600, 0o755, false); err != nil {
 		return
 	}
 	// What the next save writes is what is used from now on, so entries for
@@ -183,7 +172,7 @@ func writeHashCache(w io.Writer, m map[hashKey][]string) error {
 }
 
 func loadHashCache(path string) (map[hashKey][]string, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := safefs.ReadFileNoFollow(filepath.Dir(path), path)
 	if err != nil {
 		return nil, err
 	}

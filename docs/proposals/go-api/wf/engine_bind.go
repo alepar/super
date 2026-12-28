@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -15,6 +14,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 	"unsafe"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // ErrUnresolved marks a {name} placeholder with no value in scope; the step is
@@ -241,7 +242,7 @@ func (c *cycle) recordsDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return abs, os.MkdirAll(abs, 0o755)
+	return abs, safefs.MkdirAll(dir, abs, 0o755)
 }
 
 // unresolved is the ErrUnresolved for placeholder m (with its braces) in

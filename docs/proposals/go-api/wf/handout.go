@@ -1,13 +1,13 @@
 package wf
 
 import (
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // Coordinator is who called next: its harness, read from its own environment
@@ -184,7 +185,7 @@ func (c *cycle) handOutCycle(n int, co Coordinator) ([]Instruction, error) {
 			out = append(out, ins)
 		}
 	}
-	order := c.handOutOrder(append(c.expiredHandOuts(), c.pendingUnits()...))
+	order := c.filterOrderByForkConcurrency(c.handOutOrder(append(c.expiredHandOuts(), c.pendingUnits()...)))
 	if n >= 0 && n < len(order) {
 		order = order[:n]
 	}
@@ -218,7 +219,7 @@ func (c *cycle) handOutCycle(n int, co Coordinator) ([]Instruction, error) {
 			continue
 		}
 		if notStarted {
-			markNotStarted(&ins, prev)
+			markNotStarted(&ins, prev, c.trustedRoots()...)
 		}
 		out = append(out, ins)
 	}
@@ -513,6 +514,83 @@ func (c *cycle) handOutOrder(pending []*instance) []*instance {
 // lostReissue reports whether the instance's pending unit replaces a lost one.
 func lostReissue(in *instance) bool { return in.Unit != nil && in.Unit.Predecessor != "" }
 
+// forkShardingEligible reports whether in is a headless ForkFrom unit with a
+// positive ForkShardSize on a harness whose ephemeral forks share a sticky
+// cache key and support 1-turn bridge seeding.
+func (c *cycle) forkShardingEligible(in *instance) bool {
+	if c == nil || in == nil || c.effectiveForkShardSize(in) <= 0 {
+		return false
+	}
+	d := c.callerDispatch(in)
+	if d.Family == "" {
+		return false
+	}
+	fk := c.forks(string(d.Family))
+	if fk == nil || fk.Bridge() == nil {
+		return false
+	}
+	meta := fk.Meta()
+	return meta.SharedCacheKeyForks && (!d.Writable || meta.WritableFork)
+}
+
+// filterOrderByForkConcurrency withholds ready units whose fork parent already
+// has effectiveMaxConcurrentForks active children in flight, without consuming
+// coordinator slots for other ready units. When fork sharding is active on the
+// unit's target harness, per-upstream concurrency is bounded by the shard pool
+// ceiling (maxForkShards * minPos(cap, shardSize)).
+func (c *cycle) filterOrderByForkConcurrency(order []*instance) []*instance {
+	if len(order) == 0 {
+		return order
+	}
+	anyCap := false
+	for _, in := range order {
+		if c.effectiveMaxConcurrentForks(in) > 0 {
+			anyCap = true
+			break
+		}
+	}
+	if !anyCap {
+		return order
+	}
+	readySet := make(map[*instance]bool, len(order))
+	for _, in := range order {
+		readySet[in] = true
+	}
+	activeByParent := map[string]int{}
+	for _, id := range c.st.order {
+		other := c.st.insts[id]
+		if other == nil || other.Settled || readySet[other] || other.Unit == nil || !other.Unit.State.live() {
+			continue
+		}
+		if upUnit, ok := forkUpstreamUnitName(c.st, other); ok && upUnit != "" {
+			activeByParent[upUnit]++
+		}
+	}
+	filtered := make([]*instance, 0, len(order))
+	for _, in := range order {
+		cap := c.effectiveMaxConcurrentForks(in)
+		if cap <= 0 {
+			filtered = append(filtered, in)
+			continue
+		}
+		upUnit, ok := forkUpstreamUnitName(c.st, in)
+		if !ok || upUnit == "" {
+			filtered = append(filtered, in)
+			continue
+		}
+		limit := cap
+		if shardSize := c.effectiveForkShardSize(in); shardSize > 0 && c.forkShardingEligible(in) {
+			limit = maxForkShards * minPos(cap, shardSize)
+		}
+		if activeByParent[upUnit] >= limit {
+			continue
+		}
+		activeByParent[upUnit]++
+		filtered = append(filtered, in)
+	}
+	return filtered
+}
+
 // pendingUnits are the instances whose open agent instruction has no unit
 // handed out yet: a fresh one, a lost one back at pending, or a reissue after
 // the previous attempt's unit settled.
@@ -682,7 +760,6 @@ func (c *cycle) handOut(in *instance, inline bool) (Instruction, bool, error) {
 		return Instruction{}, false, err
 	}
 	claim := newClaimToken()
-	brief := c.brief(claim)
 	dispatch := c.callerDispatch(in)
 	target := c.offerTemplateTarget(in, dispatch)
 	modelClass := c.offerModelClass(in, dispatch)
@@ -690,6 +767,7 @@ func (c *cycle) handOut(in *instance, inline bool) (Instruction, bool, error) {
 		// Wave delivers the issued prompt and dispatch together.
 		dispatch, target, modelClass = in.Issued.Dispatch, in.Issued.TemplateTarget, in.Issued.ModelClass
 	}
+	brief := c.briefFor(cmp.Or(c.commandHarness, string(dispatch.Family), c.coordinatorDispatchHarness()), claim)
 	if c.gatewayRequired() && (inline || dispatch.Family == "") {
 		return Instruction{}, false, fmt.Errorf("%w: MCP gateway interception requires supervised headless agent launches (unit %s targets the coordinator's own harness; configure --headless <harness> or wf.OnFamily)", ErrRejected, name)
 	}
@@ -780,11 +858,11 @@ func (c *cycle) coordinatorAdapter() harness.Adapter {
 // the stderr file its earlier hand-out recorded (prev) and that file's last
 // lines. The pointer is read only for an adapter with StartLog; prev is empty
 // for any other, which recorded none.
-func markNotStarted(ins *Instruction, prev string) {
+func markNotStarted(ins *Instruction, prev string, roots ...string) {
 	ins.NotStarted = true
 	ins.PrevErrLog = prev
 	if prev != "" {
-		ins.PrevErrTail = errLogExcerpt(prev)
+		ins.PrevErrTail = errLogExcerpt(prev, roots...)
 	}
 }
 
@@ -963,11 +1041,15 @@ func (s *HandOutSpawn) applyDispatch(d DispatchHints) DispatchHints {
 // then the tool-directory instruction and the short rules for the run
 // (RulesForSpawnBrief). The child's work and rules come from that command.
 func (c *cycle) brief(claim string) string {
+	return c.briefFor(c.commandHarnessName(), claim)
+}
+
+func (c *cycle) briefFor(readerHarness, claim string) string {
 	unit := whatThisUnitRuns(c.proseWork()) + "\n"
 	if c.briefBare {
 		unit = ""
 	}
-	return briefText(c.verbLine("prompt", "--claim", claim)) + "\n" + unit + toolWorkdirAdvice(c.workspace()) + RulesForSpawnBrief + "\n"
+	return briefText(c.verbLine("prompt", "--claim", claim)) + "\n" + unit + toolWorkdirAdvice(readerHarness, c.workspace()) + RulesForSpawnBrief + "\n"
 }
 
 // useFileSubmission reports whether this unit's child must write its result to
@@ -1079,6 +1161,10 @@ func (c *cycle) finishLine(name, output, claim string, stdinSubmit bool) string 
 // to read with the harness's own file reader, which pages a large file
 // itself. No rule a child must obey is only in the body.
 func (c *cycle) childPage(name, output, workspace, body, claim string, stdinSubmit bool) string {
+	return c.childPageFor(c.commandHarnessName(), name, output, workspace, body, claim, stdinSubmit)
+}
+
+func (c *cycle) childPageFor(readerHarness, name, output, workspace, body, claim string, stdinSubmit bool) string {
 	l := func(verb string, args ...string) string {
 		if claim != "" {
 			args = append([]string{"--claim", claim}, args[1:]...)
@@ -1086,7 +1172,7 @@ func (c *cycle) childPage(name, output, workspace, body, claim string, stdinSubm
 		return c.verbLine(verb, args...)
 	}
 	var b strings.Builder
-	b.WriteString(toolWorkdirAdvice(c.workspace()))
+	b.WriteString(toolWorkdirAdvice(readerHarness, c.workspace()))
 	fmt.Fprintf(&b, "You are subagent %s of workflow run %s. Instructions:\n  %s\n", name, c.run, body)
 	b.WriteString("Read it all with your file reader first; where your task text disagrees, this page wins:\n")
 	if workspace != "" {
@@ -1130,11 +1216,12 @@ func (c *cycle) outputAt(name, rel string) (string, error) {
 	if c.e.opts.RunDir == nil || c.e.opts.RunDir(c.run) == "" {
 		return "", nil
 	}
-	p, err := filepath.Abs(filepath.Join(c.e.opts.RunDir(c.run), "out", rel))
+	runDir := c.e.opts.RunDir(c.run)
+	p, err := filepath.Abs(filepath.Join(runDir, "out", rel))
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if err := safefs.MkdirAll(runDir, filepath.Dir(p), 0o755); err != nil {
 		return "", err
 	}
 	return p, nil
@@ -1192,11 +1279,12 @@ func (c *cycle) legacyOutputPath(name string) (string, error) {
 			parts[i] = fmt.Sprintf("%%SHA256-%x", sha256.Sum256([]byte(part)))
 		}
 	}
-	p, err := filepath.Abs(filepath.Join(c.e.opts.RunDir(c.run), "out", filepath.Join(parts...)+".md"))
+	runDir := c.e.opts.RunDir(c.run)
+	p, err := filepath.Abs(filepath.Join(runDir, "out", filepath.Join(parts...)+".md"))
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if err := safefs.MkdirAll(runDir, filepath.Dir(p), 0o755); err != nil {
 		return "", err
 	}
 	return p, nil
@@ -1397,7 +1485,7 @@ func BriefCommand(brief string) (cmd string, ok bool) {
 	if first, rest, found := strings.Cut(brief, "\n"); found && first != "" && strings.HasPrefix("\n"+rest, briefCommandTail) {
 		return first, true
 	}
-	if strings.HasPrefix(brief, toolWorkdirAdviceHead) {
+	if strings.HasPrefix(brief, legacyToolWorkdirAdviceHead) {
 		_, rest, found := strings.Cut(brief, "\n"+briefHead)
 		if !found {
 			return "", false
@@ -1463,7 +1551,7 @@ func (c *cycle) relist(co Coordinator) ([]Instruction, error) {
 			}
 		}
 		if offered {
-			markNotStarted(&ins, prev)
+			markNotStarted(&ins, prev, c.trustedRoots()...)
 			out = append(out, ins)
 		}
 	}
@@ -1486,7 +1574,7 @@ func (c *cycle) sameOffer(in *instance) (Instruction, bool, error) {
 	if err != nil {
 		return Instruction{}, false, err
 	}
-	if cause := relistEvidence(u.errLogOf(claim)); cause != u.Unstarted {
+	if cause := relistEvidence(u.errLogOf(claim), c.trustedRoots()...); cause != u.Unstarted {
 		if err := c.emit(in, JournalDegraded, 0, DegradedData{Unit: u.Name, Kind: DegradedUnstarted, Cause: cause, Action: "offered again under the same claim"}); err != nil {
 			return Instruction{}, false, err
 		}
@@ -1496,9 +1584,10 @@ func (c *cycle) sameOffer(in *instance) (Instruction, bool, error) {
 	if u.PendingResume != nil {
 		resumeSession = u.PendingResume.Session
 	}
+	brief := c.briefFor(cmp.Or(c.commandHarness, string(dispatch.Family), u.ChildHarness, c.coordinatorDispatchHarness()), claim)
 	return Instruction{
 		Run: c.run, State: c.st.qualified(in), Kind: InstructionAgent, Attempt: in.Attempt,
-		Name: u.Name, Output: output, Class: c.st.qualified(in), Brief: c.brief(claim), Claim: claim, Child: in.ID,
+		Name: u.Name, Output: output, Class: c.st.qualified(in), Brief: brief, Claim: claim, Child: in.ID,
 		Dispatch: dispatch, Spawn: c.spawnCommand(claim, dispatch), ResumeSession: resumeSession, ErrLog: u.errLogOf(claim), GitAuthority: in.Issued.GitAuthority, Tools: c.instructionTools(in), Workspace: in.Issued.Workspace, Context: ContextFresh,
 		PreviousRefusal: previousRefusal(in),
 	}, true, nil
@@ -1517,10 +1606,10 @@ func (c *cycle) repeatOfferClaim(in *instance) string {
 // as its never-started note records it: that no child fetched, and the last
 // lines its spawn printed to errLog, when the harness records them and the
 // file holds any. Two waits with the same evidence journal one note.
-func relistEvidence(errLog string) string {
+func relistEvidence(errLog string, roots ...string) string {
 	cause := "never fetched by the end of a whole wait with nothing else for its coordinator"
 	if errLog != "" {
-		if tail := errLogExcerpt(errLog); len(tail) > 0 {
+		if tail := errLogExcerpt(errLog, roots...); len(tail) > 0 {
 			cause += "; its start printed: " + strings.Join(tail, " | ")
 		}
 	}
@@ -1574,7 +1663,8 @@ func (c *cycle) unitsThatFit(order []*instance, others []Instruction, co Coordin
 		if in.Unit != nil && in.Unit.PendingResume != nil {
 			resumeSession = in.Unit.PendingResume.Session
 		}
-		ins := Instruction{Kind: InstructionAgent, Name: c.offerName(in), Brief: c.brief(zero), Claim: zero, Dispatch: dispatch, Spawn: c.spawnCommand(zero, dispatch), ResumeSession: resumeSession, NotStarted: relist || c.passedOver(in, co), SameClaim: relist}
+		brief := c.briefFor(cmp.Or(c.commandHarness, string(dispatch.Family), c.coordinatorDispatchHarness()), zero)
+		ins := Instruction{Kind: InstructionAgent, Name: c.offerName(in), Brief: brief, Claim: zero, Dispatch: dispatch, Spawn: c.spawnCommand(zero, dispatch), ResumeSession: resumeSession, NotStarted: relist || c.passedOver(in, co), SameClaim: relist}
 		if startLogOf(a) != nil {
 			worst := c.childErrLog(strings.Repeat("0", 16))
 			ins.ErrLog = worst

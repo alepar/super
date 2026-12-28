@@ -26,8 +26,20 @@ const (
 	// MCPGatewayModeRequired fails closed when MCP gateway interception is unavailable.
 	MCPGatewayModeRequired = "required"
 
-	mcpGatewayPathPrefix = "/mcp/"
-	maxStoreNSBytes      = 128
+	// MCPGatewayLivePath is the loopback-only zero-secret gateway liveness route.
+	MCPGatewayLivePath = "/_live"
+
+	// MCPReceiptRedactionNone disables receipt redaction.
+	MCPReceiptRedactionNone = "none"
+	// MCPReceiptRedactionPrivate omits private resolver metadata, unavailable cause, and cache fields.
+	MCPReceiptRedactionPrivate = "private"
+	// MCPReceiptRedactionAll omits both private resolver metadata and argument/reply digests.
+	MCPReceiptRedactionAll = "all"
+
+	defaultLaunchConfigPrefix = "launch-"
+	maxLaunchPrefixBytes      = 64
+	mcpGatewayPathPrefix      = "/mcp/"
+	maxStoreNSBytes           = 128
 )
 
 var (
@@ -35,8 +47,12 @@ var (
 	ErrNotMCPGatewayToken = errors.New("want 32 lowercase hex characters")
 	// ErrNotMCPGatewayMode refuses a string outside off|auto|required.
 	ErrNotMCPGatewayMode = errors.New("want off, auto, or required")
+	// ErrNotMCPReceiptRedaction refuses a string outside none|private|all.
+	ErrNotMCPReceiptRedaction = errors.New("want none, private, or all")
 	// ErrNotMCPGatewayServerName refuses a server name unsafe for gateway URL path routing.
 	ErrNotMCPGatewayServerName = errors.New("invalid MCP gateway server name")
+	// ErrNotMCPGatewayLaunchConfigPrefix refuses a launch config filename prefix unsafe for single-directory placement.
+	ErrNotMCPGatewayLaunchConfigPrefix = errors.New("invalid MCP gateway launch config prefix")
 	// ErrNotMCPStoreNamespace refuses a store namespace unsafe for filesystem directory layout.
 	ErrNotMCPStoreNamespace = errors.New("invalid MCP store namespace")
 	// ErrNonLoopbackHost refuses an HTTP Host header that is not loopback or mismatches listenPort.
@@ -49,6 +65,12 @@ var mcpGatewayModeWords = []string{
 	MCPGatewayModeOff,
 	MCPGatewayModeAuto,
 	MCPGatewayModeRequired,
+}
+
+var mcpReceiptRedactionWords = []string{
+	MCPReceiptRedactionNone,
+	MCPReceiptRedactionPrivate,
+	MCPReceiptRedactionAll,
 }
 
 // MCPGatewayToken is the grammar of a 128-bit launch or admin hex token: ^[0-9a-f]{32}$.
@@ -110,6 +132,45 @@ func ParseMCPGatewayMode(s string) (string, error) {
 		return s, nil
 	default:
 		return "", fmt.Errorf("%w: got %q", ErrNotMCPGatewayMode, s)
+	}
+}
+
+// MCPReceiptRedaction is the closed vocabulary "none", "private", "all".
+type MCPReceiptRedaction struct{}
+
+var _ Enumerated = MCPReceiptRedaction{}
+
+func (MCPReceiptRedaction) Name() string { return "mcp-receipt-redaction" }
+func (MCPReceiptRedaction) Samples() []string {
+	return append([]string(nil), mcpReceiptRedactionWords...)
+}
+func (MCPReceiptRedaction) Values() []string {
+	return append([]string(nil), mcpReceiptRedactionWords...)
+}
+
+func (MCPReceiptRedaction) Check(s string) error {
+	_, _, err := ParseMCPReceiptRedaction(s)
+	return err
+}
+
+// CheckMCPReceiptRedaction validates that s is one of "none", "private", or "all".
+func CheckMCPReceiptRedaction(s string) error {
+	_, _, err := ParseMCPReceiptRedaction(s)
+	return err
+}
+
+// ParseMCPReceiptRedaction parses s ("none", "private", or "all") into boolean
+// redaction flags (omitPrivateMeta, omitDigests).
+func ParseMCPReceiptRedaction(s string) (omitPrivateMeta, omitDigests bool, err error) {
+	switch s {
+	case MCPReceiptRedactionNone:
+		return false, false, nil
+	case MCPReceiptRedactionPrivate:
+		return true, false, nil
+	case MCPReceiptRedactionAll:
+		return true, true, nil
+	default:
+		return false, false, fmt.Errorf("%w: got %q", ErrNotMCPReceiptRedaction, s)
 	}
 }
 
@@ -576,16 +637,73 @@ func IsSafeSinglePathSegment(s string) bool {
 	return true
 }
 
-// FormatMCPGatewayLaunchConfigFilename formats the per-launch MCP config filename
-// "launch-<launchID>.mcp.json".
+// MCPGatewayLaunchConfigPrefix is the grammar of a safe single-directory launch
+// config filename prefix: 1..64 bytes matching ^[A-Za-z0-9_][A-Za-z0-9._-]*$.
+type MCPGatewayLaunchConfigPrefix struct{}
+
+var _ Patterned = MCPGatewayLaunchConfigPrefix{}
+
+func (MCPGatewayLaunchConfigPrefix) Name() string { return "mcp-gateway-launch-config-prefix" }
+func (MCPGatewayLaunchConfigPrefix) Pattern() string {
+	return "^[A-Za-z0-9_][A-Za-z0-9._-]*$"
+}
+func (MCPGatewayLaunchConfigPrefix) Samples() []string {
+	return []string{"launch-", "mcp-", "cfg_", "client.v1-"}
+}
+
+func (MCPGatewayLaunchConfigPrefix) Check(s string) error {
+	return CheckMCPGatewayLaunchConfigPrefix(s)
+}
+
+// CheckMCPGatewayLaunchConfigPrefix validates a launch config filename prefix:
+// 1..64 bytes starting with [A-Za-z0-9_] followed by [A-Za-z0-9._-]*.
+func CheckMCPGatewayLaunchConfigPrefix(s string) error {
+	if s == "" {
+		return fmt.Errorf("%w: empty prefix", ErrNotMCPGatewayLaunchConfigPrefix)
+	}
+	if len(s) > maxLaunchPrefixBytes {
+		return fmt.Errorf("%w: %q exceeds %d bytes", ErrNotMCPGatewayLaunchConfigPrefix, s, maxLaunchPrefixBytes)
+	}
+	first := s[0]
+	if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9') || first == '_') {
+		return fmt.Errorf("%w: %q must start with [A-Za-z0-9_]", ErrNotMCPGatewayLaunchConfigPrefix, s)
+	}
+	for i := 1; i < len(s); i++ {
+		if !isGatewayServerNameByte(s[i]) {
+			return fmt.Errorf("%w: %q must contain only [A-Za-z0-9._-]", ErrNotMCPGatewayLaunchConfigPrefix, s)
+		}
+	}
+	return nil
+}
+
+// FormatMCPGatewayLaunchConfigFilename formats the default per-launch MCP config
+// filename "launch-<launchID>.mcp.json".
 func FormatMCPGatewayLaunchConfigFilename(launchID string) string {
-	return "launch-" + launchID + ".mcp.json"
+	return FormatMCPGatewayLaunchConfigFilenameWithPrefix(defaultLaunchConfigPrefix, launchID)
+}
+
+// FormatMCPGatewayLaunchConfigFilenameWithPrefix formats "<prefix><launchID>.mcp.json",
+// defaulting empty prefix to "launch-".
+func FormatMCPGatewayLaunchConfigFilenameWithPrefix(prefix, launchID string) string {
+	if prefix == "" {
+		prefix = defaultLaunchConfigPrefix
+	}
+	return prefix + launchID + ".mcp.json"
 }
 
 // ParseMCPGatewayLaunchConfigFilename parses "launch-<launchID>.mcp.json" where
 // launchID is a safe single path segment.
 func ParseMCPGatewayLaunchConfigFilename(name string) (launchID string, ok bool) {
-	rest, hasPrefix := strings.CutPrefix(name, "launch-")
+	return ParseMCPGatewayLaunchConfigFilenameWithPrefix(defaultLaunchConfigPrefix, name)
+}
+
+// ParseMCPGatewayLaunchConfigFilenameWithPrefix parses "<prefix><launchID>.mcp.json"
+// where launchID is a safe single path segment, defaulting empty prefix to "launch-".
+func ParseMCPGatewayLaunchConfigFilenameWithPrefix(prefix, name string) (launchID string, ok bool) {
+	if prefix == "" {
+		prefix = defaultLaunchConfigPrefix
+	}
+	rest, hasPrefix := strings.CutPrefix(name, prefix)
 	if !hasPrefix {
 		return "", false
 	}
@@ -769,9 +887,38 @@ func CanonicalMCPArgsDigest(raw json.RawMessage) (string, error) {
 	return CanonicalJSONDigest(trimmed)
 }
 
+// ParseCodexFeaturesList inspects `codex features list` tabular output and
+// reports whether "apps" and "plugins" are recognized non-removed feature keys
+// safe to disable via `-c features.<key>=false`.
+func ParseCodexFeaturesList(out []byte) (hasApps, hasPlugins bool) {
+	for _, rawLine := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(rawLine)
+		if len(fields) < 3 {
+			continue
+		}
+		last := fields[len(fields)-1]
+		if last != "true" && last != "false" {
+			continue
+		}
+		stage := strings.Join(fields[1:len(fields)-1], " ")
+		if stage == "removed" {
+			continue
+		}
+		switch fields[0] {
+		case "apps":
+			hasApps = true
+		case "plugins":
+			hasPlugins = true
+		}
+	}
+	return hasApps, hasPlugins
+}
+
 func init() {
 	Register[MCPGatewayToken]()
 	Register[MCPGatewayMode]()
+	Register[MCPReceiptRedaction]()
 	Register[MCPGatewayServerName]()
+	Register[MCPGatewayLaunchConfigPrefix]()
 	Register[MCPStoreNamespace]()
 }

@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // Replay runs a recorded run's journal against a definition, with no model
@@ -1003,10 +1005,8 @@ func (r *replay) writeArtifacts(alloc map[string]string, refs map[string]Artifac
 			r.report.Notes = append(r.report.Notes, fmt.Sprintf("artifact %s: the recorded file %s is gone; replayed empty", name, refs[name].Path))
 			body = nil
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(path, body, 0o644); err != nil {
+		root := safefs.AnchorRoot(path, r.newDir)
+		if err := safefs.WriteFileAtomic(root, path, body, 0o644, 0o755, false); err != nil {
 			return err
 		}
 	}
@@ -1022,8 +1022,8 @@ func (r *replay) fromSource(path string) bool {
 	if r.sourceDir == "" || err != nil || rel == ".." || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) {
 		return false
 	}
-	body, err := os.ReadFile(filepath.Join(r.sourceDir, rel))
-	if err != nil || os.MkdirAll(filepath.Dir(path), 0o755) != nil || os.WriteFile(path, body, 0o644) != nil {
+	body, err := safefs.ReadFileNoFollow(r.sourceDir, filepath.Join(r.sourceDir, rel))
+	if err != nil || safefs.WriteFileAtomic(r.newDir, path, body, 0o644, 0o755, false) != nil {
 		return false
 	}
 	r.report.Notes = append(r.report.Notes, fmt.Sprintf("prompt file %s: no effect writes it in a replay; read from the source run (its last content)", rel))

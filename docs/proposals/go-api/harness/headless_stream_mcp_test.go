@@ -155,3 +155,79 @@ func TestCodexStreamMCPCallsZeroArgsIsErrorStatusAndSpillFallback(t *testing.T) 
 		t.Errorf("MCPCalls[4] (anonymous paired call) = %+v", c)
 	}
 }
+
+func TestCodexExecStreamLargeInlineMCPPayloadsOver256KiB(t *testing.T) {
+	cx := harness.HeadlessFor("codex")
+
+	// Construct >256 KiB inline arguments and >256 KiB inline result JSON as emitted
+	// by the codex exec --json fallback (which writes full inline JSONL rather than
+	// app-server spill files).
+	largeArgBlob := strings.Repeat("A", 300*1024)
+	largeResBlob := strings.Repeat("R", 320*1024)
+
+	argsJSON, err := json.Marshal(map[string]any{
+		"blob": largeArgBlob,
+		"seq":  1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resJSON, err := json.Marshal(map[string]any{
+		"content": []map[string]any{
+			{"type": "text", "text": largeResBlob},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	itemCompleted, err := json.Marshal(map[string]any{
+		"type": "item.completed",
+		"item": map[string]any{
+			"id":        "c-large-inline",
+			"type":      "mcp_tool_call",
+			"server":    "my.server",
+			"tool":      "bulk_transfer",
+			"status":    "completed",
+			"arguments": json.RawMessage(argsJSON),
+			"result":    json.RawMessage(resJSON),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	streamPath := writeStreamLines(t, "codex-exec-large-inline.jsonl",
+		`{"type":"thread.started","thread_id":"019d-large"}`,
+		`{"type":"turn.started"}`,
+		string(itemCompleted),
+		`{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":50}}`,
+	)
+
+	wantArgsDigest, err := mcpgw.CanonicalMCPArgsDigest(argsJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantResDigest, err := mcpgw.CanonicalJSONDigest(resJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reading := cx.ReadStream(harness.StreamReadContext{}, streamPath)
+	if reading.End != harness.HeadlessEndTurn {
+		t.Fatalf("End = %q, want %q", reading.End, harness.HeadlessEndTurn)
+	}
+	if len(reading.MCPCalls) != 1 {
+		t.Fatalf("MCPCalls len = %d, want 1", len(reading.MCPCalls))
+	}
+	got := reading.MCPCalls[0]
+	if got.StreamCallID != "c-large-inline" || got.Server != "my.server" || got.Tool != "bulk_transfer" || got.Status != "completed" {
+		t.Fatalf("MCPCalls[0] identity/status = %+v", got)
+	}
+	if got.ArgsDigest != wantArgsDigest {
+		t.Errorf("ArgsDigest = %s, want %s (>256 KiB inline payload truncated?)", got.ArgsDigest, wantArgsDigest)
+	}
+	if got.ResultDigest != wantResDigest {
+		t.Errorf("ResultDigest = %s, want %s (>256 KiB inline payload truncated?)", got.ResultDigest, wantResDigest)
+	}
+}

@@ -115,8 +115,10 @@ automatically through `wf.Main` / `wf.MainWith` (`wf.LoadProfileCatalog`,
   `[profiles.<name>.workflows.<def>]` overrides, alongside `model_map`
   (`@<label>.harness`, `@<label>=<model>`, `@<label>.effort`, tier keys) and
   `[profiles.<name>.headless]` (including unsandboxed headless default
-  `sandbox = "off"` and per-role `[profiles.<name>.headless.roles.<role>]`
-  tables). Explicit CLI flags (`--param`,
+  `sandbox = "off"`, independent bridge-seed `seed_sandbox` (`"read-only"` or
+  `"inherit"`), child `tmp_dir` (`"/abs/path"` or `"inherit"`), per-parent fork
+  fan-out controls `max_concurrent_forks` and `fork_shard_size`, and per-role
+  `[profiles.<name>.headless.roles.<role>]` tables). Explicit CLI flags (`--param`,
   `--options`, `--model-map`, and `--headless-*` / `--subscription-only`) always
   win over profile defaults; `--no-profile` or `--profile none` disables
   profiles for a run, `resume --profile <name>` opts into a profile's
@@ -232,10 +234,11 @@ opens):
   `output_tokens`, `cache_read_tokens`, `cache_write_tokens`,
   `cache_write_5m_tokens`, `cache_write_1h_tokens`, `reasoning_tokens`,
   `total_tokens`, `first_turn_input_tokens`, `first_turn_cache_read_tokens`,
-  `first_turn_cache_write_tokens`, `cache_drop_count`,
-  `cache_drop_lost_tokens`, `fork_cache_status`, `fork_parent_context`,
+  `first_turn_cache_write_tokens`, `cache_compared_turns`, `cache_drop_count`,
+  `cache_drop_to_parent_count`, `cache_drop_lost_tokens`, `fork_cache_status`,
+  `fork_parent_context`, `fork_parent_session`, `fork_parent_unit`,
   `cost_usd`, `cost_reported`, `partial`, `usage_unavailable`, `outcome`,
-  `submission_refusals`, `launch_cause`, `ended_at`, and, for MCP gateway or
+  `submission_refusals`, `launch_cause`, `started_at`, `ended_at`, and, for MCP gateway or
   linked sub-runs, `launch_id`, `launch_ids`, `parent_link`, `tags`,
   `mcp_call_count`, `mcp_timeout_count`, and interval-unioned `mcp_wait_ms`
   (`wf.ComputeMCPWaitMS`, counting overlapping concurrent tool calls once on
@@ -252,13 +255,22 @@ opens):
   (`is_total = 0`) plus one deduped `TOTAL` row (`is_total = 1`) with
   `unit_count`, `unreported_cost_units`, `unknown_usage_units`, `partial_units`,
   token totals (including `cache_write_5m_tokens` and `cache_write_1h_tokens`),
-  `cache_drop_count`, `cache_drop_lost_tokens`, `cost_usd`, and
+  `cache_compared_turns`, `cache_drop_count`, `cache_drop_to_parent_count`,
+  `cache_drop_lost_tokens`, `cost_usd`, and
   `cost_reported`.
 
 Headless stream readers (`claude`, `codex`, `agy`) also capture turn-1 prompt-cache
 tokens (`FirstTurn*`), final turn context size (`LastTurnContextTokens`), and
-mid-session cache drops (`> 5,000` cached tokens lost between consecutive
-comparable per-call turns). For Codex headless launches, when the resolved
+provider-accurate mid-session prompt-cache resets (`CacheComparedTurns`,
+`CacheDropCount`, `CacheDropToParentCount`, and fresh-input-bounded
+`CacheDropLostTokens`, using each adapter's `StreamAccounting.ImplicitCacheWrite`,
+`CacheBlockTokens`, and `MinCacheableTokens`). `UsageReport.ByForkParent`
+(`[]wf.ForkParentUsage`) aggregates forked children per parent session with
+`ForkCount`, interval-sweep `PeakConcurrentForks`, compared turns, reset counts,
+parent-prefix fallback counts, and `ResetRate`; when any fork parent or the run
+total reaches at least `5%` resets across at least `10` compared turns,
+`CacheResetWarnings` (`[]wf.CacheResetWarning`) surfaces on both `UsageReport`
+and `RunStatus` (rendered by `wf.RenderUsage` and `wf.RenderStatus`). For Codex headless launches, when the resolved
 `codex` binary supports `codex app-server --stdio` and no `--headless-profile`
 is requested (`SUPER_WF_CODEX_TRANSPORT=auto`, the default; set
 `SUPER_WF_CODEX_TRANSPORT=exec` to opt out or `app-server` to require it),
@@ -318,24 +330,35 @@ child yields (`yield:<def>/<state>`) ordered by journal sequence number.
 `./super wf mcp-report [--run-id <id>] [--json]`, backed by
 `Engine.MCPTelemetry` and `wf.RenderMCPTelemetry`) derives a pure read-only
 two-state MCP delivery report correlating `<run-dir>/mcpgw/receipts.jsonl`
-inventory and call receipts against each headless launch's recorded stdout
-stream (`received`, `errored`, `timed_out` with `recoveredByCallId` when a
-later retry of the same `(server, tool, argsDigest)` succeeds within the
-launch, `missing_before_commit`, or `unobservable`, with `telemetryComplete:
-false` only when streams, launch metadata, or receipts are missing, unreadable,
-corrupt, or truncated).
+inventory, call, and post-write delivery receipts against each headless launch's
+recorded stdout stream (`received`, `errored`, `timed_out` with
+`recoveredByCallId` when a later retry of the same `(server, tool, argsDigest)`
+succeeds within the launch, `missing_before_commit`, or `unobservable`, with
+typed `ambiguousDuplicate` / `summary.ambiguousDuplicateCount` for duplicate
+calls that cannot be disambiguated 1:1 and `telemetryComplete: false` only when
+streams, launch metadata, or receipts are missing, unreadable, corrupt, or
+truncated). Whenever a run has MCP gateway calls (`Total.MCPCallCount > 0`),
+`workflow usage <run>` aggregates `MCPCallCount`, `MCPTimeoutCount` (counting
+both server timeouts and client-disconnect aborts), `MCPCancelCount`, and
+interval-unioned `MCPWaitMS` onto `LabelUsage` and conditionally renders
+`MCP CALLS`, `MCP TIMEOUTS`, and `MCP WAIT` columns in `wf.RenderUsage`.
 
 ### MCP gateway (`mcpgw`), dual hosting, and `wf.RunIsolated`
 
-The standalone `mcpgw` layer (`mcpgw`, `mcpgw/fsstore`, `cmd/mcpgw`; zero
-`wf`/`harness` imports and zero additional external `go.mod` dependencies)
-serves loopback-only MCP Streamable HTTP JSON-RPC 2.0 (`127.0.0.1` / `::1` /
-`localhost`, DNS-rebinding `Host`/`Origin` `403` guard, 128-bit constant-time
-token auth via `/mcp/{token}/{server}` or `Authorization: Bearer`, per-launch
-`Mcp-Session-Id` isolation, paginated `tools/list` inventory state machine, and
-fail-closed `tools/call` error masking). Workflows opt into engine gateway
-interception by setting `Registration.ResolverFactory` (and optional
-`Registration.RequireGateway`; `cmd/workflow` ships a ready-to-run
+The standalone `mcpgw` layer (`mcpgw`, `mcpgw/fsstore`, `mcpgw/storetest`,
+`cmd/mcpgw`; zero `wf`/`harness` imports and zero additional external `go.mod`
+dependencies) serves loopback-only MCP Streamable HTTP JSON-RPC 2.0
+(`127.0.0.1` / `::1` / `localhost`, DNS-rebinding `Host`/`Origin` `403` guard,
+128-bit constant-time token auth via `/mcp/{token}/{server}` or
+`Authorization: Bearer`, per-launch `Mcp-Session-Id` isolation, paginated
+`tools/list` inventory state machine with optional per-`Server.PageSize`,
+MCP 2025-06-18 wire fields (`Tool.Meta` -> `_meta`,
+`ContentBlock.{Annotations,Name,Title,Description,Size}` with empty text blocks
+always emitting `"text":""`, and `Reply.ResultMeta` -> result `_meta` kept
+separate from private receipt-only `Reply.Meta`), unconditional `IsSeed`
+`tools/call` denial, and fail-closed `tools/call` error masking). Workflows opt
+into engine gateway interception by setting `Registration.ResolverFactory` (and
+optional `Registration.RequireGateway`; `cmd/workflow` ships a ready-to-run
 `mcpgw-demo` registration):
 
 - **Standalone trial CLI (`cmd/mcpgw`):** Pass `--print-launch-json` to emit the
@@ -352,22 +375,132 @@ interception by setting `Registration.ResolverFactory` (and optional
   curl -s -H 'Content-Type: application/json' -H "Mcp-Session-Id: $SID" \
     -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"msg":"hello"}}}' "$URL"
   ```
-- **Scoped CLI flags:**
+- **Scoped CLI flags & `auto` vs `required` semantics:**
   - Owning run/driver verbs (`run`, `resume`, `drive`) accept
     `--mcp-gateway=off|auto|required` (default `auto`),
     `--mcp-gateway-binding <json|@file>` (canonicalized into the run's journaled
     binding digest; mismatched reopen returns `wf.ErrGatewayBindingChanged`),
-    and `--mcp-gateway-control <file>` (falling back to
-    `SUPER_WF_MCP_GATEWAY_CONTROL`).
+    `--mcp-gateway-control <file>` (falling back to
+    `SUPER_WF_MCP_GATEWAY_CONTROL`), `--mcp-gateway-receipts-dir <dir>`
+    (falling back to `SUPER_WF_MCP_GATEWAY_RECEIPTS_DIR`),
+    `--mcp-gateway-tool-timeout <d>`, and `--mcp-gateway-startup-timeout <d>`
+    (with defaults on `Registration.{GatewayToolTimeout,GatewayStartupTimeout,GatewayServerTimeoutMargin}`
+    and per-profile/per-harness overrides under `[profiles.<name>.headless]`
+    `mcp_tool_timeout`, `mcp_startup_timeout`, `mcp_tool_timeouts.<harness>`,
+    and `mcp_startup_timeouts.<harness>`). `run` additionally
+    accepts `--mcp-gateway-redact-binding` (`OmitBindingFromJournal`), which
+    omits plaintext `Binding` from `journal.jsonl` while recording
+    `BindingDigest` (reopening requires supplying the matching binding).
+  - `--mcp-gateway=auto` attaches when a `ResolverFactory` or
+    `--mcp-gateway-control` is available and otherwise runs without a gateway
+    (it does not fail closed when no gateway is configured). Pass
+    `--mcp-gateway=required` (or set `Registration.RequireGateway: true`) to
+    fail closed whenever no healthy gateway is present.
   - Attaching coordinator/operator verbs (`spawn`, `next`, `stop`) accept
     `--mcp-gateway-control <file>` only.
-  - Child settlement verbs (`prompt`, `validate`, `done`, `failed`) and
-    read-only inspection verbs (`status`, `usage`, `outputs`, `journal`,
-    `explain`, `lock`, `mcp-report`) take no `--mcp-gateway*` flags. `wf done`
-    enforces the pre-commit `InventoryVerified` gate offline from
-    `<run-dir>/mcpgw/receipts.jsonl`, and `wf resume` verifies the recorded
+  - Read-only reporting verbs `usage` and `mcp-report` accept
+    `--mcp-gateway-receipts-dir <dir>` (or `SUPER_WF_MCP_GATEWAY_RECEIPTS_DIR`)
+    when call receipts are stored outside `<state-dir>`.
+  - Child settlement verbs (`prompt`, `validate`, `done`, `failed`) take no
+    `--mcp-gateway*` flags. `wf done` verifies the committed `LaunchID`
+    `InventoryVerified` proof offline from
+    `<run-dir>/mcpgw/inventory/<launch-id>.json` (falling back to
+    `<run-dir>/mcpgw/receipts.jsonl` for legacy runs) without reading private
+    call receipts, and in `required` mode also probes the gateway's zero-secret
+    loopback liveness route (`GET /_live?launchId=<id>&instanceId=<iid>`) and
+    revocation marker so attempts crossing a gateway crash, restart, or
+    revocation fail closed (`LostCauseGatewayLost`; non-`required` runs mark
+    `gatewayLost: true` in `MCPTelemetry`). `wf resume` verifies the recorded
     binding digest offline when clearing a stop without requiring a live
     gateway unless `--mcp-gateway-control` is supplied.
+  - **Exact-byte `fsstore`, cross-process `flock` leases, and single-flight caching:**
+  `mcpgw/fsstore` stores exact payload bytes without HTML escaping or whitespace
+  mutation and verifies `StoreEntry.Digest` on both `Put` and `Lookup`/`LookupRaw`
+  (`mcpgw.ErrStoreDigestMismatch` on mismatch; configurable via
+  `fsstore.WithDigestFunc` with `fsstore.CanonicalJSONDigest` default,
+  `fsstore.RawSHA256Digest`, or `fsstore.OpaqueDigest`; custom `mcpgw.Store`
+  implementations can run `mcpgw/storetest.RunConformance`). `Store.Revoke`
+  writes a permanent tombstone so a revoked key cannot be silently resurrected by
+  a racing or stale writer; to replace an invalidated answer, bump to a new
+  versioned namespace (e.g. `snapshots-v2`) or include a generation tag in the
+  cache key. `fsstore.Store` also implements `mcpgw.LeaseStore` via
+  `AcquireLease` / `TryAcquireLease` (`flock`-backed `.lock` files with instant
+  OS kernel crash recovery and `os.SameFile`-fenced TTL expiry takeover).
+  `mcpgw.NewSingleFlightResolver(mcpgw.SingleFlightConfig{Store, LeaseStore, LeaseTTL, DetachCallerCancel, ...})`
+  coalesces concurrent identical expensive tool calls in-process (continuing
+  compute until all waiters cancel, or unconditionally when `DetachCallerCancel`
+  is true) and coordinates cross-process compute across shared `fsstore`
+  directories while tagging waiter/cache hits with `CacheHit: true`.
+- **Timeout attribution, commit-before-write delivery receipts, and Codex boundaries:**
+  - `CallReceipt.CancelSource` (`server_timeout`, `protocol_cancel`,
+    `client_disconnect`, `launch_revoked`, `server_shutdown`) and `CancelReason`
+    record the exact first cause of an aborted or timed-out `tools/call`. After
+    committing `CallReceipt` (preserving commit-before-write durability), the
+    gateway writes and flushes the HTTP JSON-RPC response and emits a separate
+    `DeliveryReceipt` (`ReceiptKindDelivery` / `Hooks.OnCallDelivered`) recording
+    `WriteOK`, `BytesWritten`, `WireSHA256`, and any socket write error.
+  - Mode A (`RunDriver`) automatically derives its embedded server `CallTimeout`
+    via `wf.ServerCallTimeoutWithMargin(clientTimeout, margin)` (subtracting
+    `clamp(clientTimeout/10, 2s, 15s)` by default) while passing the full
+    `clientTimeout` to headless harnesses so slow tool calls complete with a
+    structured server `CallStatusTimedOut` receipt and error reply before the
+    client severs its HTTP stream. Mode B `gateway serve` defaults `--call-timeout`
+    the same way from `Registration.GatewayToolTimeout`, and Mode B clients check
+    `GatewayHealth.CallTimeoutMS` against the client tool timeout (failing closed
+    with `ErrRejected` in `required` mode when `CallTimeoutMS >= clientTimeout`,
+    or recording a deduplicated `DegradedMCPTimeoutMargin` warning in `auto` mode).
+  - On Codex, launch-private `CODEX_HOME` overlays (`LaunchDir` set, used on all
+    MCP gateway launches) strip `mcp_servers`, `projects`, `apps`, and `plugins`
+    from `config.toml` (and profile configs), skip symlinking `plugins/`, set
+    `[features] apps = false, plugins = false`, and probe `codex features list`
+    before passing `-c features.apps=false` / `-c features.plugins=false`;
+    non-overlay `NoMCP` (`LaunchDir == ""`) disables `mcp_servers` via `-c` while
+    inheriting ambient `CODEX_HOME` apps/plugins. `codex app-server --stdio`
+    provides byte-0 `mcpServerStatus/list` init visibility and spills `>256 KiB`
+    MCP payloads to `<run-dir>/traces/mcp/`, whereas the `codex exec --json`
+    fallback emits full inline JSONL payloads hashed directly by `ReadStream`
+    without spill files.
+- **Shared JSON Schema validation (`mcpgw.ValidateJSONSchema` & `wf.JSONSchemaCheck`):**
+  `mcpgw.ValidateJSONSchema` (`form.ValidateJSONSchema`) validates JSON payloads
+  against Draft-07 / 2020-12 JSON Schema keywords (`type` with exact
+  `integer`/`number` semantics, `properties`, `required`, `additionalProperties`,
+  `items`, `enum`, `const`, numeric/string/array bounds, `pattern`,
+  `allOf`/`anyOf`/`oneOf`/`not`, and cycle-checked local `$ref`) with zero
+  external dependencies. Enable optional gateway boundary validation via
+  `mcpgw.WithValidateToolInputs(true)` (`CallStatusDenied` / JSON-RPC `-32602`)
+  and `mcpgw.WithValidateToolOutputs(true)` (`CallStatusResolverError`), and reuse
+  the exact same schemas on workflow agent submissions via
+  `wf.JSONSchemaCheck[O](name, schema, extract)` or
+  `wf.ToolOutputSchemaCheck[O](tool, extract)`.
+- **Privacy separation, receipt redaction, neutral naming, and OS confinement:**
+  - Setting `--receipts-dir <dir>` on `gateway serve` or
+    `--mcp-gateway-receipts-dir <dir>` / `ReceiptsDir` writes private call
+    receipts to `<dir>/<run-id>/receipts.jsonl` (`0700`/`0600`) completely
+    outside `<state-dir>` (preventing exposure via harness `--add-dir <state-dir>`),
+    while public inventory proofs at `<run-dir>/mcpgw/inventory/<launch-id>.json`
+    contain zero `CallReceipt`, `Reply.Meta`, `UnavailableCause`, `CacheHit`, or
+    `ArgsDigest` fields.
+  - `--redact-receipts=none|private|all` (`mcpgw.WithReceiptRedaction`) strips
+    private resolver metadata (`private`) and argument/reply digests (`all`)
+    before persisting `CallReceipt`s; `MCPTelemetry` correlates digest-redacted
+    receipts by `(server, tool)`.
+  - `MCPGatewayRunConfig`, `RunDriver`, and `IsolatedRunConfig` support custom
+    neutral `TokenEnvVar`, `LaunchConfigDir`, and `LaunchConfigPrefix` settings.
+    Codex launches automatically add `TokenEnvVar` and minted `WF_MCP_HDR_*`
+    header variables to `shell_environment_policy.exclude` so child shell tool
+    calls do not inherit the route bearer token; Claude Code's `Bash` tool
+    inherits Claude's process environment unless restricted by Claude settings or
+    hooks (passing the bearer credential via environment variable avoids writing
+    plaintext tokens into shared config files on disk).
+  - **OS boundary:** Moving `ReceiptsDir` outside `<state-dir>` unblocks OS
+    permission isolation — for example, running `gateway serve` under a separate
+    OS UID with a `0700` `--receipts-dir` and `--inventory-proof-mode 0640` (or
+    `0644`). When headless children run unconfined under the *same* OS UID
+    (`--dangerously-skip-permissions` / `danger-full-access`), filesystem
+    permissions alone cannot block same-UID reads; pair `ReceiptsDir` with
+    OS-level confinement (separate UID, container, or `SandboxReadOnly` /
+    `SandboxWorkspaceWrite`) when hard confidentiality against untrusted prompts
+    is required.
 - **Mode A (embedded in-process inside `wf.RunDriver` / `workflow drive`):**
   `RunDriver` hosts the loopback `mcpgw.Server` across `Step` calls (preserving
   the embedded listener across programmatic `DrivePaused` steps until
@@ -406,9 +539,14 @@ interception by setting `Registration.ResolverFactory` (and optional
   `*wf.Def` in an isolated `StateRoot` disjoint from `ParentStateRoot` and
   ambient `SUPER_WF_STATE_DIR`, scrubbing parent workflow/harness identity and
   `SUPER_WF_MCP_GATEWAY_CONTROL` env vars (no recursive gateway inheritance
-  unless `IsolatedRunConfig.ResolverFactory` is set), handling pauses via
-  `OnPause` (`wf.ErrIsolatedPaused` when nil), decoding terminal yields via
-  `wf.DecodeRunValue`, and recording `ParentLink` and `Tags` on `UsageReport`.
+  unless `IsolatedRunConfig.ResolverFactory` is set), applying optional
+  `IsolatedRunConfig.Budget` (`*wf.RunBudget`), resuming an existing or stopped
+  isolated run in-place via `ResumeRunID` + `ResumeStopped` (raising its run
+  budget when `Budget` is non-nil), handling pauses via `OnPause`
+  (`wf.ErrIsolatedPaused` when nil), decoding terminal yields via
+  `wf.DecodeRunValue`, and populating best-effort `Usage` (`ParentLink`, `Tags`,
+  token/cost and MCP metrics) on every exit path (completion, budget stop, pause,
+  cancellation, or driver error).
   When an isolated `Def` dispatches headless agent children (which invoke
   `cfg.Binary` / `os.Executable()` for `prompt`, `done`, or `failed`), that
   `Def` must be registered in the compiled binary's `wf.MainConfig.Defs` at the
@@ -858,15 +996,31 @@ resolution, and ordered `@<label>` routing deterministically in wave play or `Ca
 
 Per-role agent capability hints (`wf.Writable()`, `wf.Network()`, `wf.Shell()`,
 `wf.Browser()`), visit-scoped scratch notes (`wf.NotesFile(name)`), and
-trajectory forking (`wf.ForkFrom(upstream)`) are closed
-`DispatchOption`s on `Agent.Dispatch(...)` (`wf.ForkFrom` is also accepted on
+trajectory forking and fan-out controls (`wf.ForkFrom(upstream)`,
+`wf.MaxConcurrentForks(n)`, `wf.ForkShardSize(n)`) are closed
+`DispatchOption`s on `Agent.Dispatch(...)` (`wf.ForkFrom`,
+`wf.MaxConcurrentForks`, and `wf.ForkShardSize` are also accepted on
 `Map.Dispatch(...)` and `SpawnGraph.Dispatch(...)`, where child agent states
-inherit it unless overridden; `wf.NotesFile` allocates a deterministic path
+inherit them unless overridden, and `MaxConcurrentForks`/`ForkShardSize` require
+`n >= 1` plus an effective `ForkFrom` on the state or an enclosing spawner;
+run-level `HeadlessConfig.MaxConcurrentForks` / `ForkShardSize`,
+`--headless-max-concurrent-forks N`, `--headless-fork-shard-size N`, and
+`profiles.toml` `max_concurrent_forks` / `fork_shard_size` combine with state
+declarations by taking the strictest positive cap; `wf.NotesFile` allocates a deterministic path
 under `<RunDir>/scratch/notes/...` inside `StateDir` that persists across
 retries of the same visit, stays distinct across states and `SendBack` revisits,
 is never recorded in `SubmittedData.Artifacts`, and is surfaced in prompts and
 lost-attempt preambles alongside any allocated artifact paths); they flow
-through `Inspect`, `Render`, `Hash`, `Lint`, and `Instruction.Dispatch`. When a
+through `Inspect`, `Render`, `Hash`, `Lint`, and `Instruction.Dispatch`.
+`wf.MaxConcurrentForks(n)` holds excess ready children of the same fork parent
+in the hand-out queue without blocking other parents or unforked states; on
+harnesses whose ephemeral forks share a sticky cache key
+(`ForkMeta.SharedCacheKeyForks`, e.g. Codex), `wf.ForkShardSize(n)` has
+`SeedShared` automatically launch parallel 1-turn persisted shard bridges
+(`HeadlessSeedData.Shard`, capped at 16) of the completed upstream session and
+`SpawnWith` load-balance children across the parent + shard pool by fewest
+active launches (a zero-cost no-op on content-addressed harnesses such as
+Claude). When a
 single-shot headless child forks an exited upstream session on a compatible
 harness (Claude or Codex; same model and effort fork directly, and cross-model
 fan-outs of at least `DefaultForkMin` units run a 1-turn bridge fork first,
@@ -932,7 +1086,19 @@ resets back to harness default skills; `DisableSkills`, `AllowedTools`,
 policy surfaces on `Instruction.Tools`, and bridge seeds (`SeedShared`) plus
 cold-wave stagger group and match siblings by the target harness's prompt-prefix
 signature (`Headless.ToolPrefixKey` / `HeadlessSeedData.ToolSig`, excluding
-`MinMCPTools`) and effective seed sandbox (`HeadlessSeedData.Sandbox`). Each
+`MinMCPTools`) and effective seed sandbox (`HeadlessSeedData.Sandbox`, decoupled
+from working-child `HeadlessConfig.Sandbox` / `RoleSandbox` via
+`HeadlessConfig.SeedSandbox` / `--headless-seed-sandbox <read-only|inherit>` /
+`profiles.toml` `seed_sandbox` so operators can let Codex bridge seeds inherit
+ambient permission profiles without changing working-child sandboxes, or clamp
+bridge seeds to `read-only` while working children inherit). For headless child
+`TMPDIR` resolution (`HeadlessConfig.TmpDir` / `--headless-tmp-dir <abs-path|inherit>` /
+`profiles.toml` `tmp_dir`), `SpawnWith` defaults to `<state-dir>/tmp`,
+automatically allocates and supervises cleanup of a short `0o700` fallback temp
+directory (and adds it to `--add-dir` / `WritableRoots`) when a harness declares
+`HeadlessEnvSpec.TmpDirSocketReserve > 0` (Claude's 35-byte sandbox proxy
+sockets) and `<state-dir>/tmp` would exceed the OS `sockaddr_un.sun_path` limit,
+or leaves ambient `TMPDIR` untouched under `"inherit"`. Each
 built-in harness (`harness.Adapter` and `harness.Headless`, registered via
 `harness.Register(a)` with static `HeadlessSpec` covering `Env`,
 `Capabilities`, `Accounting`, `EffortLadder`, and `PromptDelivery`, closed

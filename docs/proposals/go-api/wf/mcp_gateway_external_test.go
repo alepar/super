@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1452,5 +1453,467 @@ func TestMCPGatewaySameModelDifferentEffortForkPrefixMismatchRejected(t *testing
 	})
 	if !sawPrefixSkip {
 		t.Fatal("expected DegradedForkSkipped naming MCP tool prefix mismatch for same-model different-effort ForkFrom")
+	}
+}
+
+func TestMCPGatewayStage2ReceiptsIsolationBindingRedactionAndNeutralNaming(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	wsDir := t.TempDir()
+	privateReceiptsDir := filepath.Join(t.TempDir(), "private-receipts")
+	neutralCfgDir := filepath.Join(t.TempDir(), "neutral-rpc-cfg")
+	resolver := newGWTestResolver()
+
+	var observedBindings []string
+	var bindMu sync.Mutex
+	wrappedFactory := mcpgw.ResolverFactory(func(ctx context.Context, ref mcpgw.RunRef) (mcpgw.Resolver, error) {
+		bindMu.Lock()
+		observedBindings = append(observedBindings, string(ref.Binding))
+		bindMu.Unlock()
+		return resolver.Factory().OpenRun(ctx, ref)
+	})
+
+	d := New("gw-stage2-privacy")
+	ag := NewAgent[gwAskA, gwAns](d)
+	end := NewTerminal[gwDone](d, Success)
+	stop := NewTerminal[gwStop](d, Stopped)
+	d.OnFailure(Blocked, stop)
+	ag.Spec(PromptText("call echo"), Retry[gwAskA](Const(3), ag.To(stop, "stop")))
+	ag.Dispatch(OnFamily(FamilyNamed("codex")), Model("gpt-5.2-codex"))
+	toEnd := ag.To(end, "done")
+	ag.Route(func(gwAns, Ctx) Edge[gwAskA] { return toEnd }, toEnd)
+
+	proc := newGWMockProc()
+	secretBinding := json.RawMessage(`{"secretToken":"do-not-write-to-journal"}`)
+
+	mkEngine := func(gwCfg *MCPGatewayRunConfig, receiptsDir string) *Engine {
+		return NewEngine(FileJournal(stateDir), NewAdapters(), EngineOptions{
+			Defs:            []*Def{d},
+			Workspace:       wsDir,
+			StateRoot:       stateDir,
+			RunDir:          func(id RunID) string { return filepath.Join(stateDir, "runs", string(id)) },
+			Harness:         "generic",
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
+				return HarnessCheckedData{Available: true}
+			},
+			MCPGatewayConfig:      gwCfg,
+			MCPGatewayReceiptsDir: receiptsDir,
+		}).(*Engine)
+	}
+
+	startCfg := &MCPGatewayRunConfig{
+		Required:               true,
+		Binding:                secretBinding,
+		OmitBindingFromJournal: true,
+		ReceiptsDir:            privateReceiptsDir,
+		InventoryProofMode:     0o640,
+		TokenEnvVar:            "NEUTRAL_RPC_TOKEN",
+		LaunchConfigDir:        neutralCfgDir,
+		LaunchConfigPrefix:     "rpc-",
+	}
+	runID, err := mkEngine(startCfg, privateReceiptsDir).Run(d, nil, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// 1. Journal (both folded records and raw run.db bytes) contains zero plaintext binding secret,
+	// while recording BindingOmitted + BindingDigest.
+	rawRecs, err := mkEngine(nil, "").readRecords(runID)
+	if err != nil {
+		t.Fatalf("readRecords: %v", err)
+	}
+	marshaledRecs, _ := json.Marshal(rawRecs)
+	if bytes.Contains(marshaledRecs, []byte("secretToken")) || bytes.Contains(marshaledRecs, []byte("do-not-write-to-journal")) {
+		t.Fatalf("plaintext binding leaked into journal records:\n%s", string(marshaledRecs))
+	}
+	if dbBytes, rerr := os.ReadFile(filepath.Join(stateDir, "runs", string(runID), "run.db")); rerr == nil {
+		if bytes.Contains(dbBytes, []byte("do-not-write-to-journal")) {
+			t.Fatal("plaintext binding leaked into run.db")
+		}
+	}
+	started := mkEngine(nil, "").peekRunStarted(runID)
+	if started == nil || started.MCPGateway == nil || !started.MCPGateway.BindingOmitted || len(started.MCPGateway.Binding) != 0 || started.MCPGateway.BindingDigest == "" {
+		t.Fatalf("unexpected RunStartedData.MCPGateway: %+v", started)
+	}
+
+	// 2. Reopening via RunDriver without matching binding fails closed with ErrGatewayBindingChanged;
+	// supplying wrong binding also fails closed.
+	drvMissing := &RunDriver{
+		Run:             runID,
+		Coordinator:     Coordinator{Program: true},
+		SingleShot:      true,
+		Out:             io.Discard,
+		ResolverFactory: wrappedFactory,
+		RequireGateway:  true,
+	}
+	if _, err := drvMissing.Step(mkEngine(nil, privateReceiptsDir)); !errors.Is(err, ErrGatewayBindingChanged) {
+		t.Fatalf("RunDriver.Step without omitted binding = %v, want ErrGatewayBindingChanged", err)
+	}
+	drvWrong := &RunDriver{
+		Run:             runID,
+		Coordinator:     Coordinator{Program: true},
+		SingleShot:      true,
+		Out:             io.Discard,
+		ResolverFactory: wrappedFactory,
+		RequireGateway:  true,
+		GatewayBinding:  json.RawMessage(`{"secretToken":"wrong"}`),
+	}
+	if _, err := drvWrong.Step(mkEngine(nil, privateReceiptsDir)); !errors.Is(err, ErrGatewayBindingChanged) {
+		t.Fatalf("RunDriver.Step with wrong binding = %v, want ErrGatewayBindingChanged", err)
+	}
+
+	// 3. Supplying the matching binding succeeds, forwards binding to ResolverFactory.OpenRun,
+	// writes neutral config <neutralCfgDir>/rpc-<launchID>.mcp.json, binds NEUTRAL_RPC_TOKEN,
+	// and adds Codex shell_environment_policy.exclude.
+	drv := &RunDriver{
+		Run:                       runID,
+		Coordinator:               Coordinator{Program: true},
+		Environ:                   []string{harness.CodexTransportVar + "=exec", "NEUTRAL_RPC_TOKEN=stale-ambient"},
+		SingleShot:                true,
+		Out:                       io.Discard,
+		ResolverFactory:           wrappedFactory,
+		RequireGateway:            true,
+		GatewayBinding:            secretBinding,
+		GatewayReceiptsDir:        privateReceiptsDir,
+		GatewayInventoryProofMode: 0o640,
+		GatewayTokenEnvVar:        "NEUTRAL_RPC_TOKEN",
+		GatewayLaunchConfigDir:    neutralCfgDir,
+		GatewayLaunchConfigPrefix: "rpc-",
+	}
+	t.Cleanup(func() { _ = drv.Close(context.Background(), mkEngine(nil, privateReceiptsDir)) })
+
+	st, err := drv.Step(mkEngine(nil, privateReceiptsDir))
+	if err != nil || st != DriveGoing {
+		t.Fatalf("RunDriver.Step with matching binding = (%v, %v), want DriveGoing", st, err)
+	}
+	bindMu.Lock()
+	gotBindings := slices.Clone(observedBindings)
+	bindMu.Unlock()
+	if len(gotBindings) == 0 || !strings.Contains(gotBindings[0], "do-not-write-to-journal") {
+		t.Fatalf("ResolverFactory.OpenRun did not receive restored binding: %v", gotBindings)
+	}
+
+	statusSnap, err := mkEngine(nil, "").Status(runID)
+	if err != nil || len(statusSnap.Units) != 1 {
+		t.Fatalf("Status = (%+v, %v)", statusSnap, err)
+	}
+	unit := statusSnap.Units[0]
+	var launchID string
+	_ = mkEngine(nil, "").withReadOnly(runID, func(c *cycle) error {
+		if _, u, ok := c.st.unitByName(unit.Name); ok && u.Headless != nil {
+			launchID = u.Headless.LaunchID
+		}
+		return nil
+	})
+	rec := proc.record(unit.Pid)
+	cfgPath := mcpGatewayLaunchConfigPathAt(neutralCfgDir, "rpc-", launchID)
+	if filepath.Dir(cfgPath) != filepath.Clean(neutralCfgDir) || !strings.HasPrefix(filepath.Base(cfgPath), "rpc-Lc") {
+		t.Fatalf("expected neutral launch config path under %s with prefix rpc-, got %q", neutralCfgDir, cfgPath)
+	}
+	joinedArgv := strings.Join(rec.argv, " ")
+	if !strings.Contains(joinedArgv, `shell_environment_policy.exclude=["NEUTRAL_RPC_TOKEN", "WF_MCP_HDR_ALPHA_0"]`) {
+		t.Fatalf("expected Codex shell_environment_policy.exclude for NEUTRAL_RPC_TOKEN, got:\n%s", joinedArgv)
+	}
+	tokVal := envValue(rec.env, "NEUTRAL_RPC_TOKEN")
+	if tokVal == "" || tokVal == "stale-ambient" {
+		t.Fatalf("expected fresh minted NEUTRAL_RPC_TOKEN in child env, got %q", tokVal)
+	}
+	if envValue(rec.env, MCPGatewayLaunchTokenVar) != "" {
+		t.Fatalf("unexpected default %s set alongside custom TokenEnvVar", MCPGatewayLaunchTokenVar)
+	}
+
+	// Perform MCP tools/list + tools/call using custom NEUTRAL_RPC_TOKEN env var.
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", cfgPath, err)
+	}
+	if !bytes.Contains(rawCfg, []byte("${NEUTRAL_RPC_TOKEN}")) || bytes.Contains(rawCfg, []byte(MCPGatewayLaunchTokenVar)) {
+		t.Fatalf("launch config did not use ${NEUTRAL_RPC_TOKEN}:\n%s", string(rawCfg))
+	}
+	var parsedDoc gatewayMCPConfigDoc
+	if err := json.Unmarshal(rawCfg, &parsedDoc); err != nil {
+		t.Fatalf("Unmarshal launch config: %v", err)
+	}
+	srvURL := parsedDoc.MCPServers["alpha"].URL
+	authHdr := "Bearer " + tokVal
+	client := &http.Client{Timeout: 5 * time.Second}
+	doAuthRPC := func(id int, method string, params any) {
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+		req, _ := http.NewRequest(http.MethodPost, srvURL, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", authHdr)
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			t.Fatalf("%s: %v", method, doErr)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			rawResp, _ := io.ReadAll(resp.Body)
+			t.Fatalf("%s HTTP %d: %s", method, resp.StatusCode, string(rawResp))
+		}
+	}
+	doAuthRPC(1, "tools/list", map[string]any{})
+	doAuthRPC(2, "tools/call", map[string]any{"name": "echo", "arguments": map[string]any{"text": "isolated-ok"}})
+
+	_ = os.MkdirAll(filepath.Dir(rec.stdoutPath), 0o755)
+	_ = os.WriteFile(rec.stdoutPath, []byte(strings.Join([]string{
+		`{"type":"thread.started","thread_id":"019b0000-0000-7000-8000-000000000999"}`,
+		`{"type":"item.completed","item":{"id":"call_1","type":"mcp_tool_call","server":"alpha","tool":"echo","arguments":{"text":"isolated-ok"},"result":{"content":[{"type":"text","text":"echo:{\"text\":\"isolated-ok\"}"}]},"error":null,"status":"completed"}}`,
+		`{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":5}}`,
+	}, "\n")+"\n"), 0o600)
+
+	// 4. Zero receipts.jsonl exists under stateDir; even with privateReceiptsDir chmod 0000,
+	// offline child Done succeeds via <runDir>/mcpgw/inventory/<launchID>.json + GET /_live!
+	inStateReceipts := filepath.Join(stateDir, "runs", string(runID), "mcpgw", "receipts.jsonl")
+	if _, err := os.Stat(inStateReceipts); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected zero receipts.jsonl inside stateDir, stat err = %v", err)
+	}
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(privateReceiptsDir, 0o000); err != nil {
+			t.Fatalf("Chmod 0000 privateReceiptsDir: %v", err)
+		}
+	}
+	doneRes, doneErr := mkEngine(nil, "").Done(runID, unit.Name, Submission{Output: json.RawMessage(`{"msg":"settled"}`)})
+	_ = os.Chmod(privateReceiptsDir, 0o700)
+	if doneErr != nil || doneRes.Class != Accepted {
+		t.Fatalf("offline child Done without receipts access = (%+v, %v), want Accepted", doneRes, doneErr)
+	}
+	proc.setState(unit.Pid, HeadlessExited)
+
+	stEnd, err := drv.Step(mkEngine(nil, privateReceiptsDir))
+	if err != nil || stEnd != DriveSucceeded {
+		t.Fatalf("final RunDriver.Step = (%v, %v), want DriveSucceeded", stEnd, err)
+	}
+	_ = drv.Close(context.Background(), mkEngine(nil, privateReceiptsDir))
+
+	// Neutral launch config file is cleaned up on exit!
+	if _, err := os.Stat(cfgPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected neutral launch config %s to be removed after settlement, stat err = %v", cfgPath, err)
+	}
+
+	// 5. Usage and MCPTelemetry locate privateReceiptsDir via MCPGatewayReceiptsDir.
+	telWithoutDir, err := mkEngine(nil, "").MCPTelemetry(runID)
+	if err != nil {
+		t.Fatalf("MCPTelemetry(no receipts dir): %v", err)
+	}
+	if telWithoutDir.TelemetryComplete {
+		t.Fatalf("expected TelemetryComplete=false without private receipts dir, got %+v", telWithoutDir)
+	}
+	telWithDir, err := mkEngine(nil, privateReceiptsDir).MCPTelemetry(runID)
+	if err != nil {
+		t.Fatalf("MCPTelemetry(with privateReceiptsDir): %v", err)
+	}
+	if !telWithDir.TelemetryComplete || telWithDir.Summary.TotalCalls != 1 || telWithDir.Calls[0].DeliveryState != DeliveryReceived {
+		t.Fatalf("MCPTelemetry(with privateReceiptsDir) = %+v, want TelemetryComplete=true with 1 received call", telWithDir)
+	}
+	usageRep, err := mkEngine(nil, privateReceiptsDir).Usage(runID)
+	if err != nil || len(usageRep.Units) != 1 || usageRep.Units[0].MCPCallCount != 1 {
+		t.Fatalf("Usage(with privateReceiptsDir) = (%+v, %v), want MCPCallCount=1", usageRep, err)
+	}
+}
+
+func TestMCPGatewayStage2DoneFailsClosedAcrossGatewayCrashRestartAndRevoke(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	stateDir := filepath.Join(t.TempDir(), "state")
+	wsDir := t.TempDir()
+	privateReceiptsDir := filepath.Join(t.TempDir(), "private-receipts")
+	resolver := newGWTestResolver()
+
+	d := New("gw-stage2-liveloss")
+	ag := NewAgent[gwAskA, gwAns](d)
+	end := NewTerminal[gwDone](d, Success)
+	stop := NewTerminal[gwStop](d, Stopped)
+	d.OnFailure(Blocked, stop)
+	ag.Spec(PromptText("call echo"), Retry[gwAskA](Const(3), ag.To(stop, "stop")))
+	ag.Dispatch(OnFamily(FamilyNamed("codex")), Model("gpt-5.2-codex"))
+	toEnd := ag.To(end, "done")
+	ag.Route(func(gwAns, Ctx) Edge[gwAskA] { return toEnd }, toEnd)
+
+	proc := newGWMockProc()
+	startDaemonAt := func(listenAddr string) (string, *mcpgw.ControlServer) {
+		adminTok, err := mintGatewayAdminToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cs, err := mcpgw.NewControlServer(mcpgw.ControlServerConfig{
+			AdminToken:      adminTok,
+			Factory:         resolver.Factory(),
+			ListenAddr:      listenAddr,
+			DefaultStateDir: stateDir,
+			ReceiptsDir:     privateReceiptsDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cs.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		ctrlPath := filepath.Join(t.TempDir(), "control.json")
+		if err := mcpgw.WriteControlFile(ctrlPath, mcpgw.ControlFile{
+			Endpoint:   "http://" + cs.Addr(),
+			AdminToken: adminTok,
+			DefName:    d.Name(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return ctrlPath, cs
+	}
+
+	mkEng := func(ctrlPath string, startRun bool) *Engine {
+		var gw GatewayClient
+		if ctrlPath != "" {
+			var err error
+			gw, err = newHTTPGatewayClientFromFile(ctrlPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		var gwCfg *MCPGatewayRunConfig
+		if startRun {
+			gwCfg = &MCPGatewayRunConfig{Required: true, ReceiptsDir: privateReceiptsDir}
+		}
+		return NewEngine(FileJournal(stateDir), NewAdapters(), EngineOptions{
+			Defs:            []*Def{d},
+			Workspace:       wsDir,
+			StateRoot:       stateDir,
+			RunDir:          func(id RunID) string { return filepath.Join(stateDir, "runs", string(id)) },
+			Harness:         "generic",
+			LostCap:         1, // LostCap=1 proves LostCauseGatewayLost on wf done is exempt from LostCap!
+			HeadlessProcess: proc,
+			HeadlessCheck: func(_, _ string, _ *HeadlessConfig, _ string) HarnessCheckedData {
+				return HarnessCheckedData{Available: true}
+			},
+			MCPGateway:            gw,
+			MCPGatewayConfig:      gwCfg,
+			MCPGatewayReceiptsDir: privateReceiptsDir,
+		}).(*Engine)
+	}
+
+	ctrl1, cs1 := startDaemonAt("127.0.0.1:0")
+	addr1 := cs1.Addr()
+	t.Cleanup(func() { _ = cs1.Close(context.Background()) })
+
+	runID, err := mkEng(ctrl1, true).Run(d, nil, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	co := Coordinator{Harness: "generic", Session: "coord-live", Program: true}
+
+	spawnAndVerifyInventory := func(ctrlPath string) (SpawnResult, string) {
+		ins, herr := mkEng(ctrlPath, false).HandOutAs(runID, 1, co)
+		if herr != nil || len(ins) != 1 || ins[0].Kind != InstructionAgent {
+			t.Fatalf("HandOutAs = (%+v, %v), want 1 InstructionAgent", ins, herr)
+		}
+		sp, serr := mkEng(ctrlPath, false).SpawnWith(runID, ins[0].Claim, co, []string{harness.CodexTransportVar + "=exec"}, SpawnOptions{SingleShot: true})
+		if serr != nil {
+			t.Fatalf("SpawnWith: %v", serr)
+		}
+		var lid string
+		_ = mkEng("", false).withReadOnly(runID, func(c *cycle) error {
+			if _, u, ok := c.st.unitByName(sp.Unit); ok && u.Headless != nil {
+				lid = u.Headless.LaunchID
+			}
+			return nil
+		})
+		rec := proc.record(sp.Pid)
+		cfgPath := mcpGatewayLaunchConfigPath(filepath.Join(stateDir, "runs", string(runID)), lid)
+		performMCPHandshakeAndCallWithEnv(t, cfgPath, rec.env, "alpha", "echo", map[string]string{"text": sp.Unit})
+		_ = os.MkdirAll(filepath.Dir(rec.stdoutPath), 0o755)
+		_ = os.WriteFile(rec.stdoutPath, []byte(`{"type":"thread.started","thread_id":"019b0000-0000-7000-8000-000000000777"}`+"\n"+`{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}`+"\n"), 0o600)
+		return sp, lid
+	}
+
+	// Case 1: Attempt 1 completes tools/list + tools/call, then gateway crashes (simulated unrevoked proof + closed listener)!
+	sp1, lid1 := spawnAndVerifyInventory(ctrl1)
+	runDir := filepath.Join(stateDir, "runs", string(runID))
+	invPath1, _ := mcpgw.InventoryProofPath(filepath.Join(runDir, "mcpgw", "inventory"), lid1)
+	unrevokedSnapshot1, err := os.ReadFile(invPath1)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", invPath1, err)
+	}
+	_ = cs1.Close(ctx)
+	// Restore unrevoked proof file to simulate SIGKILL crash where no revoke marker was written.
+	if err := os.WriteFile(invPath1, unrevokedSnapshot1, 0o600); err != nil {
+		t.Fatalf("restore unrevoked proof: %v", err)
+	}
+
+	if _, err := mkEng("", false).Done(runID, sp1.Unit, Submission{Output: json.RawMessage(`{"msg":"across-crash"}`)}); !errors.Is(err, ErrRejected) {
+		t.Fatalf("Done across crashed gateway = %v, want ErrRejected", err)
+	}
+	proc.setState(sp1.Pid, HeadlessExited)
+
+	// Case 2: Attempt 2 runs on daemon 2; daemon 2 crashes and daemon 3 restarts on the EXACT SAME host:port (new InstanceID)
+	// with unrevoked proof on disk -> offline Done refuses due to InstanceID mismatch on GET /_live!
+	ctrl2, cs2 := startDaemonAt("127.0.0.1:0")
+	addr2 := cs2.Addr()
+	t.Cleanup(func() { _ = cs2.Close(context.Background()) })
+
+	sp2, lid2 := spawnAndVerifyInventory(ctrl2)
+	invPath2, _ := mcpgw.InventoryProofPath(filepath.Join(runDir, "mcpgw", "inventory"), lid2)
+	unrevokedSnapshot2, err := os.ReadFile(invPath2)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", invPath2, err)
+	}
+	_ = cs2.Close(ctx)
+	if err := os.WriteFile(invPath2, unrevokedSnapshot2, 0o600); err != nil {
+		t.Fatalf("restore unrevoked proof 2: %v", err)
+	}
+
+	// Rebind daemon 3 on addr2 (falling back to addr1 or ephemeral only if OS port raced, though same port exercises exact InstanceID mismatch).
+	listenTarget := addr2
+	ctrl3, cs3 := func() (string, *mcpgw.ControlServer) {
+		adminTok, _ := mintGatewayAdminToken()
+		cs, cerr := mcpgw.NewControlServer(mcpgw.ControlServerConfig{
+			AdminToken:      adminTok,
+			Factory:         resolver.Factory(),
+			ListenAddr:      listenTarget,
+			DefaultStateDir: stateDir,
+			ReceiptsDir:     privateReceiptsDir,
+		})
+		if cerr == nil && cs.Start(ctx) == nil {
+			cp := filepath.Join(t.TempDir(), "control3.json")
+			_ = mcpgw.WriteControlFile(cp, mcpgw.ControlFile{Endpoint: "http://" + cs.Addr(), AdminToken: adminTok, DefName: d.Name()})
+			return cp, cs
+		}
+		_ = addr1
+		return startDaemonAt("127.0.0.1:0")
+	}()
+	t.Cleanup(func() { _ = cs3.Close(context.Background()) })
+
+	if _, err := mkEng("", false).Done(runID, sp2.Unit, Submission{Output: json.RawMessage(`{"msg":"across-restart"}`)}); !errors.Is(err, ErrRejected) {
+		t.Fatalf("Done across restarted gateway = %v, want ErrRejected", err)
+	}
+	proc.setState(sp2.Pid, HeadlessExited)
+
+	// Case 3: Attempt 3 runs on daemon 3; launch is explicitly revoked while daemon 3 stays healthy -> offline Done refuses!
+	sp3, lid3 := spawnAndVerifyInventory(ctrl3)
+	gw3, err := newHTTPGatewayClientFromFile(ctrl3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gw3.RevokeLaunch(withGatewayRunID(ctx, string(runID)), lid3, "manual revoke"); err != nil {
+		t.Fatalf("RevokeLaunch: %v", err)
+	}
+	if _, err := mkEng("", false).Done(runID, sp3.Unit, Submission{Output: json.RawMessage(`{"msg":"after-revoke"}`)}); !errors.Is(err, ErrRejected) {
+		t.Fatalf("Done after RevokeLaunch = %v, want ErrRejected", err)
+	}
+	proc.setState(sp3.Pid, HeadlessExited)
+
+	// Attempt 4 (still within LostCap=1 because all 3 prior losses were LostCauseGatewayLost!) succeeds cleanly on healthy daemon 3!
+	sp4, _ := spawnAndVerifyInventory(ctrl3)
+	doneRes, err := mkEng("", false).Done(runID, sp4.Unit, Submission{Output: json.RawMessage(`{"msg":"healthy-finish"}`)})
+	if err != nil || doneRes.Class != Accepted {
+		t.Fatalf("Done on healthy daemon 3 = (%+v, %v), want Accepted", doneRes, err)
+	}
+	proc.setState(sp4.Pid, HeadlessExited)
+
+	tel, err := mkEng("", false).MCPTelemetry(runID)
+	if err != nil {
+		t.Fatalf("MCPTelemetry: %v", err)
+	}
+	if !tel.GatewayLost {
+		t.Fatalf("expected MCPTelemetryReport.GatewayLost=true after mid-attempt gateway losses, got %+v", tel)
 	}
 }

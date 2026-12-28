@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/childenv"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
 
@@ -87,11 +88,25 @@ func pidNS() string {
 	return ns
 }
 
+func detachedAnchor(p string) string {
+	clean := filepath.Clean(p)
+	dir := filepath.Dir(clean)
+	if filepath.Base(dir) == "effects" {
+		if parent := filepath.Dir(dir); parent != dir && parent != "." {
+			return parent
+		}
+	}
+	return dir
+}
+
 // samePidNS reports whether the runner recorded at procPath shares this
 // process's PID namespace, so its pid means the same here. A record without
 // a namespace (a runner from before G2) is trusted, as before.
 func samePidNS(procPath string) bool {
-	b, err := os.ReadFile(procPath)
+	if procPath == "" {
+		return true
+	}
+	b, err := safefs.ReadFileNoFollow(detachedAnchor(procPath), procPath)
 	if err != nil {
 		return true
 	}
@@ -163,7 +178,7 @@ func spawnRunner(args []string, stdout, stderr io.Writer) int {
 }
 
 func runDetached(args []string, stderr io.Writer) int {
-	var result, dir, proc string
+	var root, result, dir, proc string
 	var argv []string
 	var beat time.Duration
 	for i := 0; i < len(args); i++ {
@@ -171,6 +186,9 @@ func runDetached(args []string, stderr io.Writer) int {
 		case args[i] == "--":
 			argv = args[i+1:]
 			i = len(args)
+		case args[i] == "--root" && i+1 < len(args):
+			i++
+			root = args[i]
 		case args[i] == "--result" && i+1 < len(args):
 			i++
 			result = args[i]
@@ -194,13 +212,46 @@ func runDetached(args []string, stderr io.Writer) int {
 		}
 	}
 	if result == "" || len(argv) == 0 {
-		fmt.Fprintf(stderr, "usage: %s --result <path> [--proc <path>] --dir <dir> -- argv...\n", DetachedVerb)
+		fmt.Fprintf(stderr, "usage: %s [--root <dir>] --result <path> [--proc <path>] --dir <dir> -- argv...\n", DetachedVerb)
 		return 2
 	}
-	if beat > 0 {
+	resAnchor := detachedAnchor(result)
+	if root != "" {
+		resAnchor = safefs.AnchorRoot(result, root)
+	}
+	resDir, resBase, resOpenErr := safefs.OpenParent(resAnchor, result, true, 0o755)
+	if resOpenErr == nil {
+		defer resDir.Close()
+	} else if errors.Is(resOpenErr, safefs.ErrUnsafePath) {
+		fmt.Fprintf(stderr, "%s: %v\n", DetachedVerb, resOpenErr)
+		return 2
+	}
+
+	var procDir *safefs.Dir
+	var procBase string
+	if proc != "" {
+		if resDir != nil && filepath.Dir(filepath.Clean(proc)) == filepath.Dir(filepath.Clean(result)) {
+			procDir = resDir
+			procBase = filepath.Base(proc)
+		} else {
+			procAnchor := detachedAnchor(proc)
+			if root != "" {
+				procAnchor = safefs.AnchorRoot(proc, root)
+			}
+			var err error
+			procDir, procBase, err = safefs.OpenParent(procAnchor, proc, true, 0o755)
+			if err != nil {
+				fmt.Fprintf(stderr, "%s: proc record: %v\n", DetachedVerb, err)
+				return 2
+			}
+			defer procDir.Close()
+		}
+	}
+
+	if beat > 0 && resDir != nil {
 		// The heartbeat starts before the proc record, so a launch with a
 		// record and no heartbeat file is a runner from before heartbeats.
-		stop := startHeartbeat(alivePath(result), stopPath(result), beat)
+		stop := startHeartbeat(resDir, resBase+".alive", resBase+".stop", beat)
 		defer stop()
 	}
 	if proc != "" {
@@ -210,34 +261,35 @@ func runDetached(args []string, stderr io.Writer) int {
 			_, _ = syscall.Setsid()
 		}
 		ticks, _, _ := procStat(os.Getpid())
-		if err := writeJSON(proc, procRecord{Pid: os.Getpid(), Pgid: syscall.Getpgrp(), StartTicks: ticks, PidNS: pidNS()}); err != nil {
+		if err := writeJSONDir(procDir, procBase, procRecord{Pid: os.Getpid(), Pgid: syscall.Getpgrp(), StartTicks: ticks, PidNS: pidNS()}); err != nil {
 			fmt.Fprintf(stderr, "%s: proc record: %v\n", DetachedVerb, err)
 			return 2
 		}
 	}
+	if resOpenErr != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", DetachedVerb, resOpenErr)
+		return 2
+	}
 	// The fence: a stop request already there when the record is written means
 	// the starter gave this launch up (see fenceLate). Record, then read.
-	if _, err := os.Stat(stopPath(result)); err == nil {
+	if ok, err := resDir.ExistsNoFollow(resBase + ".stop"); err == nil && ok {
 		fmt.Fprintf(stderr, "%s: stop request before the command started; not run\n", DetachedVerb)
 		return 0
 	}
-	res := runArgv(argv, dir, result+".out")
-	if err := writeJSON(result, res); err != nil {
+	res := runArgvIn(argv, dir, resDir, resBase+".out", result+".out")
+	if err := writeJSONDir(resDir, resBase, res); err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", DetachedVerb, err)
 		return 2
 	}
 	return 0
 }
 
-// startHeartbeat touches path now and every interval until stop is called;
-// stop removes it. The result file is written before stop, so a reader never
-// sees neither.
-func startHeartbeat(path, stopReq string, every time.Duration) (stop func()) {
+// startHeartbeat touches aliveBase in d now and every interval until stop is
+// called; stop removes it. The result file is written before stop, so a reader
+// never sees neither.
+func startHeartbeat(d *safefs.Dir, aliveBase, stopBase string, every time.Duration) (stop func()) {
 	touch := func() {
-		now := time.Now()
-		if err := os.Chtimes(path, now, now); err != nil {
-			_ = os.WriteFile(path, nil, 0o644)
-		}
+		_ = d.Touch(aliveBase, 0o644)
 	}
 	touch()
 	done := make(chan struct{})
@@ -251,8 +303,8 @@ func startHeartbeat(path, stopReq string, every time.Duration) (stop func()) {
 			case <-done:
 				return
 			case <-t.C:
-				if _, err := os.Stat(stopReq); err == nil {
-					stopOwnGroup(path)
+				if ok, err := d.ExistsNoFollow(stopBase); err == nil && ok {
+					stopOwnGroup(d, aliveBase)
 				}
 				touch()
 			}
@@ -261,7 +313,7 @@ func startHeartbeat(path, stopReq string, every time.Duration) (stop func()) {
 	return func() {
 		close(done)
 		<-finished
-		_ = os.Remove(path)
+		_ = d.Remove(aliveBase)
 	}
 }
 
@@ -272,11 +324,11 @@ func startHeartbeat(path, stopReq string, every time.Duration) (stop func()) {
 // SIGTERM. Just before the SIGKILL it removes its heartbeat, which tells the
 // waiting Terminate the group is going. The runner dies with its group and
 // writes no result file: the engine has already settled the effect.
-func stopOwnGroup(alive string) {
+func stopOwnGroup(d *safefs.Dir, aliveBase string) {
 	signal.Ignore(syscall.SIGTERM)
 	_ = syscall.Kill(0, syscall.SIGTERM)
 	time.Sleep(terminateGrace)
-	_ = os.Remove(alive)
+	_ = d.Remove(aliveBase)
 	_ = syscall.Kill(0, syscall.SIGKILL)
 }
 
@@ -297,14 +349,22 @@ func foreignAlive(result string) bool {
 // none (a runner from before heartbeats, or not started yet); fresh is true
 // when it was touched within staleBeats intervals.
 func heartbeat(result string) (present, fresh bool) {
-	fi, err := os.Stat(alivePath(result))
-	if err != nil {
+	if result == "" {
 		return false, false
 	}
-	return true, time.Since(fi.ModTime()) < staleBeats*heartbeatEvery
+	alive := alivePath(result)
+	_, modTime, ok, err := safefs.LstatRegular(detachedAnchor(result), alive)
+	if err != nil || !ok {
+		return false, false
+	}
+	return true, time.Since(modTime) < staleBeats*heartbeatEvery
 }
 
 func runArgv(argv []string, dir, fullPath string) wf.RunResult {
+	return runArgvIn(argv, dir, nil, "", fullPath)
+}
+
+func runArgvIn(argv []string, dir string, resDir *safefs.Dir, outBase, fullPath string) wf.RunResult {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = dir
@@ -320,7 +380,14 @@ func runArgv(argv []string, dir, fullPath string) wf.RunResult {
 	out, cutOut := wf.CutStream(res.Stdout)
 	errs, cutErr := wf.CutStream(res.Stderr)
 	if cutOut || cutErr {
-		if err := os.WriteFile(fullPath, wf.FullOutput(res.Stdout, res.Stderr), 0o644); err == nil {
+		full := wf.FullOutput(res.Stdout, res.Stderr)
+		var werr error
+		if resDir != nil && outBase != "" {
+			werr = resDir.WriteFileAtomic(outBase, full, 0o644, false)
+		} else {
+			werr = safefs.WriteFileAtomic(detachedAnchor(fullPath), fullPath, full, 0o644, 0o755, false)
+		}
+		if werr == nil {
 			res.Output = fullPath
 		}
 		res.Stdout, res.Stderr = out, errs
@@ -350,28 +417,15 @@ func writeJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	return safefs.WriteFileAtomic(detachedAnchor(path), path, b, 0o644, 0o755, true)
+}
+
+func writeJSONDir(d *safefs.Dir, base string, v any) error {
+	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(b)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(tmp, path)
-	}
-	if err != nil {
-		os.Remove(tmp)
-	}
-	return err
+	return d.WriteFileAtomic(base, b, 0o644, true)
 }
 
 // DetachedRunner returns the wf.EffectRunner that re-executes bin (the running
@@ -535,7 +589,7 @@ func (d detached) Start(r wf.DetachedRequest) (wf.DetachedProcess, error) {
 		return wf.DetachedProcess{}, errors.New("detached start needs a proc path and a log path")
 	}
 	for _, p := range []string{r.ProcPath, r.LogPath} {
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		if err := safefs.MkdirAll(detachedAnchor(p), filepath.Dir(p), 0o755); err != nil {
 			return wf.DetachedProcess{}, err
 		}
 	}
@@ -543,8 +597,12 @@ func (d detached) Start(r wf.DetachedRequest) (wf.DetachedProcess, error) {
 	// nor answer the earlier launch's stop request.
 	// A path whose parent is not a directory has nothing to remove: the
 	// runner's own write then fails and is logged, as before.
-	for _, p := range []string{r.ProcPath, stopPath(r.ResultPath)} {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+	if err := safefs.RemoveTree(detachedAnchor(r.ProcPath), r.ProcPath); err != nil {
+		return wf.DetachedProcess{}, err
+	}
+	if r.ResultPath != "" {
+		sp := stopPath(r.ResultPath)
+		if err := safefs.RemoveTree(detachedAnchor(r.ResultPath), sp); err != nil && (!errors.Is(err, syscall.ENOTDIR) || errors.Is(err, safefs.ErrUnsafePath)) {
 			return wf.DetachedProcess{}, err
 		}
 	}
@@ -552,7 +610,7 @@ func (d detached) Start(r wf.DetachedRequest) (wf.DetachedProcess, error) {
 	if err != nil {
 		return wf.DetachedProcess{}, err
 	}
-	log, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	log, err := safefs.OpenFileNoFollow(detachedAnchor(logPath), logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644, 0o755)
 	if err != nil {
 		return wf.DetachedProcess{}, err
 	}
@@ -567,8 +625,12 @@ func (d detached) Start(r wf.DetachedRequest) (wf.DetachedProcess, error) {
 			return wf.DetachedProcess{}, errors.New("detached start: wrapper returned empty argv")
 		}
 	}
-	args := []string{DetachedVerb, "--result", r.ResultPath, "--proc", r.ProcPath, "--dir", r.Dir,
-		"--heartbeat", heartbeatEvery.String()}
+	args := []string{DetachedVerb}
+	if r.ResultPath != "" {
+		args = append(args, "--root", detachedAnchor(r.ResultPath))
+	}
+	args = append(args, "--result", r.ResultPath, "--proc", r.ProcPath, "--dir", r.Dir,
+		"--heartbeat", heartbeatEvery.String())
 	args = append(append(args, "--"), argv...)
 	mode := r.Mode
 	if mode == "" {
@@ -676,11 +738,13 @@ func fenceLate(r wf.DetachedRequest, why error) (wf.DetachedProcess, error) {
 // first is the launch: the request is withdrawn for it, or its heartbeat would
 // stop it, and ok is true. Any runner after the fence exits before its command.
 func fence(r wf.DetachedRequest) (p wf.DetachedProcess, ok bool, err error) {
-	if err := os.WriteFile(stopPath(r.ResultPath), nil, 0o644); err != nil {
+	resAnchor := detachedAnchor(r.ResultPath)
+	sp := stopPath(r.ResultPath)
+	if err := safefs.ForceWriteFileAtomic(resAnchor, sp, nil, 0o644, 0o755, false); err != nil {
 		return wf.DetachedProcess{}, false, err
 	}
 	if p, ok, err := readProc(r.ProcPath); err == nil && ok {
-		_ = os.Remove(stopPath(r.ResultPath))
+		_ = safefs.RemoveTree(resAnchor, sp)
 		return p, true, nil
 	}
 	return wf.DetachedProcess{}, false, nil
@@ -790,8 +854,11 @@ func waitProc(path string, gone func() bool, timeout <-chan time.Time) (wf.Detac
 }
 
 func readProc(path string) (wf.DetachedProcess, bool, error) {
-	b, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
+	if path == "" {
+		return wf.DetachedProcess{}, false, nil
+	}
+	b, err := safefs.ReadFileNoFollow(detachedAnchor(path), path)
+	if errors.Is(err, os.ErrNotExist) && !errors.Is(err, safefs.ErrUnsafePath) {
 		return wf.DetachedProcess{}, false, nil
 	}
 	if err != nil {
@@ -810,7 +877,10 @@ func (detached) Launched(r wf.DetachedRequest) (wf.DetachedProcess, bool, error)
 
 // logTail is the last reasonTail bytes of the log at path ("" when unreadable).
 func logTail(path string) string {
-	b, err := os.ReadFile(path)
+	if path == "" {
+		return ""
+	}
+	b, err := safefs.ReadFileNoFollow(detachedAnchor(path), path)
 	if err != nil {
 		return ""
 	}
@@ -819,9 +889,12 @@ func logTail(path string) string {
 
 // readResult reads the result file: ok is false when it does not exist yet.
 func readResult(path string) (wf.RunResult, bool, error) {
-	b, err := os.ReadFile(path)
+	if path == "" {
+		return wf.RunResult{}, false, nil
+	}
+	b, err := safefs.ReadFileNoFollow(detachedAnchor(path), path)
 	switch {
-	case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+	case (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) && !errors.Is(err, safefs.ErrUnsafePath):
 		return wf.RunResult{}, false, nil
 	case err != nil:
 		return wf.RunResult{}, false, err
@@ -924,7 +997,7 @@ func (d detached) Terminate(p wf.DetachedProcess, r wf.DetachedRequest) error {
 		if r.ResultPath == "" {
 			return nil
 		}
-		if err := os.WriteFile(stopPath(r.ResultPath), nil, 0o644); err != nil {
+		if err := safefs.ForceWriteFileAtomic(detachedAnchor(r.ResultPath), stopPath(r.ResultPath), nil, 0o644, 0o755, false); err != nil {
 			return err
 		}
 		// Wait, as the same-namespace path does, until the runner has answered:

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 	_ "modernc.org/sqlite"
 )
 
@@ -32,6 +33,9 @@ import (
 const sqliteFile = "run.db"
 
 func sqliteURI(path string, readOnly, immutable bool) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
 	q := url.Values{}
 	q.Add("_pragma", "busy_timeout(5000)")
 	if readOnly {
@@ -70,14 +74,44 @@ func isNewerFormatErr(err error) bool {
 	return errors.Is(err, ErrNewerFormat)
 }
 
+func verifySQLiteRunDir(stateRoot, runDir string, create bool) error {
+	probe := filepath.Join(runDir, sqliteFile)
+	root := safefs.AnchorRoot(probe, stateRoot)
+	d, err := safefs.OpenDir(root, runDir, create, 0o755)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	for _, name := range []string{sqliteFile, sqliteFile + "-wal", sqliteFile + "-shm"} {
+		if err := d.CheckRegularOrAbsent(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func openSQLiteRun(path string, readOnly bool) (*sql.DB, error) {
-	return openSQLiteRunMode(path, readOnly, false)
+	return openSQLiteRunIn(filepath.Dir(filepath.Clean(path)), path, readOnly)
+}
+
+func openSQLiteRunIn(stateRoot, path string, readOnly bool) (*sql.DB, error) {
+	return openSQLiteRunModeIn(stateRoot, path, readOnly, false)
 }
 
 func openSQLiteRunMode(path string, readOnly, immutable bool) (*sql.DB, error) {
+	return openSQLiteRunModeIn(filepath.Dir(filepath.Clean(path)), path, readOnly, immutable)
+}
+
+func openSQLiteRunModeIn(stateRoot, path string, readOnly, immutable bool) (*sql.DB, error) {
+	if err := verifySQLiteRunDir(stateRoot, filepath.Dir(path), !readOnly); err != nil {
+		return nil, err
+	}
 	if readOnly {
-		if _, err := os.Stat(path); err != nil {
+		root := safefs.AnchorRoot(path, stateRoot)
+		if _, _, ok, err := safefs.LstatRegular(root, path); err != nil {
 			return nil, err
+		} else if !ok {
+			return nil, fs.ErrNotExist
 		}
 	}
 	db, err := sql.Open("sqlite", sqliteURI(path, readOnly, immutable))
@@ -99,8 +133,12 @@ func openSQLiteRunMode(path string, readOnly, immutable bool) (*sql.DB, error) {
 }
 
 func sqliteFileHeader(path string) ([100]byte, bool) {
+	return sqliteFileHeaderIn(filepath.Dir(filepath.Clean(path)), path)
+}
+
+func sqliteFileHeaderIn(stateRoot, path string) ([100]byte, bool) {
 	var hdr [100]byte
-	f, err := os.Open(path)
+	f, err := safefs.OpenFileNoFollow(safefs.AnchorRoot(path, stateRoot), path, os.O_RDONLY, 0, 0)
 	if err != nil {
 		return hdr, false
 	}
@@ -118,20 +156,31 @@ func sqliteFileHeader(path string) ([100]byte, bool) {
 // or SQLite's 100-byte header change counter), it retries with a WAL-aware
 // read-only open.
 func withSQLiteReadOnly(path string, fn func(*sql.DB) error) error {
-	fi1, err := os.Stat(path)
+	return withSQLiteReadOnlyIn(filepath.Dir(filepath.Clean(path)), path, fn)
+}
+
+func withSQLiteReadOnlyIn(stateRoot, path string, fn func(*sql.DB) error) error {
+	if err := verifySQLiteRunDir(stateRoot, filepath.Dir(path), false); err != nil {
+		return err
+	}
+	root := safefs.AnchorRoot(path, stateRoot)
+	size1, mod1, ok1, err := safefs.LstatRegular(root, path)
 	if err != nil {
 		return err
 	}
-	if _, walErr := os.Stat(path + "-wal"); errors.Is(walErr, fs.ErrNotExist) {
-		hdr1, hasHdr1 := sqliteFileHeader(path)
-		db, oerr := openSQLiteRunMode(path, true, true)
+	if !ok1 {
+		return fs.ErrNotExist
+	}
+	if walExists1, walErr := safefs.ExistsNoFollow(root, path+"-wal"); walErr == nil && !walExists1 {
+		hdr1, hasHdr1 := sqliteFileHeaderIn(stateRoot, path)
+		db, oerr := openSQLiteRunModeIn(stateRoot, path, true, true)
 		if oerr == nil {
 			qerr := sqliteWrapErr(fn(db))
 			_ = db.Close()
 			if qerr == nil {
-				if _, walErr2 := os.Stat(path + "-wal"); errors.Is(walErr2, fs.ErrNotExist) {
-					hdr2, hasHdr2 := sqliteFileHeader(path)
-					if fi2, statErr := os.Stat(path); statErr == nil && fi2.Size() == fi1.Size() && fi2.ModTime().Equal(fi1.ModTime()) && hasHdr1 && hasHdr2 && hdr1 == hdr2 {
+				if walExists2, walErr2 := safefs.ExistsNoFollow(root, path+"-wal"); walErr2 == nil && !walExists2 {
+					hdr2, hasHdr2 := sqliteFileHeaderIn(stateRoot, path)
+					if size2, mod2, ok2, statErr := safefs.LstatRegular(root, path); statErr == nil && ok2 && size2 == size1 && mod2.Equal(mod1) && hasHdr1 && hasHdr2 && hdr1 == hdr2 {
 						return nil
 					}
 				}
@@ -142,7 +191,7 @@ func withSQLiteReadOnly(path string, fn func(*sql.DB) error) error {
 			return oerr
 		}
 	}
-	db, err := openSQLiteRunMode(path, true, false)
+	db, err := openSQLiteRunModeIn(stateRoot, path, true, false)
 	if err != nil {
 		return err
 	}
@@ -219,14 +268,19 @@ CREATE TABLE IF NOT EXISTS usage_units (
 	first_turn_input_tokens INTEGER NOT NULL DEFAULT 0,
 	first_turn_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
 	first_turn_cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_compared_turns INTEGER NOT NULL DEFAULT 0,
 	cache_drop_count INTEGER NOT NULL DEFAULT 0,
+	cache_drop_to_parent_count INTEGER NOT NULL DEFAULT 0,
 	cache_drop_lost_tokens INTEGER NOT NULL DEFAULT 0,
 	fork_cache_status TEXT NOT NULL DEFAULT '',
 	fork_parent_context INTEGER NOT NULL DEFAULT 0,
+	fork_parent_session TEXT NOT NULL DEFAULT '',
+	fork_parent_unit TEXT NOT NULL DEFAULT '',
 	cost_usd REAL NOT NULL,
 	cost_reported INTEGER NOT NULL,
 	partial INTEGER NOT NULL DEFAULT 0,
 	usage_unavailable INTEGER NOT NULL DEFAULT 0,
+	started_at TEXT NOT NULL DEFAULT '',
 	ended_at TEXT NOT NULL,
 	PRIMARY KEY (run_id, unit_name)
 );
@@ -247,7 +301,9 @@ CREATE TABLE IF NOT EXISTS usage_by_label (
 	cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,
 	reasoning_tokens INTEGER NOT NULL,
 	total_tokens INTEGER NOT NULL,
+	cache_compared_turns INTEGER NOT NULL DEFAULT 0,
 	cache_drop_count INTEGER NOT NULL DEFAULT 0,
+	cache_drop_to_parent_count INTEGER NOT NULL DEFAULT 0,
 	cache_drop_lost_tokens INTEGER NOT NULL DEFAULT 0,
 	cost_usd REAL NOT NULL,
 	cost_reported INTEGER NOT NULL,
@@ -328,11 +384,16 @@ func sqliteUsageTablesHaveCurrentCols(q sqlQuerier) (bool, error) {
 		"first_turn_input_tokens",
 		"first_turn_cache_read_tokens",
 		"first_turn_cache_write_tokens",
+		"cache_compared_turns",
 		"cache_drop_count",
+		"cache_drop_to_parent_count",
 		"cache_drop_lost_tokens",
 		"fork_cache_status",
 		"fork_parent_context",
+		"fork_parent_session",
+		"fork_parent_unit",
 		"usage_unavailable",
+		"started_at",
 	})
 	if err != nil || !okUnits {
 		return false, err
@@ -340,7 +401,9 @@ func sqliteUsageTablesHaveCurrentCols(q sqlQuerier) (bool, error) {
 	return sqliteTableHasCols(q, "usage_by_label", []string{
 		"cache_write_5m_tokens",
 		"cache_write_1h_tokens",
+		"cache_compared_turns",
 		"cache_drop_count",
+		"cache_drop_to_parent_count",
 		"cache_drop_lost_tokens",
 		"unknown_usage_units",
 		"partial_units",
@@ -538,8 +601,12 @@ func sqliteMaxSeq(q sqlQuerier) (int64, error) {
 }
 
 func sqliteHasCommittedEvent(path string) bool {
+	return sqliteHasCommittedEventIn(filepath.Dir(filepath.Clean(path)), path)
+}
+
+func sqliteHasCommittedEventIn(stateRoot, path string) bool {
 	var has bool
-	err := withSQLiteReadOnly(path, func(db *sql.DB) error {
+	err := withSQLiteReadOnlyIn(stateRoot, path, func(db *sql.DB) error {
 		var one int
 		if err := db.QueryRow(`SELECT 1 FROM events WHERE seq = 1 LIMIT 1`).Scan(&one); err == nil {
 			has = true
@@ -774,9 +841,10 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 				input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
 				reasoning_tokens, total_tokens,
 				first_turn_input_tokens, first_turn_cache_read_tokens, first_turn_cache_write_tokens,
-				cache_drop_count, cache_drop_lost_tokens, fork_cache_status, fork_parent_context,
-				cost_usd, cost_reported, partial, usage_unavailable, ended_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				cache_compared_turns, cache_drop_count, cache_drop_to_parent_count, cache_drop_lost_tokens,
+				fork_cache_status, fork_parent_context, fork_parent_session, fork_parent_unit,
+				cost_usd, cost_reported, partial, usage_unavailable, started_at, ended_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(run_id, unit_name) DO UPDATE SET
 				ord = excluded.ord,
 				instance_id = excluded.instance_id,
@@ -801,14 +869,19 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 				first_turn_input_tokens = excluded.first_turn_input_tokens,
 				first_turn_cache_read_tokens = excluded.first_turn_cache_read_tokens,
 				first_turn_cache_write_tokens = excluded.first_turn_cache_write_tokens,
+				cache_compared_turns = excluded.cache_compared_turns,
 				cache_drop_count = excluded.cache_drop_count,
+				cache_drop_to_parent_count = excluded.cache_drop_to_parent_count,
 				cache_drop_lost_tokens = excluded.cache_drop_lost_tokens,
 				fork_cache_status = excluded.fork_cache_status,
 				fork_parent_context = excluded.fork_parent_context,
+				fork_parent_session = excluded.fork_parent_session,
+				fork_parent_unit = excluded.fork_parent_unit,
 				cost_usd = excluded.cost_usd,
 				cost_reported = excluded.cost_reported,
 				partial = excluded.partial,
 				usage_unavailable = excluded.usage_unavailable,
+				started_at = excluded.started_at,
 				ended_at = excluded.ended_at`)
 			if err != nil {
 				return err
@@ -827,9 +900,10 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 			row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens, row.CacheWrite5mTokens, row.CacheWrite1hTokens,
 			row.ReasoningTokens, row.TotalTokens,
 			row.FirstTurnInputTokens, row.FirstTurnCacheReadTokens, row.FirstTurnCacheWriteTokens,
-			row.CacheDropCount, row.CacheDropLostTokens, string(row.ForkCacheStatus), row.ForkParentContext,
+			row.CacheComparedTurns, row.CacheDropCount, row.CacheDropToParentCount, row.CacheDropLostTokens,
+			string(row.ForkCacheStatus), row.ForkParentContext, row.ForkParentSession, row.ForkParentUnit,
 			row.CostUSD,
-			sqliteBoolInt(row.CostReported), sqliteBoolInt(row.Partial), sqliteBoolInt(row.UsageUnavailable), row.EndedAt,
+			sqliteBoolInt(row.CostReported), sqliteBoolInt(row.Partial), sqliteBoolInt(row.UsageUnavailable), row.StartedAt, row.EndedAt,
 		); err != nil {
 			return err
 		}
@@ -847,9 +921,9 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 		run_id, label, is_total, ord, unit_count, unreported_cost_units,
 		unknown_usage_units, partial_units,
 		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
-		reasoning_tokens, total_tokens, cache_drop_count, cache_drop_lost_tokens,
+		reasoning_tokens, total_tokens, cache_compared_turns, cache_drop_count, cache_drop_to_parent_count, cache_drop_lost_tokens,
 		cost_usd, cost_reported
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -859,7 +933,7 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 			string(run), lu.Label, 0, ord, lu.UnitCount, lu.UnreportedCostUnits,
 			lu.UnknownUsageUnits, lu.PartialUnits,
 			lu.InputTokens, lu.OutputTokens, lu.CacheReadTokens, lu.CacheWriteTokens, lu.CacheWrite5mTokens, lu.CacheWrite1hTokens,
-			lu.ReasoningTokens, lu.TotalTokens, lu.CacheDropCount, lu.CacheDropLostTokens,
+			lu.ReasoningTokens, lu.TotalTokens, lu.CacheComparedTurns, lu.CacheDropCount, lu.CacheDropToParentCount, lu.CacheDropLostTokens,
 			lu.CostUSD, sqliteBoolInt(lu.CostReported),
 		); err != nil {
 			return err
@@ -871,7 +945,7 @@ func sqliteWriteUsageTables(tx *sql.Tx, run RunID, rep UsageReport, lastSeq int6
 			string(run), "TOTAL", 1, len(rep.ByLabel), tot.UnitCount, tot.UnreportedCostUnits,
 			tot.UnknownUsageUnits, tot.PartialUnits,
 			tot.InputTokens, tot.OutputTokens, tot.CacheReadTokens, tot.CacheWriteTokens, tot.CacheWrite5mTokens, tot.CacheWrite1hTokens,
-			tot.ReasoningTokens, tot.TotalTokens, tot.CacheDropCount, tot.CacheDropLostTokens,
+			tot.ReasoningTokens, tot.TotalTokens, tot.CacheComparedTurns, tot.CacheDropCount, tot.CacheDropToParentCount, tot.CacheDropLostTokens,
 			tot.CostUSD, sqliteBoolInt(tot.CostReported),
 		); err != nil {
 			return err
@@ -1272,7 +1346,7 @@ func (j *fileJournal) isSQLiteRun(run RunID) bool {
 	if validRunID(run) != nil {
 		return false
 	}
-	return runHasSQLite(j.runDir(run))
+	return runHasSQLiteIn(j.dir, j.runDir(run))
 }
 
 func (j *fileJournal) withSQLiteDB(run RunID, locked bool, fn func(db *sql.DB) error) error {
@@ -1284,7 +1358,7 @@ func (j *fileJournal) withSQLiteDB(run RunID, locked bool, fn func(db *sql.DB) e
 		if err != nil {
 			return err
 		}
-		if !runHasSQLite(j.runDir(run)) {
+		if !runHasSQLiteIn(j.dir, j.runDir(run)) {
 			return fmt.Errorf("%w: %s", ErrUnknownRun, run)
 		}
 		db, err := j.openLockedReadDB(run, l)
@@ -1294,7 +1368,7 @@ func (j *fileJournal) withSQLiteDB(run RunID, locked bool, fn func(db *sql.DB) e
 		return sqliteWrapErr(fn(db))
 	}
 	p := filepath.Join(j.runDir(run), sqliteFile)
-	err := withSQLiteReadOnly(p, fn)
+	err := withSQLiteReadOnlyIn(j.dir, p, fn)
 	if isNotExist(err) {
 		return fmt.Errorf("%w: %s", ErrUnknownRun, run)
 	}
@@ -1309,7 +1383,7 @@ func (j *fileJournal) withSQLiteWriteDB(run RunID, fn func(db *sql.DB) error) er
 	if err != nil {
 		return err
 	}
-	if !runHasSQLite(j.runDir(run)) {
+	if !runHasSQLiteIn(j.dir, j.runDir(run)) {
 		return fmt.Errorf("%w: %s", ErrUnknownRun, run)
 	}
 	db, err := j.openLockedDB(run, l)
@@ -1525,8 +1599,9 @@ func sqliteUsageUnitsMatch(q sqlQuerier, run RunID, want []UnitUsageRow) (bool, 
 		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
 		reasoning_tokens, total_tokens,
 		first_turn_input_tokens, first_turn_cache_read_tokens, first_turn_cache_write_tokens,
-		cache_drop_count, cache_drop_lost_tokens, fork_cache_status, fork_parent_context,
-		cost_usd, cost_reported, partial, usage_unavailable, ended_at
+		cache_compared_turns, cache_drop_count, cache_drop_to_parent_count, cache_drop_lost_tokens,
+		fork_cache_status, fork_parent_context, fork_parent_session, fork_parent_unit,
+		cost_usd, cost_reported, partial, usage_unavailable, started_at, ended_at
 		FROM usage_units WHERE run_id = ? ORDER BY ord ASC`, string(run))
 	if err != nil {
 		return false, err
@@ -1539,20 +1614,22 @@ func sqliteUsageUnitsMatch(q sqlQuerier, run RunID, want []UnitUsageRow) (bool, 
 		}
 		w := want[i]
 		var (
-			unitName, instID, state, h, model, effort, sessionID, outcome, launchCause, labelsJSON, forkStatus, endedAt string
-			inTok, outTok, crTok, cwTok, cw5mTok, cw1hTok, rTok, totTok                                                 int64
-			ftIn, ftCR, ftCW, dropLost, forkParentCtx                                                                   int64
-			attempt, subRefusals, dropCount                                                                             int
-			costUSD                                                                                                     float64
-			costRep, partial, usageUnavail                                                                              int
+			unitName, instID, state, h, model, effort, sessionID, outcome, launchCause, labelsJSON, forkStatus string
+			forkParentSession, forkParentUnit, startedAt, endedAt                                              string
+			inTok, outTok, crTok, cwTok, cw5mTok, cw1hTok, rTok, totTok                                        int64
+			ftIn, ftCR, ftCW, dropLost, forkParentCtx                                                          int64
+			attempt, subRefusals, comparedTurns, dropCount, dropToParent                                       int
+			costUSD                                                                                            float64
+			costRep, partial, usageUnavail                                                                     int
 		)
 		if err := rows.Scan(
 			&unitName, &instID, &state, &h, &model, &effort, &attempt, &sessionID, &outcome, &subRefusals, &launchCause, &labelsJSON,
 			&inTok, &outTok, &crTok, &cwTok, &cw5mTok, &cw1hTok,
 			&rTok, &totTok,
 			&ftIn, &ftCR, &ftCW,
-			&dropCount, &dropLost, &forkStatus, &forkParentCtx,
-			&costUSD, &costRep, &partial, &usageUnavail, &endedAt,
+			&comparedTurns, &dropCount, &dropToParent, &dropLost,
+			&forkStatus, &forkParentCtx, &forkParentSession, &forkParentUnit,
+			&costUSD, &costRep, &partial, &usageUnavail, &startedAt, &endedAt,
 		); err != nil {
 			return false, err
 		}
@@ -1574,11 +1651,13 @@ func sqliteUsageUnitsMatch(q sqlQuerier, run RunID, want []UnitUsageRow) (bool, 
 			cw5mTok != w.CacheWrite5mTokens || cw1hTok != w.CacheWrite1hTokens ||
 			rTok != w.ReasoningTokens || totTok != w.TotalTokens ||
 			ftIn != w.FirstTurnInputTokens || ftCR != w.FirstTurnCacheReadTokens || ftCW != w.FirstTurnCacheWriteTokens ||
-			dropCount != w.CacheDropCount || dropLost != w.CacheDropLostTokens ||
+			comparedTurns != w.CacheComparedTurns || dropCount != w.CacheDropCount ||
+			dropToParent != w.CacheDropToParentCount || dropLost != w.CacheDropLostTokens ||
 			forkStatus != string(w.ForkCacheStatus) || forkParentCtx != w.ForkParentContext ||
+			forkParentSession != w.ForkParentSession || forkParentUnit != w.ForkParentUnit ||
 			costUSD != w.CostUSD || costRep != sqliteBoolInt(w.CostReported) ||
 			partial != sqliteBoolInt(w.Partial) || usageUnavail != sqliteBoolInt(w.UsageUnavailable) ||
-			endedAt != w.EndedAt {
+			startedAt != w.StartedAt || endedAt != w.EndedAt {
 			return false, nil
 		}
 		i++
@@ -1687,13 +1766,18 @@ func (e *Engine) ensureSQLiteUsageMaterializedWith(run RunID, rep UsageReport, l
 
 // sqliteStamp returns a change stamp over run.db and its WAL file for Watch.
 func sqliteStamp(runDir string) string {
+	return sqliteStampIn(runDir, runDir)
+}
+
+func sqliteStampIn(stateRoot, runDir string) string {
 	var parts [2]string
 	for i, name := range []string{sqliteFile, sqliteFile + "-wal"} {
-		fi, err := os.Stat(filepath.Join(runDir, name))
-		if err != nil {
+		target := filepath.Join(runDir, name)
+		size, mod, ok, err := safefs.LstatRegular(safefs.AnchorRoot(target, stateRoot), target)
+		if err != nil || !ok {
 			parts[i] = "-"
 		} else {
-			parts[i] = strconv.FormatInt(fi.Size(), 10) + ":" + strconv.FormatInt(fi.ModTime().UnixNano(), 10)
+			parts[i] = strconv.FormatInt(size, 10) + ":" + strconv.FormatInt(mod.UnixNano(), 10)
 		}
 	}
 	return parts[0] + "|" + parts[1]
@@ -1702,22 +1786,33 @@ func sqliteStamp(runDir string) string {
 // runHasLegacyJSONL reports whether runDir holds a legacy journal.jsonl and no
 // run.db, so existing JSONL runs keep using the JSONL path.
 func runHasLegacyJSONL(runDir string) bool {
-	if _, err := os.Stat(filepath.Join(runDir, sqliteFile)); err == nil {
+	return runHasLegacyJSONLIn(runDir, runDir)
+}
+
+func runHasLegacyJSONLIn(stateRoot, runDir string) bool {
+	if runHasSQLiteIn(stateRoot, runDir) {
 		return false
 	}
-	_, err := os.Stat(filepath.Join(runDir, journalFile))
-	return err == nil
+	target := filepath.Join(runDir, journalFile)
+	exists, err := safefs.ExistsNoFollow(safefs.AnchorRoot(target, stateRoot), target)
+	return err == nil && exists
 }
 
-// runHasSQLite reports whether runDir holds a run.db file.
+// runHasSQLite reports whether runDir holds a run.db file (or entry).
 func runHasSQLite(runDir string) bool {
-	_, err := os.Stat(filepath.Join(runDir, sqliteFile))
-	return err == nil
+	return runHasSQLiteIn(runDir, runDir)
 }
 
-// isNotExist reports whether err is a missing run store error.
+func runHasSQLiteIn(stateRoot, runDir string) bool {
+	target := filepath.Join(runDir, sqliteFile)
+	exists, err := safefs.ExistsNoFollow(safefs.AnchorRoot(target, stateRoot), target)
+	return err == nil && exists
+}
+
+// isNotExist reports whether err is a missing run store error (and never an
+// unsafe symlink/non-regular path error).
 func isNotExist(err error) bool {
-	return errors.Is(err, fs.ErrNotExist)
+	return errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnsafePath)
 }
 
 func clipToSeq(recs []JournalRecord, maxSeq int64) []JournalRecord {

@@ -79,8 +79,10 @@ func TestCLIPrintsCommandsForTheCallingHarness(t *testing.T) {
 				return ""
 			}
 			code, _, boot := runProc(t, bin, e.ws, env, "run", "agent-cli", "--state-dir", state, "--run-id", run, "--paged-prompts")
-			if code != 0 || !strings.Contains(boot, "set the shell tool working-directory (workdir/cwd) to "+e.ws) {
-				t.Fatalf("run bootstrap: exit %d, %d bytes:\n%s", code, len(boot), boot)
+			wantWorkdirAdvice := unchained
+			hasWorkdirAdvice := strings.Contains(boot, "set the shell tool working-directory (workdir/cwd) to "+e.ws)
+			if code != 0 || hasWorkdirAdvice != wantWorkdirAdvice {
+				t.Fatalf("run bootstrap: exit %d, hasWorkdirAdvice=%v (want %v), %d bytes:\n%s", code, hasWorkdirAdvice, wantWorkdirAdvice, len(boot), boot)
 			}
 			next := check(boot, "next")
 			code, out, er := runProc(t, bin, other, env, "next", "--state-dir", state, "--run-id", run)

@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -490,10 +488,8 @@ func (c *cli) rewindUnchanged(e *Engine, stateDir string, run RunID, f *flags) i
 	}
 	if f.json {
 		if rep.Snapshot == nil {
-			if _, err := os.Stat(filepath.Join(stateDir, runIDFile)); err == nil {
-				if err := os.WriteFile(filepath.Join(stateDir, runIDFile), []byte(string(rep.Run)+"\n"), 0o644); err != nil {
-					return c.failf(exitInfra, "dev rewind: %v", err)
-				}
+			if err := updateRunIDFileIfPresent(stateDir, rep.Run); err != nil {
+				return c.failf(exitInfra, "dev rewind: %v", err)
 			}
 		}
 		return c.printJSON(rep)
@@ -510,10 +506,8 @@ func (c *cli) rewindUnchanged(e *Engine, stateDir string, run RunID, f *flags) i
 		c.reportInstalled(*rep.Snapshot)
 		return exitOK
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, runIDFile)); err == nil {
-		if err := os.WriteFile(filepath.Join(stateDir, runIDFile), []byte(string(rep.Run)+"\n"), 0o644); err != nil {
-			return c.failf(exitInfra, "dev rewind: %v", err)
-		}
+	if err := updateRunIDFileIfPresent(stateDir, rep.Run); err != nil {
+		return c.failf(exitInfra, "dev rewind: %v", err)
 	}
 	lines, err := e.commandLines(rep.Run)
 	if err != nil {

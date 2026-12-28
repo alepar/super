@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -298,11 +299,13 @@ func TestControlServerMultiRunMultiplexingFallbacksAndEviction(t *testing.T) {
 	}
 
 	recs1, ok1, trunc1, err1 := mcpgw.ReadReceiptLog(filepath.Join(run1Dir, "mcpgw", "receipts.jsonl"))
-	if err1 != nil || !ok1 || trunc1 || len(recs1) != 1 || recs1[0].Call == nil || recs1[0].Call.RunID != "r1" {
+	if err1 != nil || !ok1 || trunc1 || len(recs1) != 2 || recs1[0].Call == nil || recs1[0].Call.RunID != "r1" ||
+		recs1[1].Delivery == nil || recs1[1].Delivery.CallID != recs1[0].Call.CallID || !recs1[1].Delivery.WriteOK {
 		t.Fatalf("r1 receipt log = (%+v, ok=%v, trunc=%v, err=%v)", recs1, ok1, trunc1, err1)
 	}
 	recs2, ok2, trunc2, err2 := mcpgw.ReadReceiptLog(filepath.Join(defaultStateDir, "runs", "r2", "mcpgw", "receipts.jsonl"))
-	if err2 != nil || !ok2 || trunc2 || len(recs2) != 1 || recs2[0].Call == nil || recs2[0].Call.RunID != "r2" {
+	if err2 != nil || !ok2 || trunc2 || len(recs2) != 2 || recs2[0].Call == nil || recs2[0].Call.RunID != "r2" ||
+		recs2[1].Delivery == nil || recs2[1].Delivery.CallID != recs2[0].Call.CallID || !recs2[1].Delivery.WriteOK {
 		t.Fatalf("r2 per-run fallback receipt log = (%+v, ok=%v, trunc=%v, err=%v)", recs2, ok2, trunc2, err2)
 	}
 	if _, sharedExists, _, _ := mcpgw.ReadReceiptLog(filepath.Join(defaultStateDir, "mcpgw", "receipts.jsonl")); sharedExists {
@@ -507,7 +510,8 @@ func TestControlServerHookOrderSharedReceiptDrainStateDirIsolationAndFastClose(t
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "t1"},
 	})
 	recsIso, existedIso, _, errIso := mcpgw.ReadReceiptLog(filepath.Join(stateDir, "runs", "r-iso", "mcpgw", "receipts.jsonl"))
-	if errIso != nil || !existedIso || len(recsIso) != 1 || recsIso[0].Call == nil || recsIso[0].Call.RunID != "r-iso" {
+	if errIso != nil || !existedIso || len(recsIso) != 2 || recsIso[0].Call == nil || recsIso[0].Call.RunID != "r-iso" ||
+		recsIso[1].Delivery == nil || recsIso[1].Delivery.CallID != recsIso[0].Call.CallID || !recsIso[1].Delivery.WriteOK {
 		t.Fatalf("expected isolated r-iso receipt log, got (%+v, existed=%v, err=%v)", recsIso, existedIso, errIso)
 	}
 
@@ -555,7 +559,13 @@ func TestControlServerHookOrderSharedReceiptDrainStateDirIsolationAndFastClose(t
 	waitCh(closeRunDone, "closeRunDone")
 
 	recsDrain, existedDrain, truncDrain, errDrain := mcpgw.ReadReceiptLog(filepath.Join(stateDir, "runs", "r-drain", "mcpgw", "receipts.jsonl"))
-	if errDrain != nil || !existedDrain || truncDrain || len(recsDrain) != 2 {
+	var drainCalls int
+	for _, rec := range recsDrain {
+		if rec.Kind == mcpgw.ReceiptKindCall && rec.Call != nil {
+			drainCalls++
+		}
+	}
+	if errDrain != nil || !existedDrain || truncDrain || drainCalls != 2 {
 		t.Fatalf("concurrent CloseRun/OpenRun clobbered receipts (F5): recs=%+v existed=%v trunc=%v err=%v", recsDrain, existedDrain, truncDrain, errDrain)
 	}
 
@@ -583,7 +593,13 @@ func TestControlServerHookOrderSharedReceiptDrainStateDirIsolationAndFastClose(t
 	}
 	waitCh(shutCallDone, "shutCallDone")
 	recsShut, existedShut, truncShut, errShut := mcpgw.ReadReceiptLog(filepath.Join(stateDir, "runs", "r-shut", "mcpgw", "receipts.jsonl"))
-	if errShut != nil || !existedShut || truncShut || len(recsShut) != 1 || recsShut[0].Call == nil || recsShut[0].Call.Status != mcpgw.CallStatusCancelled {
+	var shutCalls []*mcpgw.CallReceipt
+	for _, rec := range recsShut {
+		if rec.Kind == mcpgw.ReceiptKindCall && rec.Call != nil {
+			shutCalls = append(shutCalls, rec.Call)
+		}
+	}
+	if errShut != nil || !existedShut || truncShut || len(shutCalls) != 1 || shutCalls[0].Status != mcpgw.CallStatusCancelled {
 		t.Fatalf("expected persisted CallStatusCancelled receipt on ControlServer.Close, got (%+v, err=%v)", recsShut, errShut)
 	}
 }
@@ -674,5 +690,213 @@ func TestControlServerCloseCancelsInProgressFactoryOpenRun(t *testing.T) {
 	case <-openReqDone:
 	case <-ctx.Done():
 		t.Fatalf("open-run HTTP handler did not return after ControlServer.Close")
+	}
+}
+
+func TestControlServerReceiptsDirInventoryProofsAndLiveProbe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stateDir := filepath.Join(t.TempDir(), "state")
+	privateReceiptsDir := filepath.Join(t.TempDir(), "private-receipts")
+	adminToken, err := mcpgw.MintToken()
+	if err != nil {
+		t.Fatalf("MintToken: %v", err)
+	}
+
+	schema := json.RawMessage(`{"type":"object"}`)
+	factory := mcpgw.ResolverFactory(func(_ context.Context, _ mcpgw.RunRef) (mcpgw.Resolver, error) {
+		return &stubResolver{
+			catalogFn: func(context.Context, mcpgw.LaunchMeta) ([]mcpgw.Server, error) {
+				return []mcpgw.Server{{
+					Name:  "alpha",
+					Tools: []mcpgw.Tool{{Name: "secret_tool", InputSchema: schema}},
+				}}, nil
+			},
+			resolveFn: func(_ context.Context, _ mcpgw.Call) (mcpgw.Reply, error) {
+				return mcpgw.Reply{
+					Content:      []mcpgw.ContentBlock{mcpgw.TextContent("ok")},
+					Completeness: mcpgw.CompletenessComplete,
+					Meta:         map[string]string{"privateAudit": "top-secret"},
+				}, nil
+			},
+		}, nil
+	})
+
+	cs, err := mcpgw.NewControlServer(mcpgw.ControlServerConfig{
+		AdminToken:         adminToken,
+		Factory:            factory,
+		ListenAddr:         "127.0.0.1:0",
+		DefaultStateDir:    stateDir,
+		ReceiptsDir:        privateReceiptsDir,
+		InventoryProofMode: 0o640,
+	})
+	if err != nil {
+		t.Fatalf("NewControlServer: %v", err)
+	}
+	if err := cs.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = cs.Close(context.Background()) })
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	base := "http://" + cs.Addr()
+
+	// Health returns InstanceID.
+	code, rawHealth := ctrlReq(t, client, http.MethodGet, base+"/_control/v1/health", adminToken, "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("health = %d %s", code, string(rawHealth))
+	}
+	var health mcpgw.GatewayHealth
+	if err := json.Unmarshal(rawHealth, &health); err != nil || health.InstanceID != cs.InstanceID() {
+		t.Fatalf("GatewayHealth = (%+v, %v), want InstanceID=%q", health, err, cs.InstanceID())
+	}
+
+	if code, raw := ctrlReq(t, client, http.MethodPost, base+"/_control/v1/open-run", adminToken, "", mcpgw.RunRef{RunID: "run-priv"}); code != http.StatusOK {
+		t.Fatalf("open-run = %d %s", code, string(raw))
+	}
+
+	// Preview catalog to derive committed LaunchID.
+	code, rawPrev := ctrlReq(t, client, http.MethodPost, base+"/_control/v1/preview-catalog", adminToken, "", map[string]any{
+		"runId": "run-priv",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("preview-catalog = %d %s", code, string(rawPrev))
+	}
+	var prev struct {
+		CatalogDigest string   `json:"catalogDigest"`
+		Servers       []string `json:"servers"`
+	}
+	_ = json.Unmarshal(rawPrev, &prev)
+	launchID, seed, err := mcpgw.MintCommittedLaunch(prev.CatalogDigest, prev.Servers)
+	if err != nil {
+		t.Fatalf("MintCommittedLaunch: %v", err)
+	}
+
+	code, rawReg := ctrlReq(t, client, http.MethodPost, base+"/_control/v1/register-launch", adminToken, "", map[string]any{
+		"runId": "run-priv",
+		"meta": mcpgw.LaunchMeta{
+			LaunchID:  launchID,
+			RunID:     "run-priv",
+			ProofSeed: seed,
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("register-launch = %d %s", code, string(rawReg))
+	}
+	var reg mcpgw.LaunchRegistration
+	if err := json.Unmarshal(rawReg, &reg); err != nil {
+		t.Fatalf("unmarshal reg: %v", err)
+	}
+	if reg.InstanceID != cs.InstanceID() || reg.LiveAddr != cs.Addr() {
+		t.Fatalf("reg live fields = (%q, %q), want (%q, %q)", reg.InstanceID, reg.LiveAddr, cs.InstanceID(), cs.Addr())
+	}
+
+	// Unauthenticated loopback /_live succeeds while active.
+	code, rawLive := ctrlReq(t, client, http.MethodGet, fmt.Sprintf("%s/_live?launchId=%s&instanceId=%s", base, launchID, reg.InstanceID), "", "", nil)
+	var liveResp mcpgw.LiveProbeResponse
+	_ = json.Unmarshal(rawLive, &liveResp)
+	if code != http.StatusOK || !liveResp.Live || liveResp.InstanceID != cs.InstanceID() {
+		t.Fatalf("/_live active = (%d, %+v)", code, liveResp)
+	}
+
+	// Exercise tools/list and tools/call.
+	ctrlReq(t, client, http.MethodPost, reg.ServerURLs["alpha"], "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+	})
+	ctrlReq(t, client, http.MethodPost, reg.ServerURLs["alpha"], "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": "secret_tool"},
+	})
+
+	// Zero receipts.jsonl inside stateDir!
+	inStateReceipt := filepath.Join(stateDir, "runs", "run-priv", "mcpgw", "receipts.jsonl")
+	if _, err := os.Stat(inStateReceipt); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no receipts.jsonl in stateDir, stat err = %v", err)
+	}
+
+	// Public inventory proof exists inside <runDir>/mcpgw/inventory/<launchID>.json with zero private data.
+	runDir := filepath.Join(stateDir, "runs", "run-priv")
+	invDir := filepath.Join(runDir, "mcpgw", "inventory")
+	doc, found, err := mcpgw.ReadLaunchInventoryProof(runDir, invDir, launchID)
+	if err != nil || !found || doc.Revoked {
+		t.Fatalf("ReadLaunchInventoryProof = (%+v, found=%v, err=%v)", doc, found, err)
+	}
+	if !mcpgw.VerifyCommittedInventoryProofs(launchID, prev.CatalogDigest, prev.Servers, map[string]string{
+		"alpha": doc.Servers["alpha"].InventoryProof,
+	}) {
+		t.Fatal("VerifyCommittedInventoryProofs returned false")
+	}
+	proofPath, _ := mcpgw.InventoryProofPath(invDir, launchID)
+	rawProofBytes, err := os.ReadFile(proofPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", proofPath, err)
+	}
+	if bytes.Contains(rawProofBytes, []byte("top-secret")) || bytes.Contains(rawProofBytes, []byte("privateAudit")) {
+		t.Fatalf("inventory proof leaked private call metadata: %s", string(rawProofBytes))
+	}
+
+	// Revoke launch -> /_live reports false, proof doc marks Revoked, and private receipts.jsonl has inventory + call + launch_event.
+	if code, raw := ctrlReq(t, client, http.MethodPost, base+"/_control/v1/revoke-launch", adminToken, "", map[string]any{
+		"runId":    "run-priv",
+		"launchId": launchID,
+		"reason":   "operator revoke",
+	}); code != http.StatusOK {
+		t.Fatalf("revoke-launch = %d %s", code, string(raw))
+	}
+	code, rawLiveAfter := ctrlReq(t, client, http.MethodGet, fmt.Sprintf("%s/_live?launchId=%s&instanceId=%s", base, launchID, reg.InstanceID), "", "", nil)
+	var liveAfter mcpgw.LiveProbeResponse
+	_ = json.Unmarshal(rawLiveAfter, &liveAfter)
+	if code != http.StatusOK || liveAfter.Live {
+		t.Fatalf("/_live after revoke = (%d, %+v), want live=false", code, liveAfter)
+	}
+
+	docAfter, found, err := mcpgw.ReadLaunchInventoryProof(runDir, invDir, launchID)
+	if err != nil || !found || !docAfter.Revoked || docAfter.RevokeReason != "operator revoke" {
+		t.Fatalf("ReadLaunchInventoryProof after revoke = (%+v, found=%v, err=%v)", docAfter, found, err)
+	}
+
+	privReceiptPath := filepath.Join(privateReceiptsDir, "run-priv", "receipts.jsonl")
+	recs, existed, trunc, err := mcpgw.ReadReceiptLogAnchored(privateReceiptsDir, privReceiptPath)
+	if err != nil || !existed || trunc || len(recs) != 4 {
+		t.Fatalf("private receipts.jsonl = (%+v, existed=%v, trunc=%v, err=%v), want 4 records", recs, existed, trunc, err)
+	}
+	if recs[1].Kind != mcpgw.ReceiptKindCall || recs[1].Call.Meta["privateAudit"] != "top-secret" {
+		t.Fatalf("private CallReceipt missing Meta: %+v", recs[1])
+	}
+	if recs[2].Kind != mcpgw.ReceiptKindDelivery || recs[2].Delivery == nil || recs[2].Delivery.CallID != recs[1].Call.CallID || !recs[2].Delivery.WriteOK {
+		t.Fatalf("private DeliveryReceipt = %+v", recs[2])
+	}
+	if recs[3].Kind != mcpgw.ReceiptKindLaunchEvent || recs[3].LaunchEvent.Reason != "operator revoke" {
+		t.Fatalf("private LaunchEventReceipt = %+v", recs[3])
+	}
+
+	// Symlinked <stateDir>/runs/<runID> never writes inventory proofs outside stateDir (with private ReceiptsDir)
+	// and is rejected immediately on open-run when using legacy <runDir>/mcpgw/receipts.jsonl.
+	outsideTarget := t.TempDir()
+	symRun := filepath.Join(stateDir, "runs", "run-sym-ctrl")
+	if err := os.Symlink(outsideTarget, symRun); err != nil {
+		t.Fatal(err)
+	}
+	if code, raw := ctrlReq(t, client, http.MethodPost, base+"/_control/v1/open-run", adminToken, "", mcpgw.RunRef{
+		RunID:    "run-sym-ctrl",
+		StateDir: stateDir,
+		RunDir:   symRun,
+	}); code != http.StatusOK {
+		t.Fatalf("open-run (private receipts): %d %s", code, string(raw))
+	}
+	_, rawSymReg := ctrlReq(t, client, http.MethodPost, base+"/_control/v1/register-launch", adminToken, "", map[string]any{
+		"runId": "run-sym-ctrl",
+		"meta":  map[string]any{"runId": "run-sym-ctrl", "launchId": "L-sym-ctrl"},
+	})
+	var symReg mcpgw.LaunchRegistration
+	_ = json.Unmarshal(rawSymReg, &symReg)
+	doRPC(t, client, http.MethodPost, symReg.ServerURLs["alpha"], nil, "", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+	})
+	ctrlReq(t, client, http.MethodPost, base+"/_control/v1/revoke-launch", adminToken, "", map[string]any{
+		"runId": "run-sym-ctrl", "launchId": "L-sym-ctrl", "reason": "test",
+	})
+	if entries, _ := os.ReadDir(outsideTarget); len(entries) != 0 {
+		t.Fatalf("symlinked runDir wrote inventory proof into outside target: %v", entries)
 	}
 }

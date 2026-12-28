@@ -16,6 +16,8 @@ var (
 	ErrCatalogInvalid = errors.New("mcpgw: invalid tool catalog")
 	// ErrStoreConflict indicates a non-matching digest already exists under the store key.
 	ErrStoreConflict = errors.New("mcpgw: store digest conflict")
+	// ErrStoreDigestMismatch indicates a store entry's digest does not match its payload bytes.
+	ErrStoreDigestMismatch = errors.New("mcpgw: store digest mismatch")
 	// ErrStoreInvalidKey indicates an invalid store namespace or key.
 	ErrStoreInvalidKey = errors.New("mcpgw: invalid store namespace or key")
 	// ErrNonLoopbackAddr indicates a non-loopback listen address was configured.

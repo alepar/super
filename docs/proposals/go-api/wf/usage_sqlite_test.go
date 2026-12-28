@@ -5549,7 +5549,7 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 		t.Fatalf("pre-drain vs post-drain Usage mismatch:\npre:  %+v\npost: %+v", repPreDrain, repPostDrain)
 	}
 	rendered := RenderUsage(repPostDrain)
-	if !strings.Contains(rendered, "Warning: 1 mid-session cache drop(s) across 1 unit(s) (7,000 cached tokens lost)\n") ||
+	if !strings.Contains(rendered, "Mid-session cache resets: 1/1 requests (100.0%, 6,200 fresh tokens re-read) across 1 unit(s)\n") ||
 		!strings.Contains(rendered, "Fork cache parity: 0/1 hit on turn 1\n") ||
 		!strings.Contains(rendered, "Warning: fork cache miss on s2#1 (claude") ||
 		strings.Contains(rendered, "disabled further forking") {
@@ -5571,7 +5571,7 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 			Scan(&ftIn, &ftCW, &dropCnt, &dropLost); err != nil {
 			t.Fatal(err)
 		}
-		if ftIn != 200 || ftCW != 10000 || dropCnt != 1 || dropLost != 7000 {
+		if ftIn != 200 || ftCW != 10000 || dropCnt != 1 || dropLost != 6200 {
 			t.Fatalf("s1#1 usage_units = (%d, %d, %d, %d)", ftIn, ftCW, dropCnt, dropLost)
 		}
 
@@ -5591,8 +5591,8 @@ func TestUsageSQLiteTurnCacheDropsForkParityAndV3SchemaUpgrade(t *testing.T) {
 			Scan(&totDrops, &totLost); err != nil {
 			t.Fatal(err)
 		}
-		if totDrops != 1 || totLost != 7000 {
-			t.Fatalf("TOTAL usage_by_label drops = (%d, %d), want (1, 7000)", totDrops, totLost)
+		if totDrops != 1 || totLost != 6200 {
+			t.Fatalf("TOTAL usage_by_label drops = (%d, %d), want (1, 6200)", totDrops, totLost)
 		}
 	}
 	checkSQLiteV4Cols()
@@ -6073,7 +6073,7 @@ func TestUsageSQLitePartialAndUnavailableColumnsAndV5SelfHealUpgrade(t *testing.
 	if err := dbCheck.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&gotCacheVer); err != nil {
 		t.Fatal(err)
 	}
-	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 16 {
-		t.Fatalf("cache_schema_version = %d, want %d (16)", gotCacheVer, sqliteCacheVersion)
+	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 19 {
+		t.Fatalf("cache_schema_version = %d, want %d (19)", gotCacheVer, sqliteCacheVersion)
 	}
 }

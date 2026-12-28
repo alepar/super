@@ -166,6 +166,12 @@ type DispatchHints struct {
 	// ForkFrom names the upstream agent state whose session trajectory this
 	// state's units fork when run as single-shot headless children.
 	ForkFrom string `json:"forkFrom,omitempty"`
+	// MaxConcurrentForks caps concurrently active children per fork parent
+	// session by holding excess ready units in the hand-out queue.
+	MaxConcurrentForks int `json:"maxConcurrentForks,omitempty"`
+	// ForkShardSize targets at most ForkShardSize concurrent forks per parent
+	// session cache key on sticky-cache-key harnesses via automatic shard bridges.
+	ForkShardSize int `json:"forkShardSize,omitempty"`
 }
 
 // String is the canonical form that render and the hash read: fixed field
@@ -205,6 +211,12 @@ func (h DispatchHints) String() string {
 	if h.ForkFrom != "" {
 		parts = append(parts, "fork-from="+h.ForkFrom)
 	}
+	if h.MaxConcurrentForks > 0 {
+		parts = append(parts, "max-concurrent-forks="+strconv.Itoa(h.MaxConcurrentForks))
+	}
+	if h.ForkShardSize > 0 {
+		parts = append(parts, "fork-shard-size="+strconv.Itoa(h.ForkShardSize))
+	}
 	return strings.Join(parts, " ")
 }
 
@@ -222,6 +234,8 @@ const (
 	dispatchShell
 	dispatchBrowser
 	dispatchForkFrom
+	dispatchMaxConcurrentForks
+	dispatchForkShardSize
 	dispatchMCP
 	dispatchAllowedTools
 	dispatchDisallowedTools
@@ -334,6 +348,20 @@ func ForkFrom(upstream State) DispatchOption {
 		n = upstream.node()
 	}
 	return DispatchOption{field: dispatchForkFrom, forkFrom: n}
+}
+
+// MaxConcurrentForks caps concurrently active children per fork parent session
+// by holding excess ready units in the hand-out queue until active forks finish.
+func MaxConcurrentForks(n int) DispatchOption {
+	return DispatchOption{field: dispatchMaxConcurrentForks, count: n}
+}
+
+// ForkShardSize targets at most n concurrent forks per parent session cache key.
+// On harnesses whose ephemeral forks share a sticky cache key (ForkMeta.SharedCacheKeyForks),
+// SeedShared automatically creates 1-turn persisted bridge shards of the completed
+// upstream session so all children can run concurrently without cache-key contention.
+func ForkShardSize(n int) DispatchOption {
+	return DispatchOption{field: dispatchForkShardSize, count: n}
 }
 
 // MCPDefault resets this agent state to the harness's login-home MCP servers,
@@ -453,6 +481,10 @@ func hintsOf(opts []DispatchOption) DispatchHints {
 			if o.forkFrom != nil {
 				h.ForkFrom = o.forkFrom.name
 			}
+		case dispatchMaxConcurrentForks:
+			h.MaxConcurrentForks = o.count
+		case dispatchForkShardSize:
+			h.ForkShardSize = o.count
 		}
 	}
 	return h
@@ -569,6 +601,10 @@ func dispatchOptionText(o DispatchOption) string {
 		return "family"
 	case dispatchForkFrom:
 		return "fork-from"
+	case dispatchMaxConcurrentForks:
+		return "max-concurrent-forks"
+	case dispatchForkShardSize:
+		return "fork-shard-size"
 	case dispatchMCP:
 		return "mcp"
 	case dispatchAllowedTools:
@@ -693,6 +729,14 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 			if o.forkFrom == nil {
 				out = append(out, n.problem(RuleDispatchHint, "nil ForkFrom upstream state"))
 			}
+		case dispatchMaxConcurrentForks:
+			if o.count < 1 {
+				out = append(out, n.problem(RuleDispatchHint, "MaxConcurrentForks must be at least 1 (got %d)", o.count))
+			}
+		case dispatchForkShardSize:
+			if o.count < 1 {
+				out = append(out, n.problem(RuleDispatchHint, "ForkShardSize must be at least 1 (got %d)", o.count))
+			}
 		case dispatchNotesFile:
 			if why := validateNotesFileName(o.value); why != "" {
 				out = append(out, n.problem(RuleDispatchHint, "%s", why))
@@ -727,12 +771,14 @@ func lintDispatch(n *node, opts []DispatchOption) []Problem {
 }
 
 // lintCompositeDispatch checks DispatchOptions declared on a Map or SpawnGraph
-// state, where only ForkFrom is permitted.
+// state, where only ForkFrom, MaxConcurrentForks, and ForkShardSize are permitted.
 func lintCompositeDispatch(n *node, opts []DispatchOption) []Problem {
 	out := lintDispatch(n, opts)
 	for _, o := range opts {
-		if o.field != 0 && o.field != dispatchForkFrom {
-			out = append(out, n.problem(RuleDispatchHint, "%s state Dispatch only accepts ForkFrom, got %s", n.kind.kindName(), dispatchOptionText(o)))
+		switch o.field {
+		case 0, dispatchForkFrom, dispatchMaxConcurrentForks, dispatchForkShardSize:
+		default:
+			out = append(out, n.problem(RuleDispatchHint, "%s state Dispatch only accepts ForkFrom, MaxConcurrentForks, and ForkShardSize, got %s", n.kind.kindName(), dispatchOptionText(o)))
 		}
 	}
 	return out

@@ -19,6 +19,7 @@ import (
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/form"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/sink"
 )
@@ -115,34 +116,37 @@ type osProcess struct {
 	mcpHarness     string
 	initPolicyPath string
 	driverPath     string
+	cleanupTmpDir  string
+	roots          []string
 }
 
 func (p osProcess) Start(argv, env []string, dir, stdin, stdout, stderr, status string) (int, uint64, error) {
-	return startSupervisedWithLaunch(argv, env, dir, stdin, stdout, stderr, status, p.mcpHarness, p.initPolicyPath, p.driverPath)
+	return startSupervisedWithCleanup(argv, env, dir, stdin, stdout, stderr, status, p.mcpHarness, p.initPolicyPath, p.driverPath, p.cleanupTmpDir, p.roots)
 }
 
 // State reads the supervisor's files. A record from before the supervisor
 // (no Status) is judged by its pid, as it was then.
-func (osProcess) State(h HeadlessStartedData) HeadlessState {
+func (p osProcess) State(h HeadlessStartedData) HeadlessState {
 	if h.Status == "" {
 		if procLive(h.Pid, h.Start) {
 			return HeadlessRunning
 		}
 		return HeadlessExited
 	}
+	root := safefs.AnchorRoot(h.Status, p.roots...)
 	if h.Pid == 0 {
 		// A launch recorded before its process: until a supervisor or a
 		// Stop creates the status file, either may still take it.
-		if _, err := os.Stat(h.Status); errors.Is(err, os.ErrNotExist) {
+		if exists, err := safefs.ExistsNoFollow(root, h.Status); err == nil && !exists {
 			return HeadlessPending
 		}
 	}
-	state := supervisedState(h.Status)
-	if h.SingleShot && state == HeadlessExited && !supervisedQuiet(h.Status) {
+	state := supervisedStateIn(root, h.Status)
+	if h.SingleShot && state == HeadlessExited && !supervisedQuietIn(root, h.Status) {
 		// The child exited and its supervisor has not said the group is
 		// gone: draining while that supervisor lives, unknown when it
 		// does not (the lease decides, not a guess).
-		if supervisorBeats(h.Status) {
+		if supervisorBeatsIn(root, h.Status) {
 			return HeadlessDraining
 		}
 		return HeadlessUnknown
@@ -152,14 +156,17 @@ func (osProcess) State(h HeadlessStartedData) HeadlessState {
 
 // Stop writes the stop request the supervisor watches. A record from before
 // the supervisor is signalled by its pid, as it was then.
-func (osProcess) Stop(h HeadlessStartedData) error {
+func (p osProcess) Stop(h HeadlessStartedData) error {
 	if h.Status == "" {
 		return killGroup(h.Pid, h.Start)
 	}
-	if err := os.WriteFile(headlessStopPath(h.Status), []byte("stop\n"), 0o600); err != nil {
-		return err
+	root := safefs.AnchorRoot(h.Status, p.roots...)
+	stopErr := safefs.ForceWriteFileAtomic(root, headlessStopPath(h.Status), []byte("stop\n"), 0o600, 0o755, false)
+	abandonErr := abandonHeadlessLaunchIn(root, h.Status)
+	if stopErr != nil && h.Pid > 0 {
+		_ = killGroup(h.Pid, h.Start)
 	}
-	return abandonHeadlessLaunch(h.Status)
+	return errors.Join(stopErr, abandonErr)
 }
 
 // killGroup sends the process group of pid SIGTERM, then SIGKILL after
@@ -198,6 +205,42 @@ func (osProcess) Sandboxed() string {
 	return sandboxedOS()
 }
 
+func (e *Engine) trustedRoots(run RunID) []string {
+	if e == nil {
+		return nil
+	}
+	var roots []string
+	if run != "" {
+		if rd := e.runDirFor(run); rd != "" {
+			roots = append(roots, rd)
+		}
+	}
+	if e.opts.StateRoot != "" {
+		roots = append(roots, e.opts.StateRoot)
+	}
+	return roots
+}
+
+func (c *cycle) trustedRoots() []string {
+	if c == nil || c.e == nil {
+		return nil
+	}
+	var roots []string
+	if rd := c.resultDir(); rd != "" {
+		roots = append(roots, rd)
+	} else if rd := c.gatewayRunDir(); rd != "" {
+		roots = append(roots, rd)
+	}
+	if c.e.opts.StateRoot != "" {
+		roots = append(roots, c.e.opts.StateRoot)
+	}
+	return roots
+}
+
+func (c *cycle) headlessProc() HeadlessProcess {
+	return c.e.headlessProcessForLaunch("", "", "", c.trustedRoots()...)
+}
+
 // headlessProcess is the engine's HeadlessProcess: the option's, else the
 // host's.
 func (e *Engine) headlessProcess() HeadlessProcess {
@@ -212,11 +255,18 @@ func (e *Engine) headlessProcessForPolicy(mcpHarness, initPolicyPath string) Hea
 	return e.headlessProcessForLaunch(mcpHarness, initPolicyPath, "")
 }
 
-func (e *Engine) headlessProcessForLaunch(mcpHarness, initPolicyPath, driverPath string) HeadlessProcess {
+func (e *Engine) headlessProcessForLaunch(mcpHarness, initPolicyPath, driverPath string, roots ...string) HeadlessProcess {
+	return e.headlessProcessForSpawn(mcpHarness, initPolicyPath, driverPath, "", roots...)
+}
+
+func (e *Engine) headlessProcessForSpawn(mcpHarness, initPolicyPath, driverPath, cleanupTmpDir string, roots ...string) HeadlessProcess {
 	if e.opts.HeadlessProcess != nil {
 		return e.opts.HeadlessProcess
 	}
-	return osProcess{mcpHarness: mcpHarness, initPolicyPath: initPolicyPath, driverPath: driverPath}
+	if len(roots) == 0 && e.opts.StateRoot != "" {
+		roots = []string{e.opts.StateRoot}
+	}
+	return osProcess{mcpHarness: mcpHarness, initPolicyPath: initPolicyPath, driverPath: driverPath, cleanupTmpDir: cleanupTmpDir, roots: slices.Clone(roots)}
 }
 
 func buildInitPolicy(cfg *HeadlessConfig, target string, hl harness.Headless, eff ToolPolicy, expected *harness.InitSnapshot, expectKind string, crossModel bool) supervisorInitPolicy {
@@ -360,6 +410,230 @@ func bridgeSeedAllowed(o SpawnOptions, session string) bool {
 	return len(o.Seeds) == 0 || slices.Contains(o.Seeds, session)
 }
 
+type forkParentCandidate struct {
+	Shard        int
+	Session      string
+	SeedSession  string
+	Unit         string
+	UpstreamUnit string
+	ToolSig      string
+	Baseline     *harness.Usage
+	Init         *harness.InitSnapshot
+	CrossModel   bool
+}
+
+func (c *cycle) activeHeadlessLaunchesBySession(excludeUnit string) map[string]int {
+	var counts map[string]int
+	if c == nil || c.st == nil {
+		return nil
+	}
+	for _, id := range c.st.order {
+		other := c.st.insts[id]
+		if other == nil || other.Settled || other.Unit == nil || !other.Unit.State.live() || other.Unit.Name == excludeUnit {
+			continue
+		}
+		hs := effectiveHeadlessOf(other.Unit)
+		if hs == nil || hs.ForkOf == "" {
+			continue
+		}
+		if counts == nil {
+			counts = map[string]int{}
+		}
+		counts[hs.ForkOf]++
+	}
+	return counts
+}
+
+func pickLeastLoadedForkParent(pool []forkParentCandidate, activeBySession map[string]int) forkParentCandidate {
+	best := pool[0]
+	bestLoad := activeBySession[best.Session]
+	for _, cand := range pool[1:] {
+		load := activeBySession[cand.Session]
+		if load < bestLoad || (load == bestLoad && cand.Shard < best.Shard) {
+			best = cand
+			bestLoad = load
+		}
+	}
+	return best
+}
+
+func (c *cycle) selectForkParentPool(in *instance, unitName string, o SpawnOptions, fork harness.Forker, env []string, target string, d DispatchHints, program, home string, eff, forkLogicalEff ToolPolicy, forkToolSig string, gwPrefixMismatch bool, up forkUpstream) ([]forkParentCandidate, *DegradedData) {
+	normTarget := normalizeHarness(target)
+	forkMeta := fork.Meta()
+	sameModelEffort := d.Model == up.Model && d.Effort == up.Effort
+	seedSandbox := c.effectiveSeedSandbox(in)
+	wantBridge := HeadlessSeedData{
+		ForkOf:          up.Session,
+		Harness:         target,
+		Model:           d.Model,
+		Effort:          d.Effort,
+		Workspace:       c.workspace(),
+		Program:         program,
+		Home:            home,
+		NoMCP:           forkLogicalEff.MCP.DisablesLoginHome(),
+		MCPConfig:       forkLogicalEff.MCP.ConfigPath(),
+		DisallowedTools: eff.Canonical().DisallowedTools,
+		ToolSig:         forkToolSig,
+		Sandbox:         seedSandbox,
+	}
+	switch {
+	case sameModelEffort && forkToolSig == up.ToolSig:
+		var pool []forkParentCandidate
+		if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+			var upInit *harness.InitSnapshot
+			if up.Init.Observed {
+				snap := up.Init
+				upInit = &snap
+			}
+			pool = append(pool, forkParentCandidate{
+				Shard:        0,
+				Session:      up.Session,
+				Unit:         up.Unit,
+				UpstreamUnit: up.Unit,
+				ToolSig:      up.ToolSig,
+				Baseline:     up.CumulativeUsage,
+				Init:         upInit,
+			})
+		}
+		if forkMeta.SharedCacheKeyForks {
+			for _, sd := range c.st.poolSeedsOf(wantBridge) {
+				if sd.Shard < 1 || sd.Reserved || !sd.OK || !bridgeSeedAllowed(o, sd.Session) {
+					continue
+				}
+				if !c.forkSessionExists(fork, env, c.workspace(), sd.Session) {
+					continue
+				}
+				var sdInit *harness.InitSnapshot
+				if sd.Init != nil && sd.Init.Observed {
+					snap := *sd.Init
+					sdInit = &snap
+				}
+				pool = append(pool, forkParentCandidate{
+					Shard:        sd.Shard,
+					Session:      sd.Session,
+					SeedSession:  sd.Session,
+					Unit:         "seed:" + sd.Session,
+					UpstreamUnit: up.Unit,
+					ToolSig:      forkToolSig,
+					Baseline:     sd.CumulativeUsage,
+					Init:         sdInit,
+				})
+			}
+		}
+		if len(pool) > 0 {
+			return pool, nil
+		}
+		return nil, &DegradedData{
+			Unit:   unitName,
+			Kind:   DegradedForkSessionMissing,
+			Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
+			Action: "launched fresh (FORKED=false)",
+		}
+	case forkMeta.CrossModel:
+		var pool []forkParentCandidate
+		var missingBridge string
+		for _, sd := range c.st.poolSeedsOf(wantBridge) {
+			if sd.Shard < 0 || sd.Reserved || !sd.OK || !bridgeSeedAllowed(o, sd.Session) {
+				continue
+			}
+			if c.forkSessionExists(fork, env, c.workspace(), sd.Session) {
+				var sdInit *harness.InitSnapshot
+				if sd.Init != nil && sd.Init.Observed {
+					snap := *sd.Init
+					sdInit = &snap
+				}
+				pool = append(pool, forkParentCandidate{
+					Shard:        sd.Shard,
+					Session:      sd.Session,
+					SeedSession:  sd.Session,
+					Unit:         "seed:" + sd.Session,
+					UpstreamUnit: up.Unit,
+					ToolSig:      forkToolSig,
+					Baseline:     sd.CumulativeUsage,
+					Init:         sdInit,
+				})
+			} else if missingBridge == "" {
+				missingBridge = sd.Session
+			}
+		}
+		if len(pool) > 0 {
+			return pool, nil
+		}
+		if missingBridge != "" {
+			if !gwPrefixMismatch && c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+				var upInit *harness.InitSnapshot
+				if forkToolSig == up.ToolSig && up.Init.Observed {
+					snap := up.Init
+					upInit = &snap
+				}
+				return []forkParentCandidate{{
+						Shard:        0,
+						Session:      up.Session,
+						Unit:         up.Unit,
+						UpstreamUnit: up.Unit,
+						ToolSig:      up.ToolSig,
+						Baseline:     up.CumulativeUsage,
+						Init:         upInit,
+						CrossModel:   true,
+					}}, &DegradedData{
+						Unit:   unitName,
+						Kind:   DegradedForkSessionMissing,
+						Cause:  fmt.Sprintf("bridge %s session %s not found on disk", target, missingBridge),
+						Action: "fell back to direct fork of upstream session",
+					}
+			}
+			cause := fmt.Sprintf("bridge %s session %s and upstream session %s not found on disk", target, missingBridge, up.Session)
+			if gwPrefixMismatch {
+				cause = fmt.Sprintf("bridge %s session %s not found on disk and upstream %s MCP tool prefix differs", target, missingBridge, up.Unit)
+			}
+			return nil, &DegradedData{
+				Unit:   unitName,
+				Kind:   DegradedForkSessionMissing,
+				Cause:  cause,
+				Action: "launched fresh (FORKED=false)",
+			}
+		}
+		if gwPrefixMismatch {
+			return nil, &DegradedData{
+				Unit:   unitName,
+				Kind:   DegradedForkSkipped,
+				Cause:  fmt.Sprintf("upstream %s MCP tool prefix differs from forked gateway catalog", up.Unit),
+				Action: "launched fresh (FORKED=false)",
+			}
+		}
+		if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
+			var upInit *harness.InitSnapshot
+			if forkToolSig == up.ToolSig && up.Init.Observed {
+				snap := up.Init
+				upInit = &snap
+			}
+			return []forkParentCandidate{{
+				Shard:        0,
+				Session:      up.Session,
+				Unit:         up.Unit,
+				UpstreamUnit: up.Unit,
+				ToolSig:      up.ToolSig,
+				Baseline:     up.CumulativeUsage,
+				Init:         upInit,
+				CrossModel:   true,
+			}}, nil
+		}
+		return nil, &DegradedData{
+			Unit:   unitName,
+			Kind:   DegradedForkSessionMissing,
+			Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
+			Action: "launched fresh (FORKED=false)",
+		}
+	default:
+		return nil, &DegradedData{
+			Unit:   unitName,
+			Kind:   DegradedForkSkipped,
+			Cause:  fmt.Sprintf("upstream %s used model=%s effort=%s, child targets model=%s effort=%s on %s without cross-model fork support", up.Unit, up.Model, up.Effort, d.Model, d.Effort, normTarget),
+			Action: "launched fresh (FORKED=false)",
+		}
+	}
+}
+
 // SpawnWith is Spawn with options.
 func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []string, o SpawnOptions) (SpawnResult, error) {
 	if o.SingleShot && claim != "" {
@@ -421,7 +695,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if c.instHasDrainingRetiredNeedStop(in.ID) {
 			return fmt.Errorf("%w: spawn: unit %s waits for a retired unstopped child on instance %q to finish exiting", ErrRejected, u.Name, in.ID)
 		}
-		p := e.headlessProcess()
+		p := c.headlessProc()
 		if hs := u.Headless; hs != nil && hs.Claim == claim && c.headlessLive(u) {
 			return fmt.Errorf("%w: spawn: unit %s's child is already running (pid %d): keep running next", ErrRejected, u.Name, hs.Pid)
 		}
@@ -465,7 +739,8 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		// Everything the child will have, its bindings and handle included:
 		// the checks below see what the child gets, and only TMPDIR is set
 		// after them once the child's state directories are created.
-		env := append(childEnv(environ, c.headless(), target, hl, handle), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+childClaim)
+		tokenVar := c.gatewayTokenEnvVar()
+		env := append(childEnv(environ, c.headless(), target, hl, handle, tokenVar), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+childClaim)
 		dir := c.workspace()
 		if dir == "" {
 			dir = c.e.opts.StateRoot
@@ -506,11 +781,21 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if err := makeChildLogDir(c.e.opts.StateRoot, filepath.Dir(errLog)); err != nil {
 			return fmt.Errorf("spawn: create the child log directory: %w", err)
 		}
-		tmpDir, err := makeChildTmpDir(c.e.opts.StateRoot)
+		tmpDir, setTmpEnv, cleanupTmp, err := resolveChildTmpDir(c.e.opts.StateRoot, c.headless().tmpDir(), hl.Spec().Env.TmpDirSocketReserve)
 		if err != nil {
 			return fmt.Errorf("spawn: create the child temp directory: %w", err)
 		}
-		env = append(harness.ScrubbedEnv(env, []string{"TMPDIR"}), "TMPDIR="+tmpDir)
+		keepShortTmp := false
+		if cleanupTmp && tmpDir != "" {
+			defer func() {
+				if !keepShortTmp {
+					_ = os.RemoveAll(tmpDir)
+				}
+			}()
+		}
+		if setTmpEnv {
+			env = append(harness.ScrubbedEnv(env, []string{"TMPDIR"}), "TMPDIR="+tmpDir)
+		}
 		program := c.resolveHeadlessProgram(target, hl, env, verified)
 		var fplan forkPlan
 		if !resuming {
@@ -600,6 +885,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		var initPol supervisorInitPolicy
 		var (
 			selectedParentUnit    string
+			upstreamParentUnit    string
 			selectedParentToolSig string
 		)
 		if resuming {
@@ -684,6 +970,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 									started.ForkCrossModel = d.Model != prev.Model || d.Effort != prev.Effort || forkToolSig != prev.ToolSig
 									forkMode = forkPriorAttempt
 									selectedParentUnit = prev.Unit
+									upstreamParentUnit = prev.Unit
 									selectedParentToolSig = prev.ToolSig
 									if forkToolSig == prev.ToolSig && prev.Init.Observed {
 										snap := prev.Init
@@ -732,134 +1019,28 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 								return err
 							}
 						case canForkTarget && up.matchesContext(target, c.workspace(), program, home):
-							sameModelEffort := d.Model == up.Model && d.Effort == up.Effort
 							gwPrefixMismatch := gwActive && forkToolSig != up.ToolSig
-							switch {
-							case sameModelEffort && forkToolSig == up.ToolSig:
-								if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
-									forkOf = up.Session
-									forkBaseline = up.CumulativeUsage
-									forkMode = forkUpstreamSession
-									selectedParentUnit = up.Unit
-									selectedParentToolSig = up.ToolSig
-									if up.Init.Observed {
-										snap := up.Init
-										expectedInit = &snap
-										expectKind = "fork"
-									}
-								} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
-									Unit:   u.Name,
-									Kind:   DegradedForkSessionMissing,
-									Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
-									Action: "launched fresh (FORKED=false)",
-								}); err != nil {
+							pool, deg := c.selectForkParentPool(in, u.Name, o, fork, env, target, d, program, home, eff, forkLogicalEff, forkToolSig, gwPrefixMismatch, up)
+							if deg != nil {
+								if err := c.emit(in, JournalDegraded, 0, *deg); err != nil {
 									return err
 								}
-							case forkMeta.CrossModel:
-								seedSandbox := harness.SandboxDefault
-								if c.effectiveSandbox(in) == harness.SandboxInherit {
-									seedSandbox = harness.SandboxInherit
-								}
-								wantBridge := HeadlessSeedData{
-									ForkOf:          up.Session,
-									Harness:         target,
-									Model:           d.Model,
-									Effort:          d.Effort,
-									Workspace:       c.workspace(),
-									Program:         program,
-									Home:            home,
-									NoMCP:           forkLogicalEff.MCP.DisablesLoginHome(),
-									MCPConfig:       forkLogicalEff.MCP.ConfigPath(),
-									DisallowedTools: eff.Canonical().DisallowedTools,
-									ToolSig:         forkToolSig,
-									Sandbox:         seedSandbox,
-								}
-								if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridgeSeedAllowed(o, bridge.Session) {
-									if c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
-										forkOf = bridge.Session
-										started.Seed = bridge.Session
-										forkBaseline = bridge.CumulativeUsage
-										forkMode = forkUpstreamSession
-										selectedParentUnit = up.Unit
-										selectedParentToolSig = forkToolSig
-										if bridge.Init != nil && bridge.Init.Observed {
-											snap := *bridge.Init
-											expectedInit = &snap
-											expectKind = "fork"
-										}
-									} else if !gwPrefixMismatch && c.forkSessionExists(fork, env, c.workspace(), up.Session) {
-										if err := c.emit(in, JournalDegraded, 0, DegradedData{
-											Unit:   u.Name,
-											Kind:   DegradedForkSessionMissing,
-											Cause:  fmt.Sprintf("bridge %s session %s not found on disk", target, bridge.Session),
-											Action: "fell back to direct fork of upstream session",
-										}); err != nil {
-											return err
-										}
-										forkOf = up.Session
-										forkBaseline = up.CumulativeUsage
-										started.ForkCrossModel = true
-										forkMode = forkUpstreamSession
-										selectedParentUnit = up.Unit
-										selectedParentToolSig = up.ToolSig
-										if forkToolSig == up.ToolSig && up.Init.Observed {
-											snap := up.Init
-											expectedInit = &snap
-											expectKind = "fork"
-											expectCrossModel = true
-										}
-									} else {
-										cause := fmt.Sprintf("bridge %s session %s and upstream session %s not found on disk", target, bridge.Session, up.Session)
-										if gwPrefixMismatch {
-											cause = fmt.Sprintf("bridge %s session %s not found on disk and upstream %s MCP tool prefix differs", target, bridge.Session, up.Unit)
-										}
-										if err := c.emit(in, JournalDegraded, 0, DegradedData{
-											Unit:   u.Name,
-											Kind:   DegradedForkSessionMissing,
-											Cause:  cause,
-											Action: "launched fresh (FORKED=false)",
-										}); err != nil {
-											return err
-										}
-									}
-								} else if gwPrefixMismatch {
-									if err := c.emit(in, JournalDegraded, 0, DegradedData{
-										Unit:   u.Name,
-										Kind:   DegradedForkSkipped,
-										Cause:  fmt.Sprintf("upstream %s MCP tool prefix differs from forked gateway catalog", up.Unit),
-										Action: "launched fresh (FORKED=false)",
-									}); err != nil {
-										return err
-									}
-								} else if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
-									forkOf = up.Session
-									forkBaseline = up.CumulativeUsage
-									started.ForkCrossModel = true
-									forkMode = forkUpstreamSession
-									selectedParentUnit = up.Unit
-									selectedParentToolSig = up.ToolSig
-									if forkToolSig == up.ToolSig && up.Init.Observed {
-										snap := up.Init
-										expectedInit = &snap
-										expectKind = "fork"
-										expectCrossModel = true
-									}
-								} else if err := c.emit(in, JournalDegraded, 0, DegradedData{
-									Unit:   u.Name,
-									Kind:   DegradedForkSessionMissing,
-									Cause:  fmt.Sprintf("upstream %s session %s not found on disk", target, up.Session),
-									Action: "launched fresh (FORKED=false)",
-								}); err != nil {
-									return err
-								}
-							default:
-								if err := c.emit(in, JournalDegraded, 0, DegradedData{
-									Unit:   u.Name,
-									Kind:   DegradedForkSkipped,
-									Cause:  fmt.Sprintf("upstream %s used model=%s effort=%s, child targets model=%s effort=%s on %s without cross-model fork support", up.Unit, up.Model, up.Effort, d.Model, d.Effort, normTarget),
-									Action: "launched fresh (FORKED=false)",
-								}); err != nil {
-									return err
+							}
+							if len(pool) > 0 {
+								chosen := pickLeastLoadedForkParent(pool, c.activeHeadlessLaunchesBySession(u.Name))
+								forkOf = chosen.Session
+								started.Seed = chosen.SeedSession
+								forkBaseline = chosen.Baseline
+								started.ForkCrossModel = chosen.CrossModel
+								forkMode = forkUpstreamSession
+								selectedParentUnit = chosen.Unit
+								upstreamParentUnit = chosen.UpstreamUnit
+								selectedParentToolSig = chosen.ToolSig
+								if chosen.Init != nil && chosen.Init.Observed {
+									snap := *chosen.Init
+									expectedInit = &snap
+									expectKind = "fork"
+									expectCrossModel = chosen.CrossModel
 								}
 							}
 						}
@@ -885,11 +1066,15 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			started.MCPCheck = initPol.active()
 			started.SingleShot = o.SingleShot
 			started.ForkOf = forkOf
+			if forkOf != "" {
+				started.ForkParentUnit = selectedParentUnit
+			}
 			started.ForkBaseline = forkBaseline
 			started.Ephemeral = ephemeral
 		}
 
 		runDir := c.gatewayRunDir()
+		cfgDir, cfgPrefix := c.gatewayLaunchConfigLocation(runDir)
 		launchEff := eff
 		var gwLaunchID, gwDirID, gwLaunchToken string
 		revokeGWLaunch := func(reason string) {
@@ -898,7 +1083,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				c.e.markGatewayLaunchRevoked(gwLaunchID)
 			}
 			if gwDirID != "" {
-				cleanupGatewayLaunchFiles(runDir, gwDirID, true)
+				cleanupGatewayLaunchFilesAt(runDir, cfgDir, cfgPrefix, gwDirID, true)
 			}
 		}
 		if gwActive {
@@ -948,7 +1133,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 						if err := c.emit(in, JournalDegraded, 0, DegradedData{
 							Unit:   u.Name,
 							Kind:   DegradedForkSkipped,
-							Cause:  fmt.Sprintf("parent %s MCP tool prefix differs from registered gateway catalog", cmp.Or(selectedParentUnit, forkOf)),
+							Cause:  fmt.Sprintf("parent %s MCP tool prefix differs from registered gateway catalog", cmp.Or(upstreamParentUnit, selectedParentUnit, forkOf)),
 							Action: "launched fresh (FORKED=false)",
 						}); err != nil {
 							return err
@@ -965,6 +1150,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 						}
 						started.SingleShot = o.SingleShot
 						started.ForkOf = ""
+						started.ForkParentUnit = ""
 						started.Seed = ""
 						started.ForkBaseline = nil
 						started.ForkCrossModel = false
@@ -1008,10 +1194,12 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				started.LaunchID = gwLaunchID
 				started.GatewayCatalogDigest = reg.CatalogDigest
 				started.GatewayServers = slices.Clone(reg.Servers)
+				started.GatewayInstanceID = reg.InstanceID
+				started.GatewayLiveAddr = reg.LiveAddr
 				started.ToolSig = toolSig
 				var mcpCfgPath string
 				if len(reg.Servers) > 0 {
-					mcpCfgPath, err = writeGatewayLaunchMCPConfig(runDir, gwLaunchID, reg.Servers, reg.ServerURLs)
+					mcpCfgPath, err = writeGatewayLaunchMCPConfigAt(runDir, cfgDir, cfgPrefix, tokenVar, gwLaunchID, reg.Servers, reg.ServerURLs)
 					if err != nil {
 						revokeGWLaunch("failed to write launch MCP config")
 						return fmt.Errorf("spawn: write MCP gateway config: %w", err)
@@ -1032,6 +1220,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			Session:   session,
 			Workspace: c.workspace(),
 			StateDir:  c.e.opts.StateRoot,
+			TmpDir:    tmpDir,
 			WF:        c.e.opts.Binary,
 			Writable:  d.Writable,
 			Network:   d.Network,
@@ -1044,8 +1233,11 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		}
 		if gwActive {
 			hsSpawn.LaunchDir = mcpGatewayLaunchDir(runDir, gwDirID)
-			hsSpawn.MCPToolTimeout = c.gatewayToolTimeout()
-			hsSpawn.MCPStartupTimeout = c.gatewayStartupTimeout()
+			hsSpawn.MCPToolTimeout = c.gatewayToolTimeoutFor(target)
+			hsSpawn.MCPStartupTimeout = c.gatewayStartupTimeoutFor(target)
+			if gwLaunchToken != "" {
+				hsSpawn.MCPTokenEnvVar = tokenVar
+			}
 		}
 		if forkOf != "" {
 			hsSpawn.Mode = harness.LaunchFork
@@ -1077,8 +1269,10 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			initPol = supervisorInitPolicy{}
 			started.MCPCheck = false
 		}
+		trusted := c.trustedRoots()
+		statusAnchor := safefs.AnchorRoot(statusFile, trusted...)
 		if settledFile != "" {
-			_ = os.Remove(settledFile)
+			_ = safefs.RemoveTree(statusAnchor, settledFile)
 		}
 
 		if resuming {
@@ -1114,7 +1308,8 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 				return c.spawnFailed(in, o, started, err)
 			}
 		}
-		if err := os.WriteFile(briefFile, []byte(brief), 0o600); err != nil {
+		briefAnchor := safefs.AnchorRoot(briefFile, trusted...)
+		if err := safefs.WriteFileAtomic(briefAnchor, briefFile, []byte(brief), 0o600, 0o755, false); err != nil {
 			revokeGWLaunch("write brief failed")
 			return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write the brief: %w", err))
 		}
@@ -1125,28 +1320,32 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		}
 		policyPath := ""
 		if initPol.active() {
-			if err := writeInitPolicy(statusFile, initPol); err != nil {
+			if err := writeInitPolicyIn(statusAnchor, statusFile, initPol); err != nil {
 				revokeGWLaunch("write init policy failed")
 				return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write init policy: %w", err))
 			}
 			policyPath = headlessInitPolicyPath(statusFile)
 		} else {
-			_ = os.Remove(headlessInitPolicyPath(statusFile))
+			_ = safefs.RemoveTree(statusAnchor, headlessInitPolicyPath(statusFile))
 		}
 		driverPath := ""
 		if plan.Driver != nil {
-			if err := writeLaunchDriver(statusFile, *plan.Driver); err != nil {
+			if err := writeLaunchDriverIn(statusAnchor, statusFile, *plan.Driver); err != nil {
 				revokeGWLaunch("write launch driver failed")
 				return c.spawnFailed(in, o, started, fmt.Errorf("spawn: write launch driver: %w", err))
 			}
 			driverPath = headlessDriverPath(statusFile)
 		} else {
-			_ = os.Remove(headlessDriverPath(statusFile))
+			_ = safefs.RemoveTree(statusAnchor, headlessDriverPath(statusFile))
 		}
-		p = e.headlessProcessForLaunch(initPol.Harness, policyPath, driverPath)
+		cleanupTmpArg := ""
+		if cleanupTmp {
+			cleanupTmpArg = tmpDir
+		}
+		p = e.headlessProcessForSpawn(initPol.Harness, policyPath, driverPath, cleanupTmpArg, trusted...)
 		planEnv := plan.Env
 		if gwLaunchToken != "" {
-			planEnv = form.BindMCPGatewayTokenEnv(planEnv, MCPGatewayLaunchTokenVar, gwLaunchToken)
+			planEnv = form.BindMCPGatewayTokenEnv(planEnv, tokenVar, gwLaunchToken)
 		}
 		launchEnv := mergeLaunchEnv(env, planEnv)
 		pid, start, err := p.Start(argv, launchEnv, dir, briefFile, outFile, errLog, statusFile)
@@ -1154,6 +1353,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 			revokeGWLaunch("process start failed")
 			return c.spawnFailed(in, o, started, fmt.Errorf("%w: spawn: start %s: %v", ErrRejected, argv[0], err))
 		}
+		keepShortTmp = true
 		if len(plan.Unsupported) > 0 {
 			if err := c.emitUnsupportedCapabilities(in, u.Name, target, plan.Unsupported); err != nil {
 				if !o.SingleShot && !resuming {
@@ -1251,7 +1451,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 			}
 			tc := &targetCtx{}
 			byTarget[target] = tc
-			env := append(childEnv(environ, c.headless(), target, hl, ""), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+claim)
+			env := append(childEnv(environ, c.headless(), target, hl, "", c.gatewayTokenEnvVar()), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+claim)
 			verifiedVer, err := versionLaunch(c.headless(), target, hl, env, dir, c.e.opts.HeadlessProcess != nil)
 			if err != nil {
 				return tc
@@ -1273,6 +1473,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 			return tc
 		}
 
+		previewActive := c.activeHeadlessLaunchesBySession("")
 		defer func() { c.commandHarness = "" }()
 		for _, claim := range claims {
 			if claim == "" {
@@ -1360,38 +1561,16 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 					}
 				case forkPlanUpstream:
 					if up, ok := c.resolveForkUpstreamPreview(in); ok && up.matchesContext(target, c.workspace(), program, home) {
-						sameModelEffort := d.Model == up.Model && d.Effort == up.Effort
 						gwMismatch := gwActivePreview && forkToolSig != up.ToolSig
-						switch {
-						case sameModelEffort && forkToolSig == up.ToolSig:
-							if c.forkSessionExists(fork, env, c.workspace(), up.Session) {
-								forkOf = up.Session
+						pool, _ := c.selectForkParentPool(in, u.Name, o, fork, env, target, d, program, home, eff, forkLogicalEff, forkToolSig, gwMismatch, up)
+						if len(pool) > 0 {
+							chosen := pickLeastLoadedForkParent(pool, previewActive)
+							if previewActive == nil {
+								previewActive = map[string]int{}
 							}
-						case forkMeta.CrossModel:
-							seedSandbox := harness.SandboxDefault
-							if c.effectiveSandbox(in) == harness.SandboxInherit {
-								seedSandbox = harness.SandboxInherit
-							}
-							wantBridge := HeadlessSeedData{
-								ForkOf:          up.Session,
-								Harness:         target,
-								Model:           d.Model,
-								Effort:          d.Effort,
-								Workspace:       c.workspace(),
-								Program:         program,
-								Home:            home,
-								NoMCP:           forkLogicalEff.MCP.DisablesLoginHome(),
-								MCPConfig:       forkLogicalEff.MCP.ConfigPath(),
-								DisallowedTools: eff.Canonical().DisallowedTools,
-								ToolSig:         forkToolSig,
-								Sandbox:         seedSandbox,
-							}
-							if bridge, ok := c.st.seedOf(wantBridge); ok && bridge.OK && bridgeSeedAllowed(o, bridge.Session) && c.forkSessionExists(fork, env, c.workspace(), bridge.Session) {
-								forkOf = bridge.Session
-								seeded = true
-							} else if !gwMismatch && c.forkSessionExists(fork, env, c.workspace(), up.Session) {
-								forkOf = up.Session
-							}
+							previewActive[chosen.Session]++
+							forkOf = chosen.Session
+							seeded = chosen.SeedSession != ""
 						}
 					}
 				}
@@ -1424,7 +1603,7 @@ func (e *Engine) previewWarmKeys(run RunID, claims []string, co Coordinator, env
 // for it. A paged run serves its feed as one page in an envelope nothing
 // overflows, so the text is the same feed a fetching child reads.
 func (c *cycle) singleShotPrompt(name, claim string, who harness.Caller, fork forkDelivery) (string, error) {
-	head := toolWorkdirAdvice(c.workspace())
+	head := toolWorkdirAdvice(cmp.Or(c.commandHarness, who.Harness, c.commandHarnessName()), c.workspace())
 	if c.st.started.PagedPrompts {
 		page, err := c.fetchPage(name, claim, who, PromptPageRequest{Envelope: wholePromptEnvelope}, nil)
 		return head + page.Delivered, err
@@ -1654,8 +1833,13 @@ func executableOn(path, name string) string {
 // childEnv is the environment a child of harness target starts with, and
 // the one its preflight checks: environ with every harness's identity and
 // the run's EnvDrop names scrubbed, and its configured login home set.
-func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.Headless, handle string) []string {
-	drop := append(harness.HeadlessScrub(), MCPGatewayControlVar, MCPGatewayLaunchTokenVar)
+func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.Headless, handle string, extraDrop ...string) []string {
+	drop := append(harness.HeadlessScrub(), MCPGatewayControlVar, MCPGatewayLaunchTokenVar, MCPGatewayReceiptsDirVar)
+	for _, k := range extraDrop {
+		if k != "" {
+			drop = append(drop, k)
+		}
+	}
 	if cfg != nil {
 		drop = append(drop, cfg.EnvDrop...)
 		if cfg.HandleEnv != "" {

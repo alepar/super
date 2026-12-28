@@ -2,9 +2,11 @@ package wf
 
 import (
 	"cmp"
+	"maps"
 	"os"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
 )
@@ -19,14 +21,79 @@ func forkFromOption(opts []DispatchOption) *node {
 	return target
 }
 
-// ruleForkFrom checks every state declaring wf.ForkFrom: the upstream state
-// must be a distinct Agent state in the same definition (reaching n) or in an
-// ancestor definition (reaching every spawner node along the ancestor chain
-// into c.d).
+const maxForkShards = 16
+
+func minPos(a, b int) int {
+	switch {
+	case a <= 0 && b <= 0:
+		return 0
+	case a <= 0:
+		return b
+	case b <= 0:
+		return a
+	default:
+		return min(a, b)
+	}
+}
+
+func intDispatchOption(opts []DispatchOption, field dispatchField) int {
+	for _, o := range opts {
+		if o.field == field && o.count > 0 {
+			return o.count
+		}
+	}
+	return 0
+}
+
+func hasEffectiveStaticForkFrom(c *lintCtx, n *node) bool {
+	if forkFromOption(n.kind.dispatchOptions()) != nil {
+		return true
+	}
+	for idx := len(c.ancestors) - 1; idx >= 0; idx-- {
+		anc := c.ancestors[idx]
+		nextDef := c.d
+		if idx+1 < len(c.ancestors) {
+			nextDef = c.ancestors[idx+1]
+		}
+		spawners := 0
+		allHave := true
+		for _, spawner := range anc.nodes {
+			if slices.Contains(spawner.kind.childDefs(), nextDef) {
+				spawners++
+				if forkFromOption(spawner.kind.dispatchOptions()) == nil {
+					allHave = false
+					break
+				}
+			}
+		}
+		if spawners > 0 && allHave {
+			return true
+		}
+	}
+	return false
+}
+
+// ruleForkFrom checks every state declaring wf.ForkFrom, wf.MaxConcurrentForks,
+// or wf.ForkShardSize: the upstream state must be a distinct Agent state in the
+// same definition (reaching n) or in an ancestor definition (reaching every
+// spawner node along the ancestor chain into c.d), and fan-out controls require
+// an effective ForkFrom on the state or an enclosing spawner.
 func ruleForkFrom(c *lintCtx) []Problem {
 	var out []Problem
 	for _, n := range c.d.nodes {
 		for _, o := range n.kind.dispatchOptions() {
+			switch o.field {
+			case dispatchMaxConcurrentForks:
+				if o.count >= 1 && !hasEffectiveStaticForkFrom(c, n) {
+					out = append(out, n.problem(RuleDispatchHint, "MaxConcurrentForks(%d) requires ForkFrom on %s or an enclosing spawner", o.count, n.name))
+				}
+				continue
+			case dispatchForkShardSize:
+				if o.count >= 1 && !hasEffectiveStaticForkFrom(c, n) {
+					out = append(out, n.problem(RuleDispatchHint, "ForkShardSize(%d) requires ForkFrom on %s or an enclosing spawner", o.count, n.name))
+				}
+				continue
+			}
 			if o.field != dispatchForkFrom || o.forkFrom == nil {
 				continue
 			}
@@ -199,6 +266,56 @@ func effectiveForkFromNode(st *runState, in *instance) *node {
 		}
 	}
 	return nil
+}
+
+func effectiveIntForkDispatchOption(st *runState, in *instance, field dispatchField) int {
+	if in == nil || in.def == nil {
+		return 0
+	}
+	if n := in.node(); n != nil {
+		if v := intDispatchOption(n.kind.dispatchOptions(), field); v > 0 {
+			return v
+		}
+	}
+	if st == nil {
+		return 0
+	}
+	for cur := in; cur != nil && cur.ID != ""; cur = st.insts[cur.Parent] {
+		parent := st.insts[cur.Parent]
+		if parent == nil || parent.def == nil || cur.Spawner == "" {
+			continue
+		}
+		if spawner := parent.def.find(cur.Spawner); spawner != nil {
+			if v := intDispatchOption(spawner.kind.dispatchOptions(), field); v > 0 {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+func (c *cycle) effectiveMaxConcurrentForks(in *instance) int {
+	if c == nil || effectiveForkFromNode(c.st, in) == nil {
+		return 0
+	}
+	stateVal := effectiveIntForkDispatchOption(c.st, in, dispatchMaxConcurrentForks)
+	var runVal int
+	if cfg := c.headless(); cfg != nil {
+		runVal = cfg.MaxConcurrentForks
+	}
+	return minPos(stateVal, runVal)
+}
+
+func (c *cycle) effectiveForkShardSize(in *instance) int {
+	if c == nil || effectiveForkFromNode(c.st, in) == nil {
+		return 0
+	}
+	stateVal := effectiveIntForkDispatchOption(c.st, in, dispatchForkShardSize)
+	var runVal int
+	if cfg := c.headless(); cfg != nil {
+		runVal = cfg.ForkShardSize
+	}
+	return minPos(stateVal, runVal)
 }
 
 func forkUpstreamUnitName(st *runState, in *instance) (string, bool) {
@@ -659,4 +776,226 @@ func forkCacheWarningsFromUnits(units []UnitUsageRow) []ForkCacheWarning {
 		})
 	}
 	return out
+}
+
+const (
+	cacheResetWarnMinCompared = 10
+	cacheResetWarnPercent     = 5
+)
+
+func (st *runState) findUnitBySessionID(sessionID string) string {
+	if st == nil || sessionID == "" {
+		return ""
+	}
+	for _, name := range st.usageOrder {
+		if u, ok := st.usageUnits[name]; ok && u.SessionID == sessionID {
+			return u.Unit
+		}
+	}
+	for i := len(st.seeds) - 1; i >= 0; i-- {
+		if !st.seeds[i].Reserved && st.seeds[i].Session == sessionID {
+			return "seed:" + sessionID
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(st.endedUnits)) {
+		end := st.endedUnits[name]
+		if (end.Headless != nil && end.Headless.Session == sessionID) || end.Claim.Agent == sessionID {
+			return name
+		}
+	}
+	return ""
+}
+
+type forkSweepEvent struct {
+	at    time.Time
+	ord   int // 0 = interval end (tEnd > tStart), 1 = interval start, 2 = point-interval end (tEnd == tStart)
+	delta int
+}
+
+func computePeakConcurrentForks(rows []UnitUsageRow) int {
+	var events []forkSweepEvent
+	for _, r := range rows {
+		if r.StartedAt == "" || r.EndedAt == "" {
+			continue
+		}
+		tStart, err1 := time.Parse(time.RFC3339Nano, r.StartedAt)
+		tEnd, err2 := time.Parse(time.RFC3339Nano, r.EndedAt)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		if tEnd.Before(tStart) {
+			tEnd = tStart
+		}
+		endOrd := 0
+		if tEnd.Equal(tStart) {
+			endOrd = 2
+		}
+		events = append(events,
+			forkSweepEvent{at: tStart, ord: 1, delta: 1},
+			forkSweepEvent{at: tEnd, ord: endOrd, delta: -1},
+		)
+	}
+	if len(events) == 0 {
+		return 0
+	}
+	slices.SortFunc(events, func(a, b forkSweepEvent) int {
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ord, b.ord)
+	})
+	cur, peak := 0, 0
+	for _, ev := range events {
+		cur += ev.delta
+		if cur > peak {
+			peak = cur
+		}
+	}
+	return peak
+}
+
+func forkParentUsageFromUnits(units []UnitUsageRow) []ForkParentUsage {
+	if len(units) == 0 {
+		return nil
+	}
+	var byUnitName map[string]UnitUsageRow
+	var bySession map[string]UnitUsageRow
+	var groups map[string][]UnitUsageRow
+	for _, u := range units {
+		if byUnitName == nil {
+			byUnitName = make(map[string]UnitUsageRow, len(units))
+			bySession = make(map[string]UnitUsageRow, len(units))
+		}
+		byUnitName[u.UnitName] = u
+		if u.SessionID != "" {
+			if _, exists := bySession[u.SessionID]; !exists {
+				bySession[u.SessionID] = u
+			}
+		}
+		if u.ForkParentSession == "" || u.Outcome == UnitOutcomeSeed {
+			continue
+		}
+		if groups == nil {
+			groups = map[string][]UnitUsageRow{}
+		}
+		groups[u.ForkParentSession] = append(groups[u.ForkParentSession], u)
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	out := make([]ForkParentUsage, 0, len(groups))
+	for parentSess, children := range groups {
+		var parentUnit, childHarness, childModel string
+		var compared, drops, dropsToParent int
+		var lostTokens int64
+		for _, ch := range children {
+			if parentUnit == "" && ch.ForkParentUnit != "" {
+				parentUnit = ch.ForkParentUnit
+			}
+			if childHarness == "" && ch.Harness != "" {
+				childHarness = normalizeHarness(ch.Harness)
+			}
+			if childModel == "" && ch.Model != "" {
+				childModel = ch.Model
+			}
+			compared += ch.CacheComparedTurns
+			drops += ch.CacheDropCount
+			dropsToParent += ch.CacheDropToParentCount
+			lostTokens += ch.CacheDropLostTokens
+		}
+		pRow, hasPRow := UnitUsageRow{}, false
+		if parentUnit != "" {
+			pRow, hasPRow = byUnitName[parentUnit]
+		}
+		if !hasPRow {
+			if sRow, ok := bySession[parentSess]; ok {
+				pRow, hasPRow = sRow, true
+				if parentUnit == "" {
+					parentUnit = sRow.UnitName
+				}
+			}
+		}
+		parentState := ""
+		harnessName := childHarness
+		modelName := childModel
+		if hasPRow {
+			parentState = pRow.State
+			if pRow.Harness != "" {
+				harnessName = normalizeHarness(pRow.Harness)
+			}
+			if pRow.Model != "" {
+				modelName = pRow.Model
+			}
+		}
+		var rate float64
+		if compared > 0 {
+			rate = float64(drops) / float64(compared)
+		}
+		out = append(out, ForkParentUsage{
+			ParentSession:          parentSess,
+			ParentUnit:             parentUnit,
+			ParentState:            parentState,
+			Harness:                harnessName,
+			Model:                  modelName,
+			ForkCount:              len(children),
+			PeakConcurrentForks:    computePeakConcurrentForks(children),
+			CacheComparedTurns:     compared,
+			CacheDropCount:         drops,
+			CacheDropToParentCount: dropsToParent,
+			CacheDropLostTokens:    lostTokens,
+			ResetRate:              rate,
+		})
+	}
+	slices.SortFunc(out, func(a, b ForkParentUsage) int {
+		if c := cmp.Compare(a.ParentUnit, b.ParentUnit); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ParentSession, b.ParentSession)
+	})
+	return out
+}
+
+func meetsCacheResetWarnThreshold(compared, drops int) bool {
+	return compared >= cacheResetWarnMinCompared && drops*100 >= compared*cacheResetWarnPercent
+}
+
+func cacheResetWarningsFrom(total LabelUsage, byParent []ForkParentUsage) []CacheResetWarning {
+	var out []CacheResetWarning
+	for _, p := range byParent {
+		if !meetsCacheResetWarnThreshold(p.CacheComparedTurns, p.CacheDropCount) {
+			continue
+		}
+		out = append(out, CacheResetWarning{
+			Scope:                  "fork_parent",
+			ParentSession:          p.ParentSession,
+			ParentUnit:             p.ParentUnit,
+			Harness:                p.Harness,
+			Model:                  p.Model,
+			ForkCount:              p.ForkCount,
+			PeakConcurrentForks:    p.PeakConcurrentForks,
+			CacheDropCount:         p.CacheDropCount,
+			CacheComparedTurns:     p.CacheComparedTurns,
+			CacheDropToParentCount: p.CacheDropToParentCount,
+			CacheDropLostTokens:    p.CacheDropLostTokens,
+			ResetRate:              p.ResetRate,
+		})
+	}
+	if meetsCacheResetWarnThreshold(total.CacheComparedTurns, total.CacheDropCount) {
+		out = append(out, CacheResetWarning{
+			Scope:                  "run",
+			CacheDropCount:         total.CacheDropCount,
+			CacheComparedTurns:     total.CacheComparedTurns,
+			CacheDropToParentCount: total.CacheDropToParentCount,
+			CacheDropLostTokens:    total.CacheDropLostTokens,
+			ResetRate:              float64(total.CacheDropCount) / float64(total.CacheComparedTurns),
+		})
+	}
+	return out
+}
+
+func (st *runState) cacheResetWarnings(run RunID) []CacheResetWarning {
+	if st == nil || (len(st.usageOrder) == 0 && len(st.coordSpans) == 0) {
+		return nil
+	}
+	return st.usageReport(run, "", nil, nil).CacheResetWarnings
 }

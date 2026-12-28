@@ -127,7 +127,7 @@ func (c *cli) fanout(source *Engine, run RunID, f *flags) int {
 			// coordinator gives it, as the run's person would.
 			lead = fmt.Sprintf("Drive this workflow run until its person gate %s is answered. Start sub-agents whenever it asks you to. When it presents that gate, answer it yourself, choosing from its choices as the person who started the run would, with the answer command it prints. Answer no other question meant for a person.\n", target.State)
 		}
-		prompt := lead + toolWorkdirAdvice(fork.Workspace) + engine.workspaceCommand(fork.Workspace, engine.opts.VerbLine(run, "next", "--until-unit", target.Unit)) + "\n"
+		prompt := lead + toolWorkdirAdvice(engine.opts.caller.Harness, fork.Workspace) + engine.workspaceCommand(fork.Workspace, engine.opts.VerbLine(run, "next", "--until-unit", target.Unit)) + "\n"
 		brief := filepath.Join(dir, "brief.txt")
 		jobs[i] = fanoutJob{Target: target, Fork: fork, Engine: engine, Directory: dir, Brief: prompt, Command: expandFanoutArgv(argv, fork, target.Unit, brief, prompt)}
 	}

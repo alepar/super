@@ -4,9 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 )
 
 // Allocated artifact paths (artifact-identity A1-A3).
@@ -44,7 +45,8 @@ func (c *cycle) artifactDir(in *instance, producer *node) (string, error) {
 	}
 	sum := sha256.Sum256([]byte(id))
 	dir := filepath.Join(rec, "artifacts", string(b)+"-"+hex.EncodeToString(sum[:6]))
-	return dir, os.MkdirAll(dir, 0o755)
+	root := safefs.AnchorRoot(dir, c.trustedRoots()...)
+	return dir, safefs.MkdirAll(root, dir, 0o755)
 }
 
 // artifactPath is a's path as instance in sees it: the path the producer's

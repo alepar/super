@@ -744,7 +744,8 @@ func TestAgyHeadlessReadAndReadTail(t *testing.T) {
 		)
 		got := read(pDrop)
 		if got.Usage.FirstTurnInputTokens != 200 || got.Usage.FirstTurnCacheReadTokens != 10000 ||
-			got.Usage.LastTurnContextTokens != 9600 || got.Usage.CacheDropCount != 1 || got.Usage.CacheDropLostTokens != 7000 {
+			got.Usage.LastTurnContextTokens != 9600 || got.Usage.CacheComparedTurns != 2 ||
+			got.Usage.CacheDropCount != 2 || got.Usage.CacheDropLostTokens != 12300 {
 			t.Fatalf("agy drop telemetry = %+v", got.Usage)
 		}
 

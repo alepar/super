@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/alepar/super-workflow/docs/proposals/go-api/harness"
+	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/safefs"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/internal/testgit"
 	"github.com/alepar/super-workflow/docs/proposals/go-api/wf"
 )
@@ -1445,4 +1446,201 @@ func TestFenceOfARecordedLaunchIsWithdrawn(t *testing.T) {
 	if res := waitStatus(t, r, p, req, wf.DetachedPresent); res.Exit != 0 || res.Stdout != "done\n" {
 		t.Fatalf("result %+v, want the adopted launch's exit 0 and stdout done", res)
 	}
+}
+
+func TestDetachedSymlinkHardening(t *testing.T) {
+	if !detachedSupported {
+		t.Skip("the detached runner is unsupported on this OS")
+	}
+
+	extDir := t.TempDir()
+	sentinel := filepath.Join(extDir, "external.txt")
+	wantBody := []byte("detached sentinel bytes - must remain untouched\n")
+	if err := os.WriteFile(sentinel, wantBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixed := time.Date(2024, 6, 7, 8, 9, 10, 0, time.UTC)
+	if err := os.Chtimes(sentinel, fixed, fixed); err != nil {
+		t.Fatal(err)
+	}
+	st0, err := os.Lstat(sentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMod := st0.ModTime()
+	dangling := filepath.Join(extDir, "dangling.txt")
+
+	checkSentinel := func(where string) {
+		t.Helper()
+		st, err := os.Lstat(sentinel)
+		if err != nil || !st.Mode().IsRegular() {
+			t.Fatalf("%s: sentinel stat = %v, %v", where, st, err)
+		}
+		if !st.ModTime().Equal(wantMod) {
+			t.Fatalf("%s: sentinel mtime changed: got %v, want %v", where, st.ModTime(), wantMod)
+		}
+		b, err := os.ReadFile(sentinel)
+		if err != nil || string(b) != string(wantBody) {
+			t.Fatalf("%s: sentinel body changed: got %q, err=%v", where, b, err)
+		}
+		if _, err := os.Lstat(dangling); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: dangling target created: err=%v", where, err)
+		}
+	}
+
+	t.Run("log_symlink_refuses_start", func(t *testing.T) {
+		runDir := t.TempDir()
+		req := reqIn(t, runDir, "true")
+		if err := os.MkdirAll(filepath.Dir(req.LogPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(sentinel, req.LogPath); err != nil {
+			t.Fatal(err)
+		}
+		r := DetachedRunner(testBin(t))
+		if _, err := r.Start(req); !errors.Is(err, safefs.ErrUnsafePath) {
+			t.Fatalf("Start with symlinked .log = %v, want ErrUnsafePath", err)
+		}
+		checkSentinel("symlinked .log")
+	})
+
+	t.Run("alive_out_and_tmp_symlinks_preserve_external_target", func(t *testing.T) {
+		runDir := t.TempDir()
+		req := reqIn(t, runDir, "sh", "-c", "head -c 100000 /dev/zero | tr '\\0' z; echo tail-ok")
+		effDir := filepath.Dir(req.ResultPath)
+		if err := os.MkdirAll(effDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Plant symlinks at .alive, .out, .json, .json.tmp, and .proc.tmp.
+		for _, target := range []string{
+			alivePath(req.ResultPath),
+			req.ResultPath + ".out",
+			req.ResultPath,
+			req.ResultPath + ".tmp",
+			req.ProcPath + ".tmp",
+		} {
+			if err := os.Symlink(sentinel, target); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// heartbeat() and readResult() must ignore/refuse planted symlinks.
+		if present, fresh := heartbeat(req.ResultPath); present || fresh {
+			t.Fatalf("heartbeat followed .alive symlink: present=%v fresh=%v", present, fresh)
+		}
+		if _, ok, err := readResult(req.ResultPath); !errors.Is(err, safefs.ErrUnsafePath) || ok {
+			t.Fatalf("readResult over symlink = (ok=%v, err=%v), want ErrUnsafePath", ok, err)
+		}
+		checkSentinel("pre-run probes")
+
+		// RunDetached directly replaces .alive, .proc, .out, and .json atomically without touching sentinel.
+		var out, errb bytes.Buffer
+		args := []string{
+			"--root", runDir,
+			"--result", req.ResultPath,
+			"--proc", req.ProcPath,
+			"--dir", req.Dir,
+			"--heartbeat", "25ms",
+			"--", "sh", "-c", "head -c 100000 /dev/zero | tr '\\0' z; echo tail-ok",
+		}
+		if code := RunDetached(args, &out, &errb); code != 0 {
+			t.Fatalf("RunDetached code=%d stderr=%q", code, errb.String())
+		}
+		checkSentinel("RunDetached over planted symlinks")
+
+		res, ok, err := readResult(req.ResultPath)
+		if err != nil || !ok || res.Exit != 0 || res.Output == "" {
+			t.Fatalf("readResult after RunDetached = (%+v, %v, %v)", res, ok, err)
+		}
+		stOut, err := os.Lstat(res.Output)
+		if err != nil || !stOut.Mode().IsRegular() {
+			t.Fatalf(".out mode = %v, %v; want regular file", stOut, err)
+		}
+	})
+
+	t.Run("foreign_terminate_over_sabotaged_stop_still_stops_runner", func(t *testing.T) {
+		oldBeat := heartbeatEvery
+		heartbeatEvery = 40 * time.Millisecond
+		t.Cleanup(func() { heartbeatEvery = oldBeat })
+
+		for _, mode := range []string{"symlink_loop", "obstructing_dir"} {
+			t.Run(mode, func(t *testing.T) {
+				runDir := t.TempDir()
+				req := reqIn(t, runDir, "sleep", "30")
+				effDir := filepath.Dir(req.ResultPath)
+				if err := os.MkdirAll(effDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				// Launch runner directly in a background goroutine/process via command.
+				cmd := exec.Command(testBin(t), DetachedVerb,
+					"--root", runDir,
+					"--result", req.ResultPath,
+					"--proc", req.ProcPath,
+					"--dir", req.Dir,
+					"--heartbeat", heartbeatEvery.String(),
+					"--", "sleep", "30")
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+					_ = cmd.Wait()
+				})
+				waitAlive(t, req)
+
+				// Rewrite proc record with a foreign PidNS so Terminate takes the file-based .stop path.
+				if err := writeJSON(req.ProcPath, procRecord{
+					Pid:        cmd.Process.Pid,
+					Pgid:       cmd.Process.Pid,
+					StartTicks: 1,
+					PidNS:      "pid:[foreign-namespace-test]",
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				sp := stopPath(req.ResultPath)
+				if mode == "symlink_loop" {
+					peer := sp + ".peer"
+					if err := os.Symlink(peer, sp); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(sp, peer); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					sub := filepath.Join(sp, "nested")
+					if err := os.MkdirAll(sub, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(sentinel, filepath.Join(sub, "trap")); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(sub, 0o500); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(sp, 0o500); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				r := DetachedRunner(testBin(t))
+				p := wf.DetachedProcess{Pid: cmd.Process.Pid, Pgid: cmd.Process.Pid, StartTicks: 1}
+				if err := r.Terminate(p, req); err != nil {
+					t.Fatalf("Terminate(%s): %v", mode, err)
+				}
+				checkSentinel("Terminate " + mode)
+
+				done := make(chan error, 1)
+				go func() { done <- cmd.Wait() }()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("runner did not exit after foreign Terminate (%s)", mode)
+				}
+			})
+		}
+	})
 }

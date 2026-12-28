@@ -9,18 +9,19 @@ import (
 	"github.com/alepar/super-workflow/docs/proposals/go-api/mcpgw"
 )
 
-func TestCatalogDigestOrderAndReadOnlySeedInvariance(t *testing.T) {
+func TestCatalogDigestOrderMetaAndPageSizeInvariance(t *testing.T) {
 	c1 := []mcpgw.Server{
 		{
-			Name:         "beta",
-			Version:      "1.0",
-			ReadOnlySeed: false,
+			Name:     "beta",
+			Version:  "1.0",
+			PageSize: 0,
 			Tools: []mcpgw.Tool{
 				{
 					Name:        "z_tool",
 					Description: "z",
 					InputSchema: json.RawMessage(`{ "type": "object", "properties": { "b": {"type":"string"}, "a": {"type":"integer"} } }`),
 					Annotations: json.RawMessage(`{"readOnlyHint": true, "destructiveHint": false}`),
+					Meta:        json.RawMessage(`{ "ui": { "order": 2 }, "vendor": "acme" }`),
 				},
 				{
 					Name:        "a_tool",
@@ -32,12 +33,13 @@ func TestCatalogDigestOrderAndReadOnlySeedInvariance(t *testing.T) {
 		{
 			Name:         "alpha.v1",
 			Instructions: "use carefully",
-			ReadOnlySeed: false,
+			PageSize:     2,
 			Tools: []mcpgw.Tool{
 				{
 					Name:         "ping",
 					InputSchema:  json.RawMessage(`{"type":"object"}`),
 					OutputSchema: json.RawMessage(`null`),
+					Meta:         json.RawMessage(`null`),
 				},
 			},
 		},
@@ -47,7 +49,7 @@ func TestCatalogDigestOrderAndReadOnlySeedInvariance(t *testing.T) {
 		{
 			Name:         "alpha.v1",
 			Instructions: "use carefully",
-			ReadOnlySeed: true, // excluded from CatalogDigest
+			PageSize:     50, // excluded from CatalogDigest
 			Tools: []mcpgw.Tool{
 				{
 					Name:        "ping",
@@ -56,9 +58,9 @@ func TestCatalogDigestOrderAndReadOnlySeedInvariance(t *testing.T) {
 			},
 		},
 		{
-			Name:         "beta",
-			Version:      "1.0",
-			ReadOnlySeed: true,
+			Name:     "beta",
+			Version:  "1.0",
+			PageSize: 10, // excluded from CatalogDigest
 			Tools: []mcpgw.Tool{
 				{
 					Name:        "a_tool",
@@ -70,6 +72,7 @@ func TestCatalogDigestOrderAndReadOnlySeedInvariance(t *testing.T) {
 					Description: "z",
 					InputSchema: json.RawMessage(`{"properties":{"a":{"type":"integer"},"b":{"type":"string"}},"type":"object"}`),
 					Annotations: json.RawMessage(`{"destructiveHint":false,"readOnlyHint":true}`),
+					Meta:        json.RawMessage(`{"vendor":"acme","ui":{"order":2}}`),
 				},
 			},
 		},
@@ -87,13 +90,23 @@ func TestCatalogDigestOrderAndReadOnlySeedInvariance(t *testing.T) {
 		t.Fatalf("CatalogDigest mismatch: %q vs %q", d1, d2)
 	}
 
-	// Changing a tool schema must change CatalogDigest.
+	// Changing Tool.Meta must change CatalogDigest.
+	c2[1].Tools[1].Meta = json.RawMessage(`{"vendor":"acme","ui":{"order":3}}`)
+	dMeta, err := mcpgw.CatalogDigest(c2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dMeta == d1 {
+		t.Fatal("CatalogDigest did not change when Tool.Meta changed")
+	}
+
+	// Changing a tool schema/description must change CatalogDigest.
 	c2[1].Tools[0].Description = "changed"
 	d3, err := mcpgw.CatalogDigest(c2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d3 == d1 {
+	if d3 == d1 || d3 == dMeta {
 		t.Fatal("CatalogDigest did not change when tool description changed")
 	}
 }
@@ -316,5 +329,84 @@ func TestFilterCatalogLeadingDoubleUnderscoreServerRules(t *testing.T) {
 	}
 	if len(unknownAllow) != 0 {
 		t.Fatalf("unknown __missing allow = %+v, want empty catalog", unknownAllow)
+	}
+}
+
+func TestCatalogDigestToolMetaAndServerPageSize(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object"}`)
+	base := []mcpgw.Server{
+		{
+			Name:     "alpha",
+			PageSize: 1,
+			Tools: []mcpgw.Tool{
+				{
+					Name:        "search",
+					InputSchema: schema,
+					Meta:        json.RawMessage(`{"b":2,"a":1}`),
+				},
+			},
+		},
+	}
+	reorderedAndRepaged := []mcpgw.Server{
+		{
+			Name:     "alpha",
+			PageSize: 50, // transport-only pagination size must not perturb CatalogDigest
+			Tools: []mcpgw.Tool{
+				{
+					Name:        "search",
+					InputSchema: schema,
+					Meta:        json.RawMessage(`{ "a" : 1 , "b" : 2 }`),
+				},
+			},
+		},
+	}
+	changedMeta := []mcpgw.Server{
+		{
+			Name: "alpha",
+			Tools: []mcpgw.Tool{
+				{
+					Name:        "search",
+					InputSchema: schema,
+					Meta:        json.RawMessage(`{"a":1,"b":3}`),
+				},
+			},
+		},
+	}
+
+	dBase, err := mcpgw.CatalogDigest(base)
+	if err != nil {
+		t.Fatalf("CatalogDigest(base): %v", err)
+	}
+	dRepaged, err := mcpgw.CatalogDigest(reorderedAndRepaged)
+	if err != nil {
+		t.Fatalf("CatalogDigest(reorderedAndRepaged): %v", err)
+	}
+	if dBase != dRepaged {
+		t.Fatalf("CatalogDigest changed across canonical Tool.Meta or Server.PageSize: %q vs %q", dBase, dRepaged)
+	}
+
+	dChanged, err := mcpgw.CatalogDigest(changedMeta)
+	if err != nil {
+		t.Fatalf("CatalogDigest(changedMeta): %v", err)
+	}
+	if dBase == dChanged {
+		t.Fatalf("CatalogDigest ignored Tool.Meta change: %q", dBase)
+	}
+
+	// Non-object Tool.Meta must fail catalog validation.
+	badMeta := []mcpgw.Server{
+		{
+			Name: "alpha",
+			Tools: []mcpgw.Tool{
+				{
+					Name:        "search",
+					InputSchema: schema,
+					Meta:        json.RawMessage(`["not-an-object"]`),
+				},
+			},
+		},
+	}
+	if _, err := mcpgw.CatalogDigest(badMeta); !errors.Is(err, mcpgw.ErrCatalogInvalid) {
+		t.Fatalf("CatalogDigest(non-object Tool.Meta) = %v, want ErrCatalogInvalid", err)
 	}
 }
