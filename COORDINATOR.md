@@ -140,12 +140,16 @@ effective options on stderr as `run <id> options: <json>`.
 Reusable TOML run profiles (`profiles.toml`) bundle `model_map`, `params`,
 typed `options`, `[profiles.<name>.headless]` settings, and per-definition
 `[profiles.<name>.workflows.<def>]` overrides so multi-harness setups need not
-repeat long flag lists. On `workflow run <def>`, profile discovery searches in
-user-first order:
+repeat long flag lists. `workflow run <def>` and `workflow profiles` use the
+same user-first discovery order.
+
 1. `--profile-file <file>` (loads only that file; requires `--profile <name>` unless the file sets `default`),
-2. `${XDG_CONFIG_HOME:-$HOME/.config}/super/profiles.toml` (`user`, falling back to `${XDG_CONFIG_HOME:-$HOME/.config}/super-workflow/profiles.toml` when absent),
+2. The first present user file under `${XDG_CONFIG_HOME:-$HOME/.config}` (`user`). The candidates are the binary's optional `MainConfig.UserProfilePath` (for example `super/super-code/profiles.toml`), then `super/profiles.toml`, then `super-workflow/profiles.toml`.
 3. `<workspace>/.super/profiles.toml` (`repo`, falling back to `<workspace>/.super-workflow/profiles.toml` when absent, or `MainConfig.RepoProfilePath` on a named binary).
 
+The selected user file supplies all user profiles and the user default.
+If a name is missing from that file, lookup can still find it in the repo.
+An unreadable or malformed selected file stops lookup.
 A user profile shadows a repo profile of the same name (`user` `default` also
 takes precedence over `repo` `default`; `default = "none"` disables any
 repo-level default). Select a profile explicitly with

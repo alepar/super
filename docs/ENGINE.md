@@ -106,13 +106,22 @@ automatically through `wf.Main` / `wf.MainWith` (`wf.LoadProfileCatalog`,
 `wf.ResolveProfile`, `wf.RenderProfilesCatalog`) without custom config parsers:
 
 - **Lookup order (user-first):** `--profile-file <path>` (exclusive when passed)
-  > `${XDG_CONFIG_HOME:-$HOME/.config}/super/profiles.toml` (`user`, falling back
-  to `${XDG_CONFIG_HOME:-$HOME/.config}/super-workflow/profiles.toml` when absent)
+  > the selected user file
   > `<workspace>/<MainConfig.RepoProfilePath>` (`repo`, defaulting to
   `wf.DefaultRepoProfilePath` = `.super/profiles.toml`, with fallback to
   `.super-workflow/profiles.toml` when the default path is used and
   `.super/profiles.toml` does not exist). Branded single-workflow binaries can
   customize `MainConfig.RepoProfilePath` (for example `".superpowers/profiles.toml"`).
+- **User file selection:** For runs and `workflow profiles`, the engine uses
+  the first present file under `${XDG_CONFIG_HOME:-$HOME/.config}` in this order:
+  `wf.MainConfig.UserProfilePath` (optional, for example
+  `"super/super-code/profiles.toml"`), `super/profiles.toml`, then
+  `super-workflow/profiles.toml`. Set the same relative path through
+  `wf.ProfileLookupOptions.UserProfilePath` when calling the profile APIs
+  directly. One user file supplies all user profiles and the user default.
+  If a name is missing from that file, normal repository lookup still applies.
+  An unreadable or malformed user file stops lookup. An explicit
+  `--profile-file` bypasses discovery, and disabled profiles skip lookup.
 - **Automatic parameter, options, model, and headless feeding:** Standard
   `d.Param(...)` declarations and typed `wf.Options[T]` (`Registration.DefaultOptions`)
   participate automatically in `[profiles.<name>.params]`,
@@ -140,7 +149,7 @@ automatically through `wf.Main` / `wf.MainWith` (`wf.LoadProfileCatalog`,
 - **Test isolation:** Downstream CLI test suites should isolate
   `XDG_CONFIG_HOME` to a temporary directory in `TestMain` (or pass
   `--no-profile` in `wf.CLI` / `wf.CLIWithEnv` invocations) so a developer's
-  personal `~/.config/super/profiles.toml` never alters test runs.
+  personal profile files never alter test runs.
 
 ### Run budget
 

@@ -132,6 +132,7 @@ type ProfileHeadless struct {
 // search for profiles.toml.
 type ProfileLookupOptions struct {
 	ProfileFile     string      // explicit --profile-file (if non-empty, only this file is loaded)
+	UserProfilePath string      // optional path relative to the user config root, preferred over shared and legacy user files
 	Workspace       string      // absolute workspace root for repo-local fallback
 	RepoProfilePath string      // workspace-relative fallback (default DefaultRepoProfilePath)
 	Env             harness.Env // environment reader for XDG_CONFIG_HOME / HOME (nil -> os.Getenv)
@@ -777,17 +778,21 @@ func decodeAndValidateProfileFile(path string, raw []byte) (ProfileFile, error) 
 	return pf, nil
 }
 
-func pickPreferredOrLegacyFile(preferred, legacy string) string {
+func pickPreferredFile(preferred string, fallbacks ...string) string {
+	// A stat error other than absence is surfaced when the selected file is loaded.
 	if _, err := os.Stat(preferred); !errors.Is(err, os.ErrNotExist) {
 		return preferred
 	}
-	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
-		return legacy
+	for _, fallback := range fallbacks {
+		if _, err := os.Stat(fallback); !errors.Is(err, os.ErrNotExist) {
+			return fallback
+		}
 	}
 	return preferred
 }
 
-func userProfilePath(env harness.Env) string {
+func userProfilePath(opts ProfileLookupOptions) string {
+	env := opts.Env
 	if env == nil {
 		env = os.Getenv
 	}
@@ -799,10 +804,12 @@ func userProfilePath(env harness.Env) string {
 	} else {
 		return ""
 	}
-	return pickPreferredOrLegacyFile(
-		filepath.Join(base, userProfileSubdir, profileFileName),
-		filepath.Join(base, legacyUserProfileSubdir, profileFileName),
-	)
+	shared := filepath.Join(base, userProfileSubdir, profileFileName)
+	legacy := filepath.Join(base, legacyUserProfileSubdir, profileFileName)
+	if opts.UserProfilePath != "" {
+		return pickPreferredFile(filepath.Join(base, filepath.FromSlash(opts.UserProfilePath)), shared, legacy)
+	}
+	return pickPreferredFile(shared, legacy)
 }
 
 func repoProfilePath(opts ProfileLookupOptions) string {
@@ -812,7 +819,7 @@ func repoProfilePath(opts ProfileLookupOptions) string {
 	if opts.RepoProfilePath != "" && opts.RepoProfilePath != DefaultRepoProfilePath {
 		return filepath.Join(opts.Workspace, filepath.FromSlash(opts.RepoProfilePath))
 	}
-	return pickPreferredOrLegacyFile(
+	return pickPreferredFile(
 		filepath.Join(opts.Workspace, filepath.FromSlash(DefaultRepoProfilePath)),
 		filepath.Join(opts.Workspace, filepath.FromSlash(legacyRepoProfilePath)),
 	)
@@ -868,7 +875,7 @@ func loadProfileSources(opts ProfileLookupOptions) ([]loadedProfileSource, error
 	}
 
 	var out []loadedProfileSource
-	if userPath := userProfilePath(opts.Env); userPath != "" {
+	if userPath := userProfilePath(opts); userPath != "" {
 		s, err := loadOptionalProfileSource("user", userPath)
 		if err != nil {
 			return nil, err
@@ -1105,7 +1112,7 @@ func ResolveProfile(name, defName string, opts ProfileLookupOptions) (*ResolvedP
 	}
 
 	var sources []loadedProfileSource
-	if userPath := userProfilePath(opts.Env); userPath != "" {
+	if userPath := userProfilePath(opts); userPath != "" {
 		uSrc, err := loadOptionalProfileSource("user", userPath)
 		if err != nil {
 			return nil, err
@@ -1265,6 +1272,15 @@ func profilesCommand(c *cli, row Subcommand, args []string) int {
 	profileFile := fs.String("profile-file", "", "load only this profiles.toml file")
 	workspace := fs.String("workspace", c.workspace, "workspace directory for repo-local profiles.toml fallback")
 	asJSON := fs.Bool("json", false, "print ProfileCatalog as JSON")
+	fs.Usage = func() {
+		fmt.Fprintln(c.stderr, "Usage of profiles:")
+		fs.PrintDefaults()
+		fmt.Fprintln(c.stderr, "User profiles come from the first present file under XDG_CONFIG_HOME or $HOME/.config.")
+		if c.cfg.UserProfilePath != "" {
+			fmt.Fprintf(c.stderr, "  %s\n", c.cfg.UserProfilePath)
+		}
+		fmt.Fprintf(c.stderr, "  %s/%s\n  %s/%s\n", userProfileSubdir, profileFileName, legacyUserProfileSubdir, profileFileName)
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
@@ -1279,12 +1295,7 @@ func profilesCommand(c *cli, row Subcommand, args []string) int {
 	if err != nil {
 		return c.failf(exitUsage, "profiles: --workspace %s: %v", ws, err)
 	}
-	cat, err := LoadProfileCatalog(ProfileLookupOptions{
-		ProfileFile:     *profileFile,
-		Workspace:       absWS,
-		RepoProfilePath: c.cfg.RepoProfilePath,
-		Env:             c.env,
-	})
+	cat, err := LoadProfileCatalog(c.profileLookupOptions(*profileFile, absWS))
 	if err != nil {
 		return c.failf(exitUsage, "profiles: %v", err)
 	}
@@ -1293,6 +1304,16 @@ func profilesCommand(c *cli, row Subcommand, args []string) int {
 	}
 	fmt.Fprint(c.stdout, RenderProfilesCatalog(cat))
 	return exitOK
+}
+
+func (c *cli) profileLookupOptions(profileFile, workspace string) ProfileLookupOptions {
+	return ProfileLookupOptions{
+		ProfileFile:     profileFile,
+		UserProfilePath: c.cfg.UserProfilePath,
+		Workspace:       workspace,
+		RepoProfilePath: c.cfg.RepoProfilePath,
+		Env:             c.env,
+	}
 }
 
 func validateRunProfileFlags(f *flags) error {
@@ -1366,12 +1387,7 @@ func (c *cli) takeResumeBoundaryModelMap(verb, stateDir string, run RunID, f *fl
 	if err != nil {
 		return c.failf(exitInfra, "%s: %v", verb, err)
 	}
-	resolved, err := ResolveProfile(f.profile, defName, ProfileLookupOptions{
-		ProfileFile:     f.profileFile,
-		Workspace:       absWS,
-		RepoProfilePath: c.cfg.RepoProfilePath,
-		Env:             c.env,
-	})
+	resolved, err := ResolveProfile(f.profile, defName, c.profileLookupOptions(f.profileFile, absWS))
 	if err != nil {
 		return c.failf(exitUsage, "%s: %v", verb, err)
 	}

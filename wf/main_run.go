@@ -161,10 +161,13 @@ type MainConfig struct {
 	// .superpowers/install-manifest.json), which only the checkpoint can
 	// supply, unlike InstalledBinary, which the running build can.
 	SnapshotFiles []string
+	// UserProfilePath is the optional application-specific profiles.toml path
+	// relative to XDG_CONFIG_HOME or, when unset, $HOME/.config. The first
+	// present path wins: UserProfilePath, super/profiles.toml, then
+	// super-workflow/profiles.toml. For example, "super/super-code/profiles.toml".
+	UserProfilePath string
 	// RepoProfilePath is the workspace-relative fallback path for profiles.toml
-	// when a profile is not found in the user config file
-	// (${XDG_CONFIG_HOME:-$HOME/.config}/super/profiles.toml, falling back to
-	// ${XDG_CONFIG_HOME:-$HOME/.config}/super-workflow/profiles.toml).
+	// when a profile is not found in the selected user config file.
 	// Empty defaults to ".super/profiles.toml" (falling back to
 	// ".super-workflow/profiles.toml" when absent).
 	// For example, a named binary may set ".superpowers/profiles.toml".
@@ -379,9 +382,9 @@ var Subcommands = []Subcommand{
 			fs.BoolVar(&f.snapshots, "snapshots", false, "record portable world checkpoints for rewind and fanout")
 			fs.Var(&f.params, "param", "run parameter k=v (repeatable)")
 			fs.StringVar(&f.options, "options", "", "JSON file holding the definition's options")
-			fs.StringVar(&f.profile, "profile", "", "named run profile from profiles.toml (or \"none\" to disable)")
+			fs.StringVar(&f.profile, "profile", "", "named run profile (see the profiles command) or \"none\" to disable")
 			fs.StringVar(&f.profileFile, "profile-file", "", "load run profiles exclusively from this profiles.toml file")
-			fs.BoolVar(&f.noProfile, "no-profile", false, "disable loading profiles.toml defaults for this run")
+			fs.BoolVar(&f.noProfile, "no-profile", false, "disable profile loading for this run")
 			fs.StringVar(&f.workspace, "workspace", "", "workspace directory (default: the current directory)")
 			fs.Func("run-id", "run id (resumes when its journal exists)", runIDFlag(&f.runID))
 			fs.Var(&f.modelMap, "model-map", "tier, all, model or @label[.effort|.harness] = value[,...] (repeatable): the models, efforts and target harnesses the run spawns with")
@@ -548,7 +551,7 @@ var Subcommands = []Subcommand{
 		define: func(fs *flag.FlagSet, f *flags) {
 			fs.BoolVar(&f.adopt, "adopt", false, "adopt a changed definition with no declared Migration when every live state still exists with the same kind and result type (journaled as migrated)")
 			fs.Var(&f.modelMap, "model-map", "tier, all, model or @label[.effort|.harness] = value[,...] (repeatable): the models, efforts and target harnesses the run spawns from this resume on")
-			fs.StringVar(&f.profile, "profile", "", "named run profile from profiles.toml to apply from this resume on")
+			fs.StringVar(&f.profile, "profile", "", "named run profile to apply from this resume on (see the profiles command)")
 			fs.StringVar(&f.profileFile, "profile-file", "", "load run profiles exclusively from this profiles.toml file (requires --profile)")
 			fs.StringVar(&f.budget, "budget", "", "turns=N,tokens=N,wall=D: the run budget from this resume on, each named limit replaced (0: no limit); journaled")
 			fs.StringVar(&f.operator, "operator", "", "who clears the stop: your name as the run's operator (journaled)")
@@ -2765,12 +2768,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 	explicitProfile := f.profile != "" && f.profile != form.ProfileNone
 	var resolvedProf *ResolvedProfile
 	if !f.noProfile && f.profile != form.ProfileNone {
-		resolvedProf, err = ResolveProfile(f.profile, d.name, ProfileLookupOptions{
-			ProfileFile:     f.profileFile,
-			Workspace:       workspace,
-			RepoProfilePath: c.cfg.RepoProfilePath,
-			Env:             c.env,
-		})
+		resolvedProf, err = ResolveProfile(f.profile, d.name, c.profileLookupOptions(f.profileFile, workspace))
 		if err != nil {
 			return c.failf(exitUsage, "run: %v", err)
 		}

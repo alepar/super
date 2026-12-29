@@ -657,7 +657,8 @@ func TestProfileCrossHarnessBarrierLiveAttachAndResumeSafety(t *testing.T) {
 	next := a.To(done, "ok")
 	a.Route(func(clAnswer, wf.Ctx) wf.Edge[roastState] { return next }, next)
 
-	cfg := wf.MainConfig{Defs: []wf.Registration{{Def: d}}}
+	const appPath = "my-app/profiles.toml"
+	cfg := wf.MainConfig{Defs: []wf.Registration{{Def: d}}, UserProfilePath: appPath}
 	ws, state, xdg := t.TempDir(), t.TempDir(), t.TempDir()
 
 	// Seed CODEX_HOME models_cache.json with gpt-5.4 so live model discovery is exercised!
@@ -668,7 +669,7 @@ func TestProfileCrossHarnessBarrierLiveAttachAndResumeSafety(t *testing.T) {
 	t.Setenv("CODEX_HOME", codexHome)
 	hn.ResetModelDiscoveryCache()
 
-	userFile := filepath.Join(xdg, "super", "profiles.toml")
+	userFile := filepath.Join(xdg, appPath)
 	writeProfileTOML(t, userFile, `
 default = "codex-roast"
 
@@ -1885,4 +1886,136 @@ func TestProfileLegacyPathFallbackAndPrecedence(t *testing.T) {
 			t.Fatalf("preferred .super/profiles.toml did not win over legacy (%d): %s", code2, errOut2)
 		}
 	})
+}
+
+func TestAppUserProfileSelection(t *testing.T) {
+	const appPath = "my-app/settings/profiles.toml"
+	ws, xdg, home := t.TempDir(), t.TempDir(), t.TempDir()
+	app := filepath.Join(xdg, appPath)
+	canonical := filepath.Join(xdg, "super", "profiles.toml")
+	legacy := filepath.Join(xdg, "super-workflow", "profiles.toml")
+	homeApp := filepath.Join(home, ".config", appPath)
+	repo := filepath.Join(ws, ".super", "profiles.toml")
+	writeProfileTOML(t, app, "default = \"app\"\n[profiles.app]\n")
+	writeProfileTOML(t, canonical, "default = \"canonical\"\n[profiles.canonical]\n[profiles.shared]\n")
+	writeProfileTOML(t, legacy, "default = \"legacy\"\n[profiles.legacy]\n")
+	writeProfileTOML(t, homeApp, "default = \"home-app\"\n[profiles.home-app]\n")
+	writeProfileTOML(t, repo, "[profiles.shared]\n")
+
+	env := map[string]string{"XDG_CONFIG_HOME": xdg, "HOME": home}
+	opts := wf.ProfileLookupOptions{
+		Workspace:       ws,
+		UserProfilePath: appPath,
+		Env:             func(k string) string { return env[k] },
+	}
+	checkDefault := func(wantName, wantFile string) {
+		t.Helper()
+		rp, err := wf.ResolveProfile("", "feat", opts)
+		if err != nil || rp == nil || rp.Name != wantName || rp.File != wantFile || rp.Source != "user" {
+			t.Fatalf("ResolveProfile default = (%+v, %v), want %q from %s", rp, err, wantName, wantFile)
+		}
+	}
+
+	checkDefault("app", app)
+	cat, err := wf.LoadProfileCatalog(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.Searched) != 2 || cat.Searched[0] != (wf.ProfileSource{Kind: "user", Path: app, Exists: true}) ||
+		len(cat.Profiles) != 2 || cat.Default != "app" || cat.DefaultSource != "user" {
+		t.Fatalf("catalog = %+v, want app and repo profiles", cat)
+	}
+	for _, name := range []string{"canonical", "legacy"} {
+		if rp, err := wf.ResolveProfile(name, "feat", opts); err == nil || rp != nil {
+			t.Errorf("ResolveProfile(%q) = (%+v, %v), want unknown profile", name, rp, err)
+		}
+	}
+	rp, err := wf.ResolveProfile("shared", "feat", opts)
+	if err != nil || rp == nil || rp.File != repo || rp.Source != "repo" {
+		t.Fatalf("ResolveProfile(shared) = (%+v, %v), want repo fallback from %s", rp, err, repo)
+	}
+
+	opts.UserProfilePath = ""
+	checkDefault("canonical", canonical)
+	opts.UserProfilePath = appPath
+	if err := os.Remove(app); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rp, err := wf.ResolveProfile("", "feat", opts); err == nil || rp != nil {
+		t.Fatalf("ResolveProfile with directory at app path = (%+v, %v), want read error", rp, err)
+	}
+	if err := os.Remove(app); err != nil {
+		t.Fatal(err)
+	}
+	checkDefault("canonical", canonical)
+	if err := os.Remove(canonical); err != nil {
+		t.Fatal(err)
+	}
+	checkDefault("legacy", legacy)
+	delete(env, "XDG_CONFIG_HOME")
+	checkDefault("home-app", homeApp)
+}
+
+func TestAppUserProfileCLI(t *testing.T) {
+	const appPath = "my-app/profiles.toml"
+	const workflow = "app-profile-wf"
+	ws, xdg := t.TempDir(), t.TempDir()
+	app := filepath.Join(xdg, appPath)
+	explicit := filepath.Join(xdg, "explicit.toml")
+	writeProfileTOML(t, app, "default = \"app\"\n[profiles.app]\nparams = { roast-mode = \"from-app\" }\n")
+	writeProfileTOML(t, filepath.Join(xdg, "super", "profiles.toml"), "default = \"canonical\"\n[profiles.canonical]\n")
+	writeProfileTOML(t, explicit, "default = \"explicit\"\n[profiles.explicit]\n")
+
+	cfg := wf.MainConfig{
+		Defs:            []wf.Registration{{Def: buildProfileConfigDef(workflow)}},
+		UserProfilePath: appPath,
+	}
+	env := map[string]string{"XDG_CONFIG_HOME": xdg, "CLAUDECODE": "1"}
+	checkCatalog := func(wantFile string, extra ...string) {
+		t.Helper()
+		args := append([]string{"profiles", "--workspace", ws}, extra...)
+		code, out, errOut := runProfileCLI(cfg, env, args...)
+		if code != 0 || !strings.Contains(out, wantFile+" (loaded)") {
+			t.Fatalf("profiles %v exited %d, want %s loaded:\n%s\n%s", extra, code, wantFile, out, errOut)
+		}
+	}
+	run := func(extra ...string) (int, string) {
+		t.Helper()
+		args := append([]string{"run", workflow, "--workspace", ws, "--state-dir", t.TempDir(), "--param", "key=one"}, extra...)
+		code, _, errOut := runProfileCLI(cfg, env, args...)
+		return code, errOut
+	}
+
+	code, _, help := runProfileCLI(cfg, env, "profiles", "--help")
+	if code != 0 || !strings.Contains(help, appPath) {
+		t.Fatalf("profiles --help exited %d, want %s in usage:\n%s", code, appPath, help)
+	}
+	checkCatalog(app)
+	if code, errOut := run(); code != 0 || !strings.Contains(errOut, `using profile "app" (user: `+app+")") {
+		t.Fatalf("run exited %d, want app profile: %s", code, errOut)
+	}
+
+	// A malformed app file fails discovery even when the canonical file is usable.
+	// An explicit file and run opt-outs still bypass discovery.
+	writeProfileTOML(t, app, "not valid toml ===\n")
+	code, _, errOut := runProfileCLI(cfg, env, "profiles", "--workspace", ws)
+	if code != 2 || !strings.Contains(errOut, app) {
+		t.Fatalf("profiles exited %d, want configuration error from %s: %s", code, app, errOut)
+	}
+	if code, errOut := run(); code != 2 || !strings.Contains(errOut, app) {
+		t.Fatalf("run exited %d, want configuration error from %s: %s", code, app, errOut)
+	}
+	checkCatalog(explicit, "--profile-file", explicit)
+	if code, errOut := run("--profile-file", explicit, "--param", "roast-mode=quick"); code != 0 ||
+		!strings.Contains(errOut, `using profile "explicit" (flag: `+explicit+")") {
+		t.Fatalf("run with explicit file exited %d: %s", code, errOut)
+	}
+	for _, flags := range [][]string{{"--no-profile"}, {"--profile", "none"}} {
+		if code, errOut := run(append(flags, "--param", "roast-mode=quick")...); code != 0 || strings.Contains(errOut, "using profile") {
+			t.Errorf("run with %v exited %d: %s", flags, code, errOut)
+		}
+	}
 }
