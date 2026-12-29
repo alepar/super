@@ -3012,7 +3012,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 			if err != nil {
 				return c.failf(exitUsage, "run: run %s's current --model-map is refused by the harness that would bind it (%s): re-issue the boundary verb (wf resume, rewind or fork) with a corrected --model-map", live, strings.TrimPrefix(err.Error(), errBadModelMap.Error()+": "))
 			}
-			if !maps.Equal(cur.ModelMap, modelMap) || !slices.Equal(cur.LabelRules, labelRules) {
+			if !maps.Equal(cur.ModelMap, modelMap) || !slices.EqualFunc(cur.LabelRules, labelRules, LabelRule.Equal) {
 				return c.failf(exitUsage, "run: run %s is already running with --model-map %q; its map changes only at a segment boundary: stop it (wf stop), then resume it with --model-map", live, modelMapSpecText(cur.ModelMap, cur.LabelRules))
 			}
 		}
@@ -3053,7 +3053,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		if !selectProfile {
 			if len(f.modelMap) == 0 {
 				modelMap = pred.ModelMap
-				labelRules = slices.Clone(pred.LabelRules)
+				labelRules = cloneLabelRules(pred.LabelRules)
 			}
 			if !anyHeadlessFlagSet(f.set) {
 				effHeadless = pred.Headless

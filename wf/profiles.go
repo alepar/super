@@ -399,13 +399,22 @@ func validateAndBuildProfileHeadless(base *HeadlessConfig, ph *ProfileHeadless) 
 	if !layerTP.IsZero() {
 		out.Tools = out.Tools.Merge(layerTP)
 	}
-	for _, role := range slices.Sorted(maps.Keys(ph.Roles)) {
-		if !validRoleSelector(role) {
-			return nil, fmt.Errorf("roles: invalid role selector %q", role)
+	seenRoles := make(map[string]string, len(ph.Roles))
+	for _, rawRole := range slices.Sorted(maps.Keys(ph.Roles)) {
+		if !validRoleSelector(rawRole) {
+			return nil, fmt.Errorf("roles: invalid role selector %q", rawRole)
 		}
-		roleTP, roleSB, err := parseProfileRoleHeadless(ph.Roles[role])
+		role, err := form.CanonicalRoleSelector(rawRole)
 		if err != nil {
-			return nil, fmt.Errorf("roles.%s: %w", role, err)
+			return nil, fmt.Errorf("roles: invalid role selector %q: %w", rawRole, err)
+		}
+		if prev, dup := seenRoles[role]; dup {
+			return nil, fmt.Errorf("roles: duplicate role selector %q (already set as %q)", rawRole, prev)
+		}
+		seenRoles[role] = rawRole
+		roleTP, roleSB, err := parseProfileRoleHeadless(ph.Roles[rawRole])
+		if err != nil {
+			return nil, fmt.Errorf("roles.%s: %w", rawRole, err)
 		}
 		if roleSB != "" {
 			if out.RoleSandbox == nil {
@@ -419,7 +428,7 @@ func validateAndBuildProfileHeadless(base *HeadlessConfig, ph *ProfileHeadless) 
 			}
 			merged := out.RoleTools[role].Merge(roleTP)
 			if why := merged.Validate(false); why != "" {
-				return nil, fmt.Errorf("roles.%s: %s", role, why)
+				return nil, fmt.Errorf("roles.%s: %s", rawRole, why)
 			}
 			out.RoleTools[role] = merged
 		}
@@ -577,8 +586,8 @@ func overlayCLIHeadless(profileCfg *HeadlessConfig, cliCfg HeadlessConfig, set m
 
 // mergeModelMapLayers merges two parsed model-map layers without re-parsing
 // concatenated strings: higher overwrites matching unordered map keys in lower,
-// and higher's ordered @label rules precede lower's with duplicate (Label, Attr)
-// pairs deduplicated in favor of higher.
+// and higher's ordered @label rules precede lower's with duplicate
+// (selector, Attr) pairs deduplicated in favor of higher.
 func mergeModelMapLayers(higherMap map[string]string, higherRules []LabelRule, lowerMap map[string]string, lowerRules []LabelRule) (map[string]string, []LabelRule) {
 	var outMap map[string]string
 	if len(lowerMap) > 0 || len(higherMap) > 0 {
@@ -591,26 +600,26 @@ func mergeModelMapLayers(higherMap map[string]string, higherRules []LabelRule, l
 		}
 	}
 
-	type labelAttrKey struct {
-		label string
-		attr  LabelRuleAttr
+	type selectorAttrKey struct {
+		selector string
+		attr     LabelRuleAttr
 	}
 	var outRules []LabelRule
 	if len(higherRules) > 0 || len(lowerRules) > 0 {
-		seen := make(map[labelAttrKey]bool, len(higherRules)+len(lowerRules))
+		seen := make(map[selectorAttrKey]bool, len(higherRules)+len(lowerRules))
 		outRules = make([]LabelRule, 0, len(higherRules)+len(lowerRules))
 		for _, r := range higherRules {
-			k := labelAttrKey{label: r.Label, attr: r.Attr}
+			k := selectorAttrKey{selector: r.selectorKey(), attr: r.Attr}
 			if !seen[k] {
 				seen[k] = true
-				outRules = append(outRules, r)
+				outRules = append(outRules, r.Clone())
 			}
 		}
 		for _, r := range lowerRules {
-			k := labelAttrKey{label: r.Label, attr: r.Attr}
+			k := selectorAttrKey{selector: r.selectorKey(), attr: r.Attr}
 			if !seen[k] {
 				seen[k] = true
-				outRules = append(outRules, r)
+				outRules = append(outRules, r.Clone())
 			}
 		}
 	}

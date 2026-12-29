@@ -19,31 +19,47 @@ const (
 	LabelAttrHarness LabelAttr = "harness"
 )
 
-// ParsedLabelRule is one ordered @<label>[.effort|.harness]=<value> rule.
+// ParsedLabelRule is one @<label>[+<label>...][.effort|.harness]=<value> rule.
 type ParsedLabelRule struct {
-	Label string
-	Attr  LabelAttr
-	Value string
+	Labels []string
+	Attr   LabelAttr
+	Value  string
 }
 
 // ParsedModelMap holds the unordered key=value map entries and the ordered
-// @<label> routing rules parsed from one or more --model-map flag values.
+// @<label>[+<label>...] routing rules parsed from one or more --model-map flag values.
 type ParsedModelMap struct {
 	Map        map[string]string // non-@ keys only (nil when empty)
 	LabelRules []ParsedLabelRule // @ keys in exact input order (nil when empty)
 }
 
-// ErrNotLabelRuleKey refuses a key that is not @<label>[.effort|.harness].
-var ErrNotLabelRuleKey = errors.New("want @<label>, @<label>.effort, or @<label>.harness")
+// ErrNotLabelRuleKey refuses a key that is not @<label>[+<label>...][.effort|.harness].
+var ErrNotLabelRuleKey = errors.New("want @<label>[+<label>...], @<label>[+<label>...].effort, or @<label>[+<label>...].harness")
+
+// LabelSelector is the grammar of one or more '+'-joined usage labels
+// (e.g. "design", "design+roast", "design+roast+scout") with no empty or
+// duplicate segments.
+type LabelSelector struct{}
+
+func (LabelSelector) Name() string { return "label-selector" }
+
+func (LabelSelector) Samples() []string {
+	return []string{"design", "design+roast", "design+roast+scout"}
+}
+
+func (LabelSelector) Check(s string) error {
+	_, err := ParseLabelSelector(s)
+	return err
+}
 
 // LabelRuleKey is the grammar of an ordered label key in --model-map:
-// @<label>, @<label>.effort, or @<label>.harness.
+// @<label>[+<label>...], @<label>[+<label>...].effort, or @<label>[+<label>...].harness.
 type LabelRuleKey struct{}
 
 func (LabelRuleKey) Name() string { return "label-rule-key" }
 
 func (LabelRuleKey) Samples() []string {
-	return []string{"@design", "@code.effort", "@roast-design.harness"}
+	return []string{"@design", "@code.effort", "@design+roast.harness", "@design+roast+scout"}
 }
 
 func (LabelRuleKey) Check(s string) error {
@@ -69,6 +85,8 @@ func (ModelMapEntry) Samples() []string {
 		"all.effort=high",
 		"@design=Gemini Neon (High)",
 		"@code.harness=codex",
+		"@design+roast.harness=claude",
+		"@design+roast+scout=fable",
 	}
 }
 
@@ -81,43 +99,130 @@ func (ModelMapEntry) Check(s string) error {
 }
 
 func init() {
+	Register[LabelSelector]()
 	Register[LabelRuleKey]()
 	Register[ModelMapEntry]()
 }
 
-// ParseLabelRuleKey parses "@<label>", "@<label>.effort", or "@<label>.harness".
+// ParseLabelSelector parses one or more '+'-joined UsageLabels, rejecting empty
+// strings, empty segments, invalid labels, and duplicate labels within one
+// selector, and returning the canonical sorted unique label slice.
+func ParseLabelSelector(s string) ([]string, error) {
+	if s == "" {
+		return nil, fmt.Errorf("empty label selector: %w", ErrNotUsageLabel)
+	}
+	if !utf8.ValidString(s) {
+		return nil, fmt.Errorf("invalid label selector %q: %w", s, ErrInvalidUTF8)
+	}
+	parts := strings.Split(s, "+")
+	for _, part := range parts {
+		if part == "" {
+			return nil, fmt.Errorf("empty label segment in %q: %w", s, ErrNotUsageLabel)
+		}
+		if err := (UsageLabel{}).Check(part); err != nil {
+			return nil, fmt.Errorf("invalid label %q in %q: %w", part, s, err)
+		}
+	}
+	sort.Strings(parts)
+	for i := 1; i < len(parts); i++ {
+		if parts[i] == parts[i-1] {
+			return nil, fmt.Errorf("duplicate label %q in %q", parts[i], s)
+		}
+	}
+	return parts, nil
+}
+
+// FormatLabelSelector formats labels in canonical sorted deduplicated '+'-joined form.
+func FormatLabelSelector(labels []string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	if len(labels) == 1 {
+		return labels[0]
+	}
+	cp := make([]string, 0, len(labels))
+	for _, l := range labels {
+		if l != "" {
+			cp = append(cp, l)
+		}
+	}
+	if len(cp) == 0 {
+		return ""
+	}
+	sort.Strings(cp)
+	out := cp[:1]
+	for _, l := range cp[1:] {
+		if l != out[len(out)-1] {
+			out = append(out, l)
+		}
+	}
+	return strings.Join(out, "+")
+}
+
+// ParseRoleLabelSelector checks whether a headless role selector uses '+' tag
+// combination syntax. When role contains no '+', it returns (nil, false, nil)
+// so single labels and qualified state paths behave unchanged. When role
+// contains '+', it parses role via ParseLabelSelector and returns (labels, true, err).
+func ParseRoleLabelSelector(role string) ([]string, bool, error) {
+	if !strings.ContainsRune(role, '+') {
+		return nil, false, nil
+	}
+	labels, err := ParseLabelSelector(role)
+	if err != nil {
+		return nil, true, err
+	}
+	return labels, true, nil
+}
+
+// CanonicalRoleSelector returns FormatLabelSelector(labels) when role is a
+// valid '+'-combined multi-label selector, role unchanged when role contains no
+// '+', or an error when role is a malformed '+' selector.
+func CanonicalRoleSelector(role string) (string, error) {
+	labels, isMulti, err := ParseRoleLabelSelector(role)
+	if err != nil {
+		return "", err
+	}
+	if isMulti {
+		return FormatLabelSelector(labels), nil
+	}
+	return role, nil
+}
+
+// ParseLabelRuleKey parses "@<label>[+<label>...]", "@<label>[+<label>...].effort",
+// or "@<label>[+<label>...].harness".
 // For keys that do not begin with "@", isLabel is false and err is nil.
-func ParseLabelRuleKey(key string) (label string, attr LabelAttr, isLabel bool, err error) {
+func ParseLabelRuleKey(key string) (labels []string, attr LabelAttr, isLabel bool, err error) {
 	if !strings.HasPrefix(key, "@") {
-		return "", "", false, nil
+		return nil, "", false, nil
 	}
 	rest := key[1:]
 	if rest == "" {
-		return "", "", true, fmt.Errorf("empty label in %q: %w", key, ErrNotLabelRuleKey)
+		return nil, "", true, fmt.Errorf("empty label in %q: %w", key, ErrNotLabelRuleKey)
 	}
 	base, suffix, hasDot := strings.Cut(rest, ".")
 	if base == "" || !utf8.ValidString(base) {
-		return "", "", true, fmt.Errorf("invalid label %q in %q: %w", "@"+base, key, ErrNotUsageLabel)
+		return nil, "", true, fmt.Errorf("invalid label %q in %q: %w", "@"+base, key, ErrNotUsageLabel)
 	}
-	if err := (UsageLabel{}).Check(base); err != nil {
-		return "", "", true, fmt.Errorf("invalid label %q in %q: %w", "@"+base, key, err)
+	labels, err = ParseLabelSelector(base)
+	if err != nil {
+		return nil, "", true, fmt.Errorf("invalid label %q in %q: %w", "@"+base, key, err)
 	}
 	if !hasDot {
-		return base, LabelAttrModel, true, nil
+		return labels, LabelAttrModel, true, nil
 	}
 	switch suffix {
 	case "effort":
-		return base, LabelAttrEffort, true, nil
+		return labels, LabelAttrEffort, true, nil
 	case "harness":
-		return base, LabelAttrHarness, true, nil
+		return labels, LabelAttrHarness, true, nil
 	default:
-		return "", "", true, fmt.Errorf("unknown label attribute %q in %q (%w)", "."+suffix, key, ErrNotLabelRuleKey)
+		return nil, "", true, fmt.Errorf("unknown label attribute %q in %q (%w)", "."+suffix, key, ErrNotLabelRuleKey)
 	}
 }
 
 // ParseModelMapSpec parses comma-separated key=value entries across one or more
 // --model-map occurrences, preserving exact left-to-right order for @<label>
-// rules and rejecting duplicate keys across all occurrences.
+// rules and rejecting duplicate canonical keys across all occurrences.
 func ParseModelMapSpec(specs ...string) (ParsedModelMap, error) {
 	var out ParsedModelMap
 	var seen map[string]bool
@@ -171,26 +276,33 @@ func parseModelMapPair(pair string) (key, val string, rule *ParsedLabelRule, err
 			return "", "", nil, fmt.Errorf("--model-map entry %q has invalid character in value %q", pair, to)
 		}
 	}
-	label, attr, isLabel, err := ParseLabelRuleKey(from)
+	labels, attr, isLabel, err := ParseLabelRuleKey(from)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("--model-map entry %q: %w", pair, err)
 	}
 	if isLabel {
-		return from, to, &ParsedLabelRule{Label: label, Attr: attr, Value: to}, nil
+		canonKey := FormatLabelRuleKey(labels, attr)
+		return canonKey, to, &ParsedLabelRule{Labels: labels, Attr: attr, Value: to}, nil
 	}
 	return from, to, nil, nil
 }
 
-// FormatLabelRule formats a ParsedLabelRule back to its CLI spelling.
-func FormatLabelRule(r ParsedLabelRule) string {
-	switch r.Attr {
+// FormatLabelRuleKey formats a canonical @<label>[+<label>...][.effort|.harness] key.
+func FormatLabelRuleKey(labels []string, attr LabelAttr) string {
+	sel := FormatLabelSelector(labels)
+	switch attr {
 	case LabelAttrEffort:
-		return "@" + r.Label + ".effort=" + r.Value
+		return "@" + sel + ".effort"
 	case LabelAttrHarness:
-		return "@" + r.Label + ".harness=" + r.Value
+		return "@" + sel + ".harness"
 	default:
-		return "@" + r.Label + "=" + r.Value
+		return "@" + sel
 	}
+}
+
+// FormatLabelRule formats a ParsedLabelRule back to its canonical CLI spelling.
+func FormatLabelRule(r ParsedLabelRule) string {
+	return FormatLabelRuleKey(r.Labels, r.Attr) + "=" + r.Value
 }
 
 // FormatModelMapSpec formats Map (sorted keys) followed by LabelRules (in exact

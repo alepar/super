@@ -1416,7 +1416,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	// workspace. The harness is the current coordinator's.
 	modelMap, delegations, workspace := e.opts.ModelMap, e.opts.Delegations, e.opts.Workspace
 	profile, profileChain := e.opts.Profile, e.opts.ProfileChain
-	labelRules := slices.Clone(e.opts.LabelRules)
+	labelRules := cloneLabelRules(e.opts.LabelRules)
 	snapshots := e.opts.Snapshots
 	pagedPrompts := e.opts.PagedPrompts
 	noEscalateRetries := e.opts.NoEscalateRetries
@@ -1448,7 +1448,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		}
 		if !e.opts.replaceStartModelMap && len(modelMap) == 0 && len(labelRules) == 0 {
 			modelMap = pred.ModelMap
-			labelRules = slices.Clone(pred.LabelRules)
+			labelRules = cloneLabelRules(pred.LabelRules)
 		}
 		if pred.Workspace != "" {
 			workspace = pred.Workspace
@@ -1718,7 +1718,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, HaltBeforeLaunch: haltBeforeLaunch, Snapshots: snapshots, NoEscalateRetries: noEscalateRetries, NoForkRetries: noForkRetries, Def: d.name, Version: d.version, Profile: profile, ProfileChain: slices.Clone(profileChain), Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
 		Assets: assets, AssetRoots: roots, Worktrees: successorWorktrees(pred),
 		Harness: harness, HarnessFromEnv: e.opts.HarnessFromEnv && harness == e.opts.Harness,
-		Workspace: workspace, ModelMap: modelMap, LabelRules: slices.Clone(labelRules), Models: nilIfEmpty(models), Efforts: nilIfEmpty(efforts), ChildModels: childModels, Headless: headlessCfg, Budget: e.opts.RunBudget,
+		Workspace: workspace, ModelMap: modelMap, LabelRules: cloneLabelRules(labelRules), Models: nilIfEmpty(models), Efforts: nilIfEmpty(efforts), ChildModels: childModels, Headless: headlessCfg, Budget: e.opts.RunBudget,
 		Delegations: nilIfEmpty(delegations), Predecessor: predID, Given: given(e.opts.GivenParams, params),
 		Detach: e.detachFact(), Shape: defShape(d), StateIDs: stateIDs(d, roots), Manufactured: e.opts.manufactured, Build: &build,
 		MCPGateway: mcpGatewayJournal, ParentLink: parentLink, Tags: tags,
@@ -2173,7 +2173,7 @@ func (e *Engine) status(run RunID, strict bool) (RunStatus, error) {
 			}
 			if s.Harness != "" {
 				sm := shown(c.segmentModels(i, s.Harness)) // bound: its journaled models, no refusal
-				v.ModelMap, v.LabelRules, v.Models, v.ModelsFrom = sm.ModelMap, slices.Clone(sm.LabelRules), sm.Models, sm.From
+				v.ModelMap, v.LabelRules, v.Models, v.ModelsFrom = sm.ModelMap, cloneLabelRules(sm.LabelRules), sm.Models, sm.From
 			}
 			rs.Segments = append(rs.Segments, v)
 		}

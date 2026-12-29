@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"sort"
@@ -18,17 +19,76 @@ const (
 	LabelRuleHarness = form.LabelAttrHarness // "harness"
 )
 
-// LabelRule is one ordered label-based routing rule from --model-map.
-// Rules are evaluated in slice order (first match wins per dimension).
+// LabelRule is one label-based routing rule from --model-map.
+// Single-label rules set Label; multi-label combination rules set Labels.
+// Among matching rules per dimension, highest tag count wins, breaking ties by slice order.
 type LabelRule struct {
-	Label string        `json:"label"`
-	Attr  LabelRuleAttr `json:"attr"`
-	Value string        `json:"value"`
+	Label  string        `json:"label,omitempty"`
+	Labels []string      `json:"labels,omitempty"`
+	Attr   LabelRuleAttr `json:"attr"`
+	Value  string        `json:"value"`
+}
+
+// Selector returns the rule's canonical sorted unique label slice from Labels
+// (when non-empty) or Label (when non-empty).
+func (r LabelRule) Selector() []string {
+	if len(r.Labels) > 0 {
+		return canonicalLabels(r.Labels)
+	}
+	if r.Label != "" {
+		return []string{r.Label}
+	}
+	return nil
+}
+
+// Clone returns a deep copy of r.
+func (r LabelRule) Clone() LabelRule {
+	if len(r.Labels) > 0 {
+		r.Labels = slices.Clone(r.Labels)
+	}
+	return r
+}
+
+// Equal reports whether r and other represent the same canonical selector,
+// attribute, and value.
+func (r LabelRule) Equal(other LabelRule) bool {
+	return r.Attr == other.Attr && r.Value == other.Value && slices.Equal(r.Selector(), other.Selector())
+}
+
+func (r LabelRule) selectorKey() string {
+	return form.FormatLabelSelector(r.Selector())
+}
+
+func (r LabelRule) matches(has map[string]bool) bool {
+	return matchesSelector(r.Selector(), has)
+}
+
+func matchesSelector(sel []string, has map[string]bool) bool {
+	if len(sel) == 0 {
+		return false
+	}
+	for _, lbl := range sel {
+		if !has[lbl] {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneLabelRules(rules []LabelRule) []LabelRule {
+	if rules == nil {
+		return nil
+	}
+	out := make([]LabelRule, len(rules))
+	for i, r := range rules {
+		out[i] = r.Clone()
+	}
+	return out
 }
 
 // ParseModelMapSpec parses comma-separated key=value entries across one or more
-// --model-map flag values, returning unordered map entries and ordered @<label>
-// routing rules.
+// --model-map flag values, returning unordered map entries and ordered
+// @<label>[+<label>...] routing rules.
 func ParseModelMapSpec(specs ...string) (map[string]string, []LabelRule, error) {
 	parsed, err := form.ParseModelMapSpec(specs...)
 	if err != nil {
@@ -38,7 +98,11 @@ func ParseModelMapSpec(specs ...string) (map[string]string, []LabelRule, error) 
 	if len(parsed.LabelRules) > 0 {
 		rules = make([]LabelRule, len(parsed.LabelRules))
 		for i, r := range parsed.LabelRules {
-			rules[i] = LabelRule{Label: r.Label, Attr: r.Attr, Value: r.Value}
+			if len(r.Labels) == 1 {
+				rules[i] = LabelRule{Label: r.Labels[0], Attr: r.Attr, Value: r.Value}
+			} else {
+				rules[i] = LabelRule{Labels: slices.Clone(r.Labels), Attr: r.Attr, Value: r.Value}
+			}
 		}
 	}
 	return parsed.Map, rules, nil
@@ -50,7 +114,7 @@ func toFormLabelRules(rules []LabelRule) []form.ParsedLabelRule {
 	}
 	out := make([]form.ParsedLabelRule, len(rules))
 	for i, r := range rules {
-		out[i] = form.ParsedLabelRule{Label: r.Label, Attr: r.Attr, Value: r.Value}
+		out[i] = form.ParsedLabelRule{Labels: r.Selector(), Attr: r.Attr, Value: r.Value}
 	}
 	return out
 }
@@ -73,7 +137,9 @@ func flattenLabelRules(sets ...[]LabelRule) []LabelRule {
 	}
 	out := make([]LabelRule, 0, total)
 	for _, s := range sets {
-		out = append(out, s...)
+		for _, r := range s {
+			out = append(out, r.Clone())
+		}
 	}
 	return out
 }
@@ -138,18 +204,22 @@ func collectAgentLabels(def *Def) []string {
 }
 
 type labelMatch struct {
-	harness      string
-	harnessLabel string
-	harnessSet   bool
-	model        string
-	modelLabel   string
-	modelSet     bool
-	effort       string
-	effortSet    bool
+	harness         string
+	harnessSelector string
+	harnessSpec     int
+	harnessIdx      int
+	harnessSet      bool
+	model           string
+	modelSelector   string
+	modelSet        bool
+	effort          string
+	effortSet       bool
 }
 
-// matchLabelRules evaluates ordered label rules against unitLabels in three
-// passes (harness -> model -> effort) with the cross-harness model barrier.
+// matchLabelRules evaluates label rules against unitLabels in three passes
+// (harness -> model -> effort). Within each dimension, highest tag count
+// (specificity) wins, breaking ties by slice order (first match wins), with the
+// cross-harness model barrier applied in pass 2.
 func matchLabelRules(unitLabels []string, rules []LabelRule) labelMatch {
 	if len(unitLabels) == 0 || len(rules) == 0 {
 		return labelMatch{}
@@ -158,57 +228,135 @@ func matchLabelRules(unitLabels []string, rules []LabelRule) labelMatch {
 	for _, l := range unitLabels {
 		has[l] = true
 	}
-	var labelHarness map[string]string
+	var selectorHarness map[string]string
 	for _, r := range rules {
 		if r.Attr == LabelRuleHarness {
-			if labelHarness == nil {
-				labelHarness = map[string]string{}
+			selKey := r.selectorKey()
+			if selKey == "" {
+				continue
 			}
-			if _, exists := labelHarness[r.Label]; !exists {
-				labelHarness[r.Label] = normalizeHarness(r.Value)
+			if selectorHarness == nil {
+				selectorHarness = map[string]string{}
+			}
+			if _, exists := selectorHarness[selKey]; !exists {
+				selectorHarness[selKey] = normalizeHarness(r.Value)
 			}
 		}
 	}
 
 	var m labelMatch
-	harnessIdx := -1
+	m.harnessIdx = -1
 	for i, r := range rules {
-		if r.Attr == LabelRuleHarness && has[r.Label] {
+		if r.Attr != LabelRuleHarness {
+			continue
+		}
+		sel := r.Selector()
+		if !matchesSelector(sel, has) {
+			continue
+		}
+		spec := len(sel)
+		if !m.harnessSet || spec > m.harnessSpec {
 			m.harness = normalizeHarness(r.Value)
-			m.harnessLabel = r.Label
+			m.harnessSelector = form.FormatLabelSelector(sel)
+			m.harnessSpec = spec
+			m.harnessIdx = i
 			m.harnessSet = true
-			harnessIdx = i
-			break
 		}
 	}
 
+	bestModelSpec := 0
 	for i, r := range rules {
-		if r.Attr != LabelRuleModel || !has[r.Label] {
+		if r.Attr != LabelRuleModel {
 			continue
 		}
-		if m.harnessSet && i > harnessIdx && r.Label != m.harnessLabel {
-			if labelHarness[r.Label] != m.harness {
+		sel := r.Selector()
+		if !matchesSelector(sel, has) {
+			continue
+		}
+		spec := len(sel)
+		rSel := form.FormatLabelSelector(sel)
+		if m.harnessSet {
+			rankedBelowHarness := spec < m.harnessSpec || (spec == m.harnessSpec && i > m.harnessIdx)
+			if rankedBelowHarness && rSel != m.harnessSelector && selectorHarness[rSel] != m.harness {
 				continue
 			}
 		}
-		m.model = r.Value
-		m.modelLabel = r.Label
-		m.modelSet = true
-		break
+		if !m.modelSet || spec > bestModelSpec {
+			m.model = r.Value
+			m.modelSelector = rSel
+			m.modelSet = true
+			bestModelSpec = spec
+		}
 	}
 
+	bestEffortSpec := 0
 	for _, r := range rules {
-		if r.Attr == LabelRuleEffort && has[r.Label] {
+		if r.Attr != LabelRuleEffort {
+			continue
+		}
+		sel := r.Selector()
+		if !matchesSelector(sel, has) {
+			continue
+		}
+		spec := len(sel)
+		if !m.effortSet || spec > bestEffortSpec {
 			m.effortSet = true
+			bestEffortSpec = spec
 			if r.Value == EffortHarnessDefault {
 				m.effort = ""
 			} else {
 				m.effort = r.Value
 			}
-			break
 		}
 	}
 	return m
+}
+
+func matchingMultiTagRoleKeys[V any](m map[string]V, effLabels []string, qual string) []string {
+	if len(m) == 0 || len(effLabels) == 0 {
+		return nil
+	}
+	has := make(map[string]bool, len(effLabels))
+	for _, l := range effLabels {
+		has[l] = true
+	}
+	type multiRoleMatch struct {
+		rawKey   string
+		canonKey string
+		count    int
+	}
+	var matched []multiRoleMatch
+	for rawKey := range m {
+		if rawKey == qual {
+			continue
+		}
+		tags, isMulti, err := form.ParseRoleLabelSelector(rawKey)
+		if !isMulti || err != nil || !matchesSelector(tags, has) {
+			continue
+		}
+		matched = append(matched, multiRoleMatch{
+			rawKey:   rawKey,
+			canonKey: form.FormatLabelSelector(tags),
+			count:    len(tags),
+		})
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	slices.SortFunc(matched, func(a, b multiRoleMatch) int {
+		if c := cmp.Compare(a.count, b.count); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.canonKey, b.canonKey); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.rawKey, b.rawKey)
+	})
+	out := make([]string, len(matched))
+	for i, item := range matched {
+		out[i] = item.rawKey
+	}
+	return out
 }
 
 func checkNoAtKeysInModelMap(modelMap map[string]string) error {
@@ -229,35 +377,55 @@ func checkNoAtKeysInModelMap(modelMap map[string]string) error {
 }
 
 func labelRuleKeyString(r LabelRule) string {
-	switch r.Attr {
-	case LabelRuleEffort:
-		return "@" + r.Label + ".effort"
-	case LabelRuleHarness:
-		return "@" + r.Label + ".harness"
-	default:
-		return "@" + r.Label
-	}
+	return form.FormatLabelRuleKey(r.Selector(), r.Attr)
 }
 
 // checkLabelRules validates label rule syntax, duplicate keys, membership in
-// def's reachable agent labels, effort values, and registered harness names.
+// def's reachable agent labels, multi-label state reachability, effort values,
+// and registered harness names.
 func checkLabelRules(def *Def, rules []LabelRule) error {
 	if len(rules) == 0 {
 		return nil
 	}
 	var valid []string
+	var stateLabelSets []map[string]bool
 	if def != nil {
 		valid = collectAgentLabels(def)
+		walkDefAgentStates(def, func(_ string, _ *node, _ *agentKind, effLabels []string, _ bool) {
+			has := make(map[string]bool, len(effLabels))
+			for _, l := range effLabels {
+				has[l] = true
+			}
+			stateLabelSets = append(stateLabelSets, has)
+		})
 	}
 	seen := make(map[string]bool, len(rules))
 	for _, r := range rules {
-		if err := (form.UsageLabel{}).Check(r.Label); err != nil {
-			return fmt.Errorf("%w: invalid label %q: %v", errBadModelMap, "@"+r.Label, err)
+		if r.Label != "" && len(r.Labels) > 0 {
+			return fmt.Errorf("%w: label rule cannot set both Label (%q) and Labels (%v)", errBadModelMap, r.Label, r.Labels)
 		}
+		if len(r.Labels) > 0 {
+			seenInRule := make(map[string]bool, len(r.Labels))
+			for _, lbl := range r.Labels {
+				if err := (form.UsageLabel{}).Check(lbl); err != nil {
+					return fmt.Errorf("%w: invalid label %q: %v", errBadModelMap, "@"+lbl, err)
+				}
+				if seenInRule[lbl] {
+					return fmt.Errorf("%w: duplicate label %q in selector %q", errBadModelMap, "@"+lbl, "@"+r.selectorKey())
+				}
+				seenInRule[lbl] = true
+			}
+		} else {
+			if err := (form.UsageLabel{}).Check(r.Label); err != nil {
+				return fmt.Errorf("%w: invalid label %q: %v", errBadModelMap, "@"+r.Label, err)
+			}
+		}
+		sel := r.Selector()
+		selKey := form.FormatLabelSelector(sel)
 		switch r.Attr {
 		case LabelRuleModel, LabelRuleEffort, LabelRuleHarness:
 		default:
-			return fmt.Errorf("%w: unknown label attribute %q on @%s", errBadModelMap, r.Attr, r.Label)
+			return fmt.Errorf("%w: unknown label attribute %q on @%s", errBadModelMap, r.Attr, selKey)
 		}
 		rawKey := labelRuleKeyString(r)
 		if r.Value == "" {
@@ -267,38 +435,54 @@ func checkLabelRules(def *Def, rules []LabelRule) error {
 			return fmt.Errorf("%w: --model-map maps %q twice", errBadModelMap, rawKey)
 		}
 		seen[rawKey] = true
-		if def != nil && !slices.Contains(valid, r.Label) {
-			if len(valid) == 0 {
-				return fmt.Errorf("%w: unknown label %q; definition %s declares no agent labels", errBadModelMap, "@"+r.Label, def.name)
+		if def != nil {
+			for _, lbl := range sel {
+				if !slices.Contains(valid, lbl) {
+					if len(valid) == 0 {
+						return fmt.Errorf("%w: unknown label %q; definition %s declares no agent labels", errBadModelMap, "@"+lbl, def.name)
+					}
+					atValid := make([]string, len(valid))
+					for i, v := range valid {
+						atValid[i] = "@" + v
+					}
+					return fmt.Errorf("%w: unknown label %q; valid labels for %s: %s", errBadModelMap, "@"+lbl, def.name, joinComma(atValid))
+				}
 			}
-			atValid := make([]string, len(valid))
-			for i, v := range valid {
-				atValid[i] = "@" + v
+			if len(sel) > 1 {
+				matchedAny := false
+				for _, stateHas := range stateLabelSets {
+					if matchesSelector(sel, stateHas) {
+						matchedAny = true
+						break
+					}
+				}
+				if !matchedAny {
+					return fmt.Errorf("%w: label combination %q matches no agent state in %s", errBadModelMap, "@"+selKey, def.name)
+				}
 			}
-			return fmt.Errorf("%w: unknown label %q; valid labels for %s: %s", errBadModelMap, "@"+r.Label, def.name, joinComma(atValid))
 		}
 		switch r.Attr {
 		case LabelRuleEffort:
 			if r.Value != EffortHarnessDefault && !slices.Contains(dispatchEfforts, r.Value) {
-				return fmt.Errorf("%w: @%s.effort=%s: effort %q is not one of %s, %s",
-					errBadModelMap, r.Label, r.Value, r.Value, joinComma(dispatchEfforts), EffortHarnessDefault)
+				return fmt.Errorf("%w: %s=%s: effort %q is not one of %s, %s",
+					errBadModelMap, rawKey, r.Value, r.Value, joinComma(dispatchEfforts), EffortHarnessDefault)
 			}
 		case LabelRuleHarness:
 			canon := normalizeHarness(r.Value)
 			if canon == "" || canon == "generic" || canon == ScriptedHarness || !harness.Known(canon) {
 				names := slices.Clone(harness.Names())
 				sort.Strings(names)
-				return fmt.Errorf("%w: @%s.harness=%s: unknown harness %q; valid harnesses: %s",
-					errBadModelMap, r.Label, r.Value, r.Value, joinComma(names))
+				return fmt.Errorf("%w: %s=%s: unknown harness %q; valid harnesses: %s",
+					errBadModelMap, rawKey, r.Value, r.Value, joinComma(names))
 			}
 		}
 	}
 	return nil
 }
 
-// checkLabelTargetValues validates @<label>.harness headless launch support and
-// @<label>=<model> values against the resolved target harness(es) once the
-// segment's coordinator harness or HeadlessConfig.All is known.
+// checkLabelTargetValues validates @<label>[+<label>...].harness headless launch
+// support and @<label>[+<label>...]=<model> values against the resolved target
+// harness(es) once the segment's coordinator harness or HeadlessConfig.All is known.
 func checkLabelTargetValues(def *Def, coord string, cfg *HeadlessConfig, rules []LabelRule) error {
 	return checkLabelTargetValuesWith(def, coord, cfg, rules, modelCheckOpts{cfg: cfg})
 }
@@ -325,13 +509,14 @@ func checkLabelTargetValuesWith(def *Def, coord string, cfg *HeadlessConfig, rul
 	labelHarness := map[string]string{}
 	labelEffort := map[string]string{}
 	for _, r := range rules {
+		selKey := r.selectorKey()
 		switch r.Attr {
 		case LabelRuleEffort:
-			if _, exists := labelEffort[r.Label]; !exists {
+			if _, exists := labelEffort[selKey]; !exists {
 				if r.Value != EffortHarnessDefault {
-					labelEffort[r.Label] = r.Value
+					labelEffort[selKey] = r.Value
 				} else {
-					labelEffort[r.Label] = ""
+					labelEffort[selKey] = ""
 				}
 			}
 			continue
@@ -340,27 +525,27 @@ func checkLabelTargetValuesWith(def *Def, coord string, cfg *HeadlessConfig, rul
 			continue
 		}
 		h := normalizeHarness(r.Value)
-		if _, exists := labelHarness[r.Label]; !exists {
-			labelHarness[r.Label] = h
+		if _, exists := labelHarness[selKey]; !exists {
+			labelHarness[selKey] = h
 		}
 		if (all != "" || h != normCoord) && harness.HeadlessFor(h) == nil {
 			hlNames := headlessNames()
 			sort.Strings(hlNames)
 			if all == "" && normCoord != "" {
 				return fmt.Errorf("%w: @%s.harness=%s: harness %s has no headless launch for %s coordinator (headless harnesses: %s)",
-					errBadModelMap, r.Label, r.Value, h, normCoord, joinComma(hlNames))
+					errBadModelMap, selKey, r.Value, h, normCoord, joinComma(hlNames))
 			}
 			return fmt.Errorf("%w: @%s.harness=%s: harness %s has no headless launch (headless harnesses: %s)",
-				errBadModelMap, r.Label, r.Value, h, joinComma(hlNames))
+				errBadModelMap, selKey, r.Value, h, joinComma(hlNames))
 		}
 	}
 
-	validateModel := func(label, model, targetHarness string, isHeadless bool) error {
-		return validateTargetModel("@"+label, model, targetHarness, isHeadless, opts)
+	validateModel := func(selector, model, targetHarness string, isHeadless bool) error {
+		return validateTargetModel("@"+selector, model, targetHarness, isHeadless, opts)
 	}
 
 	checkedRule := map[string]bool{}
-	labelReachesPrimary := map[string]bool{}
+	selectorReachesPrimary := map[string]bool{}
 	var firstErr error
 	if def != nil {
 		walkDefAgentStates(def, func(_ string, _ *node, k *agentKind, effLabels []string, _ bool) {
@@ -382,9 +567,15 @@ func checkLabelTargetValuesWith(def *Def, coord string, cfg *HeadlessConfig, rul
 				effH = t
 				isHeadless = true
 			}
-			if effH == primary {
+			if effH == primary && len(effLabels) > 0 {
+				has := make(map[string]bool, len(effLabels))
 				for _, l := range effLabels {
-					labelReachesPrimary[l] = true
+					has[l] = true
+				}
+				for _, r := range rules {
+					if r.Attr == LabelRuleModel && r.matches(has) {
+						selectorReachesPrimary[r.selectorKey()] = true
+					}
 				}
 			}
 			if !m.modelSet {
@@ -393,13 +584,13 @@ func checkLabelTargetValuesWith(def *Def, coord string, cfg *HeadlessConfig, rul
 			if !m.harnessSet && primary != "" && effH != "" && effH != primary {
 				return
 			}
-			checkedRule[m.modelLabel] = true
-			if err := validateModel(m.modelLabel, m.model, effH, isHeadless); err != nil {
+			checkedRule[m.modelSelector] = true
+			if err := validateModel(m.modelSelector, m.model, effH, isHeadless); err != nil {
 				firstErr = err
 				return
 			}
 			if isHeadless && m.effortSet && m.effort != "" {
-				if err := validateTargetModelEffort("@"+m.modelLabel, m.model, m.effort, effH, true); err != nil {
+				if err := validateTargetModelEffort("@"+m.modelSelector, m.model, m.effort, effH, true); err != nil {
 					firstErr = err
 				}
 			}
@@ -410,25 +601,26 @@ func checkLabelTargetValuesWith(def *Def, coord string, cfg *HeadlessConfig, rul
 	}
 
 	for _, r := range rules {
-		if r.Attr != LabelRuleModel || checkedRule[r.Label] {
+		selKey := r.selectorKey()
+		if r.Attr != LabelRuleModel || checkedRule[selKey] {
 			continue
 		}
-		if lh, ok := labelHarness[r.Label]; ok {
+		if lh, ok := labelHarness[selKey]; ok {
 			isHL := all != "" || lh != normCoord
-			if err := validateModel(r.Label, r.Value, lh, isHL); err != nil {
+			if err := validateModel(selKey, r.Value, lh, isHL); err != nil {
 				return err
 			}
-			if err := validateTargetModelEffort("@"+r.Label, r.Value, labelEffort[r.Label], lh, isHL); err != nil {
+			if err := validateTargetModelEffort("@"+selKey, r.Value, labelEffort[selKey], lh, isHL); err != nil {
 				return err
 			}
 			continue
 		}
-		if (def == nil || labelReachesPrimary[r.Label]) && primary != "" {
+		if (def == nil || selectorReachesPrimary[selKey]) && primary != "" {
 			isHL := all != ""
-			if err := validateModel(r.Label, r.Value, primary, isHL); err != nil {
+			if err := validateModel(selKey, r.Value, primary, isHL); err != nil {
 				return err
 			}
-			if err := validateTargetModelEffort("@"+r.Label, r.Value, labelEffort[r.Label], primary, isHL); err != nil {
+			if err := validateTargetModelEffort("@"+selKey, r.Value, labelEffort[selKey], primary, isHL); err != nil {
 				return err
 			}
 		}

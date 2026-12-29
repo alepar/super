@@ -76,19 +76,24 @@ tier (`light`, `standard`, `strong`, `top`), `all` (every tier), `<tier>.effort`
 or `all.effort` (an effort: low, medium, high, xhigh, max, or `harness default`),
 `<harness>.<tier>[.effort]` or `<harness>.all[.effort]` for a child harness, a
 model the harness's tier table or an untiered state names (including retained
-previous default IDs, with one rewrite per model), or an ordered label rule `@<label>=<model>`,
-`@<label>.effort=<effort>` or `@<label>.harness=<harness>` matching any agent
-unit whose effective labels contain `<label>` (evaluated in CLI priority order:
-first match wins independently for harness, model and effort; a lower-priority
-`@<other>=<model>` rule never leaks across an earlier `@<winner>.harness=<h>`
-switch unless `@<other>.harness` targets the same `<h>`, and an unqualified
-`@<label>=<model>` rule without `@<label>.harness` stays on the run's primary
-harness rather than crossing onto static `OnFamily` peer children). `@<label>`
+previous default IDs, with one rewrite per model), or a label rule `@<label>[+<label>...]=<model>`,
+`@<label>[+<label>...].effort=<effort>` or `@<label>[+<label>...].harness=<harness>` matching any agent
+unit whose effective labels contain all listed `<label>` tags (`+` selectors are
+order-insensitive; among matching rules for harness, model or effort, the rule
+with the most tags wins, breaking ties by left-to-right list order; a
+lower-ranked `@<other>=<model>` rule — fewer tags, or equal tags at a later
+position — never leaks across a winning `@<winner>.harness=<h>` switch unless
+`@<other>.harness` targets the same `<h>`, while a more specific model rule such
+as `@roast+design+scout=fable` refines a broader `@roast+design.harness=claude`
+route, and an unqualified `@<label>[+<label>...]=<model>` rule without a
+`.harness` match stays on the run's primary harness rather than crossing onto
+static `OnFamily` peer children). `@<label>[+<label>...]`
 rules win over `NodeSpec` overrides, static `Agent.Dispatch` hints (including
 untiered states and static `wf.Effort`), and tier/`all` keys; per tier, a tier
 key wins over `all`, `all` over a model key, and a model key over the table;
-`<tier>.effort` wins over `all.effort`. Any other key (including an `@<label>`
-not declared on any reachable agent state of the definition) is a usage error
+`<tier>.effort` wins over `all.effort`. Any other key (including a tag not
+declared on any reachable agent state of the definition, or a `@a+b` combination
+matching zero reachable agent states) is a usage error
 listing the valid ones. The map can change only at a harness segment's boundary
 (below): after `wf stop`, `wf resume --model-map`, `wf dev rewind --model-map`,
 `wf dev fanout --model-map`. A resume with no map keeps the segment's map and label
@@ -163,11 +168,11 @@ base, or use `base = "none"` to opt out of automatic cross-stack merging on
 explicit selection. If the workflow's default ends its base chain in `none`,
 it also opts out of the shared default. See the [engine profile guide](docs/ENGINE.md#run-profiles-profilestoml).
 
-When one `model_map` pairs `@code.harness=claude` with `@code=opus`, that
-model can be inherited only if Claude wins for `code` after the profiles
+When one `model_map` pairs `@roast+design.harness=claude` with `@roast+design=opus`, that
+model can be inherited only if Claude wins for that canonical selector (`design+roast`) after the profiles
 are merged. A higher profile layer can keep the harness and inherit the
 model, or set a new harness and its own model. A model rule without a
-same-label harness in its own layer follows ordinary label routing.
+same-selector harness in its own layer follows ordinary label routing.
 `--model-map` applies over the merged profiles. Bare tier keys apply to the
 coordinator's own models or the run's default headless harness. Qualify a
 tier key with the target harness to scope it directly.
@@ -684,8 +689,9 @@ working children use `inherit`). Pass `run --headless-sandbox <mode>`
 (`off`, `workspace-write`, `read-only`, `danger-full-access`, `inherit`) for a
 run-wide sandbox policy, or repeatable `run --headless-role-sandbox <role=mode>`
 (`[profiles.<name>.headless.roles.<role>].sandbox` in `profiles.toml`) to confine or open specific roles matching a
-state/inherited label or qualified state name (`child/State` or `State`, with
-qualified state names taking precedence over label matches):
+single label, a `+`-combined multi-label selector (`roast+design`, applied in
+increasing tag-count order after single labels), or a qualified state name
+(`child/State` or `State`, taking precedence over label matches):
 - under `workspace-write`, a state declared writable (`wf.Writable()`) roots
   Codex's workspace-write sandbox at the workspace with the state dir as a
   second writable root, runs Claude with `--permission-mode auto`, and runs agy
@@ -757,9 +763,10 @@ set run-wide headless MCP, skill, built-in tool, tool-permission and minimum per
 `run --headless-role-allow-tool <role=rule>`,
 `run --headless-role-disallow-tool <role=rule>` and
 `run --headless-role-min-mcp-tools <role=server=N>` (each repeatable, or nested under `[profiles.<name>.headless.roles.<role>]` in `profiles.toml`) layer
-per-role overrides onto units matching `<role>` (a state or inherited label, or
-a qualified state name such as `child/State` or `State`, with qualified state
-names taking precedence over label matches, layered over static
+per-role overrides onto units matching `<role>` (a single state/inherited label,
+a `+`-combined multi-label selector such as `roast+code` ordered by increasing
+tag count, or a qualified state name such as `child/State` or `State`, with
+qualified state names taking precedence over label matches, layered over static
 `Agent.Dispatch` options and `SpawnGraph` `NodeSpec.Tools`; setting `mcp=none`
 on a higher layer clears any inherited MCP config and `minMCPTools` so a
 reasoning or judge role loads zero MCP servers, while `mcp=default` resets back
@@ -822,9 +829,10 @@ that names no family runs on `<harness>`; a named family (or
 when it is your own harness; "other" means the other family of `<harness>`.
 For example, a single `profiles.toml` entry can drive all three headless
 harnesses (`agy`, `claude` and `codex`) in one `workflow drive <run>` run —
-routing `@design` and `@code` to `agy`, `@roast-design` to `claude`, and
-`@roast-code` and `@critique` to `codex`, with `[profiles.<name>.headless.roles.critique]`
-setting `sandbox = "read-only"` and per-role `mcp` policies.
+routing `@design` and `@code` to `agy`, `@roast+design` to `claude` (or
+narrowing `@roast+design+scout=fable`), and `@roast+code` and `@critique` to
+`codex`, with `[profiles.<name>.headless.roles.critique]` setting
+`sandbox = "read-only"` and per-role `mcp` policies.
 `workflow drive <run>` is that program: it starts each ready unit's child with
 `spawn --single-shot`, gives the answers the run's starter delegated, and
 prints one line per started child and a short status block when something

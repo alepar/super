@@ -1248,7 +1248,7 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 		st.openSegment(r.Seq, SegmentResume)
 		st.segment().mapGiven = d.ModelMap
-		st.segment().rulesGiven = slices.Clone(d.LabelRules)
+		st.segment().rulesGiven = cloneLabelRules(d.LabelRules)
 	case *CoordinatorData:
 		st.noteCoordinator(d.Session)
 		if d.Session != "" {
@@ -1300,7 +1300,7 @@ func (st *runState) apply(r JournalRecord) error {
 		}
 		st.openSegment(r.Seq, cause)
 		st.segment().mapGiven = d.ModelMap
-		st.segment().rulesGiven = slices.Clone(d.LabelRules)
+		st.segment().rulesGiven = cloneLabelRules(d.LabelRules)
 		st.clearUnfinalizedCoordOnRewind()
 		st.retiredNeedStop = nil
 		st.retiredNeedStopByInst = nil
@@ -1716,10 +1716,11 @@ func cloneToolPolicyPtr(p *ToolPolicy) *ToolPolicy {
 
 // effectiveToolPolicy resolves in's effective per-unit ToolPolicy across
 // run-wide HeadlessConfig defaults, static Agent.Dispatch options, SpawnGraph
-// ancestor NodeSpec.Tools, and HeadlessConfig.RoleTools (sorted label matches
-// followed by exact qualified state name). Relative MCPConfig and
-// Skills.DisablePaths resolve against the run workspace; when requireAbsMCP is
-// true and the run has no workspace, ErrRejected is returned.
+// ancestor NodeSpec.Tools, and HeadlessConfig.RoleTools (sorted single-label
+// matches, then '+'-combined multi-label matches by increasing tag count, then
+// exact qualified state name). Relative MCPConfig and Skills.DisablePaths
+// resolve against the run workspace; when requireAbsMCP is true and the run has
+// no workspace, ErrRejected is returned.
 func (c *cycle) effectiveToolPolicy(in *instance, requireAbsMCP bool) (ToolPolicy, error) {
 	if in == nil {
 		return ToolPolicy{}, nil
@@ -1756,7 +1757,8 @@ func (c *cycle) effectiveToolPolicy(in *instance, requireAbsMCP bool) (ToolPolic
 	}
 	if cfg != nil && len(cfg.RoleTools) > 0 {
 		qual := c.st.qualified(in)
-		for _, lbl := range c.st.effectiveLabels(in, in.Cur) {
+		effLabels := c.st.effectiveLabels(in, in.Cur)
+		for _, lbl := range effLabels {
 			if lbl == qual {
 				continue
 			}
@@ -1766,6 +1768,13 @@ func (c *cycle) effectiveToolPolicy(in *instance, requireAbsMCP bool) (ToolPolic
 				}
 				eff = eff.Merge(tp)
 			}
+		}
+		for _, key := range matchingMultiTagRoleKeys(cfg.RoleTools, effLabels, qual) {
+			tp := cfg.RoleTools[key]
+			if why := tp.Validate(false); why != "" {
+				return ToolPolicy{}, fmt.Errorf("%w: headless role %q: %s", ErrRejected, key, why)
+			}
+			eff = eff.Merge(tp)
 		}
 		if tp, ok := cfg.RoleTools[qual]; ok {
 			if why := tp.Validate(false); why != "" {
@@ -1817,8 +1826,9 @@ func (c *cycle) instructionTools(in *instance) *ToolPolicy {
 }
 
 // effectiveSandbox resolves in's effective per-unit HeadlessSandbox across
-// run-wide HeadlessConfig.Sandbox and HeadlessConfig.RoleSandbox (sorted label
-// matches followed by exact qualified state name).
+// run-wide HeadlessConfig.Sandbox and HeadlessConfig.RoleSandbox (sorted
+// single-label matches, then '+'-combined multi-label matches by increasing tag
+// count, then exact qualified state name).
 func (c *cycle) effectiveSandbox(in *instance) harness.HeadlessSandbox {
 	cfg := c.headless()
 	if cfg == nil {
@@ -1829,13 +1839,17 @@ func (c *cycle) effectiveSandbox(in *instance) harness.HeadlessSandbox {
 		return sb
 	}
 	qual := c.st.qualified(in)
-	for _, lbl := range c.st.effectiveLabels(in, in.Cur) {
+	effLabels := c.st.effectiveLabels(in, in.Cur)
+	for _, lbl := range effLabels {
 		if lbl == qual {
 			continue
 		}
 		if override, ok := cfg.RoleSandbox[lbl]; ok {
 			sb = override
 		}
+	}
+	for _, key := range matchingMultiTagRoleKeys(cfg.RoleSandbox, effLabels, qual) {
+		sb = cfg.RoleSandbox[key]
 	}
 	if override, ok := cfg.RoleSandbox[qual]; ok {
 		sb = override

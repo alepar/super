@@ -129,7 +129,7 @@ func effectiveProfile(rp *ResolvedProfile, d *Def) (effectiveProfileView, error)
 			add(false, "model_map", key)
 		}
 		for _, rule := range targets.compatible(layer.rules) {
-			add(false, "label_rules", rule.Label, string(rule.Attr))
+			add(false, "label_rules", rule.selectorKey(), string(rule.Attr))
 		}
 		params := layer.params
 		if d != nil {
@@ -281,7 +281,11 @@ func showHeadlessFields(view map[string]any, p *ProfileHeadless, skillModes map[
 	}
 	skillModes[""] = showHeadlessPolicyFields(p.ProfileRoleHeadless, []string{"headless"}, skillModes[""], add, clearFields)
 	for _, role := range slices.Sorted(maps.Keys(p.Roles)) {
-		skillModes[role] = showHeadlessPolicyFields(p.Roles[role], []string{"headless", "roles", role}, skillModes[role], add, clearFields)
+		canonRole := role
+		if c, err := form.CanonicalRoleSelector(role); err == nil {
+			canonRole = c
+		}
+		skillModes[canonRole] = showHeadlessPolicyFields(p.Roles[role], []string{"headless", "roles", canonRole}, skillModes[canonRole], add, clearFields)
 	}
 }
 

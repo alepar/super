@@ -155,10 +155,21 @@ func WithModelMap(m map[string]string) Option {
 	return Option{func(s *Sim) { s.modelMap = cp }}
 }
 
-// WithLabelRules sets the simulated run's ordered @<label> routing rules
+func cloneSimLabelRules(rules []wf.LabelRule) []wf.LabelRule {
+	if rules == nil {
+		return nil
+	}
+	out := make([]wf.LabelRule, len(rules))
+	for i, r := range rules {
+		out[i] = r.Clone()
+	}
+	return out
+}
+
+// WithLabelRules sets the simulated run's ordered @<label>[+<label>...] routing rules
 // (wf.EngineOptions.LabelRules).
 func WithLabelRules(rules ...wf.LabelRule) Option {
-	cp := slices.Clone(rules)
+	cp := cloneSimLabelRules(rules)
 	return Option{func(s *Sim) { s.labelRules = cp }}
 }
 
@@ -1110,7 +1121,7 @@ func (r *runner) engine() wf.Executor {
 		opts.ModelMap = maps.Clone(r.s.modelMap)
 	}
 	if len(r.s.labelRules) > 0 {
-		opts.LabelRules = slices.Clone(r.s.labelRules)
+		opts.LabelRules = cloneSimLabelRules(r.s.labelRules)
 	}
 	opts.ModelClass = r.s.modelClass
 	if r.s.runner != nil {

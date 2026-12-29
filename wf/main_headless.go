@@ -144,21 +144,25 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		f.headless.Tools.BuiltinTools = next
 		return nil
 	})
-	ensureRole := func(role string) (ToolPolicy, error) {
-		if !validRoleSelector(role) {
-			return ToolPolicy{}, fmt.Errorf("invalid role selector %q", role)
+	ensureRole := func(rawRole string) (string, ToolPolicy, error) {
+		if !validRoleSelector(rawRole) {
+			return "", ToolPolicy{}, fmt.Errorf("invalid role selector %q", rawRole)
+		}
+		role, err := form.CanonicalRoleSelector(rawRole)
+		if err != nil {
+			return "", ToolPolicy{}, fmt.Errorf("invalid role selector %q: %w", rawRole, err)
 		}
 		if f.headless.RoleTools == nil {
 			f.headless.RoleTools = map[string]ToolPolicy{}
 		}
-		return f.headless.RoleTools[role], nil
+		return role, f.headless.RoleTools[role], nil
 	}
 	fs.Func("headless-role-mcp", "role=policy: MCP server policy for states matching label or qualified state name role (default, none, only:/abs/path, add:/abs/path); repeatable", func(v string) error {
-		role, mode, path, err := form.ParseRoleMCPPolicyFlag(v)
+		rawRole, mode, path, err := form.ParseRoleMCPPolicyFlag(v)
 		if err != nil {
 			return err
 		}
-		tp, err := ensureRole(role)
+		role, tp, err := ensureRole(rawRole)
 		if err != nil {
 			return err
 		}
@@ -171,11 +175,11 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		return nil
 	})
 	fs.Func("headless-role-skills", "role=policy: skill/slash-command policy for states matching label or qualified state name role (default, none, disable:/abs/path); repeatable", func(v string) error {
-		role, mode, path, err := form.ParseRoleSkillsFlag(v)
+		rawRole, mode, path, err := form.ParseRoleSkillsFlag(v)
 		if err != nil {
 			return err
 		}
-		tp, err := ensureRole(role)
+		role, tp, err := ensureRole(rawRole)
 		if err != nil {
 			return err
 		}
@@ -188,11 +192,11 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		return nil
 	})
 	fs.Func("headless-role-allow-tool", "role=rule: additional tool permission rule appended for states matching label or qualified state name role; repeatable", func(v string) error {
-		role, rule, ok := cutKV(v)
+		rawRole, rule, ok := cutKV(v)
 		if !ok {
 			return fmt.Errorf("want role=rule, got %q", v)
 		}
-		tp, err := ensureRole(role)
+		role, tp, err := ensureRole(rawRole)
 		if err != nil {
 			return err
 		}
@@ -209,11 +213,11 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		return nil
 	})
 	fs.Func("headless-role-disallow-tool", "role=rule: tool permission rule explicitly denied for states matching label or qualified state name role; repeatable", func(v string) error {
-		role, rule, ok := cutKV(v)
+		rawRole, rule, ok := cutKV(v)
 		if !ok {
 			return fmt.Errorf("want role=rule, got %q", v)
 		}
-		tp, err := ensureRole(role)
+		role, tp, err := ensureRole(rawRole)
 		if err != nil {
 			return err
 		}
@@ -230,11 +234,11 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		return nil
 	})
 	fs.Func("headless-role-min-mcp-tools", "role=server=N: require MCP server to connect and expose at least N tools for states matching label or qualified state name role; repeatable", func(v string) error {
-		role, srv, n, err := form.ParseRoleMinMCPToolFlag(v)
+		rawRole, srv, n, err := form.ParseRoleMinMCPToolFlag(v)
 		if err != nil {
 			return err
 		}
-		tp, err := ensureRole(role)
+		role, tp, err := ensureRole(rawRole)
 		if err != nil {
 			return err
 		}
@@ -246,11 +250,11 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		return nil
 	})
 	fs.Func("headless-role-builtin-tools", "role=tools: comma-separated built-in tool names (or \"default\" or \"none\") for states matching label or qualified state name role; repeatable", func(v string) error {
-		role, names, err := form.ParseRoleBuiltinToolsFlag(v)
+		rawRole, names, err := form.ParseRoleBuiltinToolsFlag(v)
 		if err != nil {
 			return err
 		}
-		tp, err := ensureRole(role)
+		role, tp, err := ensureRole(rawRole)
 		if err != nil {
 			return err
 		}
@@ -272,12 +276,16 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		return nil
 	})
 	fs.Func("headless-role-sandbox", "role=mode: sandbox policy override for states matching label or qualified state name role (off, read-only, workspace-write, danger-full-access, inherit); repeatable", func(v string) error {
-		role, mode, err := form.ParseRoleSandboxFlag(v)
+		rawRole, mode, err := form.ParseRoleSandboxFlag(v)
 		if err != nil {
 			return err
 		}
-		if !validRoleSelector(role) {
-			return fmt.Errorf("invalid role selector %q", role)
+		if !validRoleSelector(rawRole) {
+			return fmt.Errorf("invalid role selector %q", rawRole)
+		}
+		role, err := form.CanonicalRoleSelector(rawRole)
+		if err != nil {
+			return fmt.Errorf("invalid role selector %q: %w", rawRole, err)
 		}
 		sb, err := harness.ParseHeadlessSandbox(mode)
 		if err != nil {

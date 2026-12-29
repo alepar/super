@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"flag"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1477,5 +1478,281 @@ func TestCodexSpawnDriverFileHygieneAndNoInitEventFallback(t *testing.T) {
 	}
 	if _, err := os.Stat(headlessInitPolicyPath(execRes.Status)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("unexpected .init-policy.json on exec fallback: err=%v", err)
+	}
+}
+
+func TestHeadlessMultiTagRoleSelectorsPrecedenceMergeAndRefusals(t *testing.T) {
+	type (
+		mtCodeStep      struct{}
+		mtCodeRoastStep struct{}
+		mtScoutStep     struct{}
+		mtQualStep      struct{}
+	)
+	d := New("mt-roles")
+	codeOnly := NewAgent[mtCodeStep, ssAnswer](d).Labels("code")
+	codeRoast := NewAgent[mtCodeRoastStep, ssAnswer](d).Labels("code", "roast")
+	scout := NewAgent[mtScoutStep, ssAnswer](d).Labels("code", "roast", "scout")
+	qualOverride := NewAgent[mtQualStep, ssAnswer](d).Labels("code", "roast", "scout")
+	done := NewTerminal[ssDone](d, Success)
+	fail := NewTerminal[ssGaveUp](d, Stopped)
+	d.OnFailure(Blocked, fail)
+	d.OnFailure(Unavailable, fail)
+
+	for _, a := range []struct {
+		init func()
+	}{
+		{func() {
+			codeOnly.Spec(PromptText("code"), Retry[mtCodeStep](Const(1), codeOnly.To(fail, "x")))
+			codeOnly.Dispatch(OnFamily(FamilyNamed("claude")), ModelTier(TierStandard), Writable())
+			codeOnly.Then(codeOnly.To(codeRoast, "next"))
+		}},
+		{func() {
+			codeRoast.Spec(PromptText("code+roast"), Retry[mtCodeRoastStep](Const(1), codeRoast.To(fail, "x")))
+			codeRoast.Dispatch(OnFamily(FamilyNamed("claude")), ModelTier(TierStandard), Writable())
+			codeRoast.Then(codeRoast.To(scout, "next"))
+		}},
+		{func() {
+			scout.Spec(PromptText("code+roast+scout"), Retry[mtScoutStep](Const(1), scout.To(fail, "x")))
+			scout.Dispatch(OnFamily(FamilyNamed("claude")), ModelTier(TierStandard), Writable())
+			scout.Then(scout.To(qualOverride, "next"))
+		}},
+		{func() {
+			qualOverride.Spec(PromptText("qual"), Retry[mtQualStep](Const(1), qualOverride.To(fail, "x")))
+			qualOverride.Dispatch(OnFamily(FamilyNamed("claude")), ModelTier(TierStandard), Writable())
+			qualOverride.Then(qualOverride.To(done, "done"))
+		}},
+	} {
+		a.init()
+	}
+
+	// 1. Specificity ordering: 1-tag < 2-tag < 3-tag < exact qualified state name,
+	//    testing both RoleTools (MCP + BuiltinTools + AllowedTools) and RoleSandbox.
+	ws := t.TempDir()
+	root := t.TempDir()
+	var argvs [][]string
+	proc := &seedOKProcess{onStart: func(argv []string, _ string) {
+		argvs = append(argvs, slices.Clone(argv))
+	}}
+	cfg := &HeadlessConfig{
+		Sandbox: harness.SandboxOff,
+		RoleSandbox: map[string]harness.HeadlessSandbox{
+			"code":             harness.SandboxWorkspaceWrite,
+			"roast+code":       harness.SandboxReadOnly,
+			"scout+roast+code": harness.SandboxInherit,
+			"mtQualStep":       harness.SandboxDangerFullAccess,
+		},
+		RoleTools: map[string]ToolPolicy{
+			"code": {
+				MCP:          MCPPolicy{Mode: MCPModeOnly, Config: "/etc/code.json"},
+				BuiltinTools: []string{"Bash", "Read"},
+				AllowedTools: []string{"Bash(git status *)"},
+			},
+			"roast+code": {
+				MCP:          MCPPolicy{Mode: MCPModeNone},
+				BuiltinTools: []string{"Bash", "Grep"},
+				AllowedTools: []string{"Bash(rg *)"},
+			},
+			"scout+roast+code": {
+				MCP:          MCPPolicy{Mode: MCPModeOnly, Config: "/etc/scout.json"},
+				BuiltinTools: []string{"Bash", "Read", "Grep"},
+			},
+			"mtQualStep": {
+				MCP:          MCPPolicy{Mode: MCPModeDefault},
+				BuiltinTools: []string{"Bash"},
+			},
+		},
+	}
+
+	e := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
+		Defs:            []*Def{d},
+		RunID:           "r-mt-roles",
+		Workspace:       ws,
+		Clock:           func() time.Time { return time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC) },
+		StateRoot:       root,
+		RunDir:          func(id RunID) string { return filepath.Join(root, "runs", string(id)) },
+		Harness:         "codex",
+		Headless:        cfg,
+		HeadlessProcess: proc,
+	}).(*Engine)
+	id, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := Coordinator{Harness: "codex", Session: "s1"}
+	env := []string{"PATH=" + t.TempDir()}
+
+	steps := []struct {
+		name        string
+		wantSandbox harness.HeadlessSandbox
+		wantMCPMode MCPMode
+		wantMCPPath string
+		wantBuiltin []string
+		wantArgv    []string
+		forbidArgv  []string
+	}{
+		{
+			name:        "1-tag code",
+			wantSandbox: harness.SandboxWorkspaceWrite,
+			wantMCPMode: MCPModeOnly,
+			wantMCPPath: "/etc/code.json",
+			wantBuiltin: []string{"Bash", "Read"},
+			wantArgv:    []string{"--permission-mode auto", "--mcp-config /etc/code.json", "Bash(git status *)"},
+		},
+		{
+			name:        "2-tag roast+code overrides 1-tag code",
+			wantSandbox: harness.SandboxReadOnly,
+			wantMCPMode: MCPModeNone,
+			wantBuiltin: []string{"Bash", "Grep"},
+			wantArgv:    []string{"--permission-mode dontAsk", "--strict-mcp-config", "Bash(git status *)", "Bash(rg *)"},
+			forbidArgv:  []string{"--mcp-config"},
+		},
+		{
+			name:        "3-tag scout+roast+code overrides 2-tag roast+code",
+			wantSandbox: harness.SandboxInherit,
+			wantMCPMode: MCPModeOnly,
+			wantMCPPath: "/etc/scout.json",
+			wantBuiltin: []string{"Bash", "Read", "Grep"},
+			wantArgv:    []string{"--permission-mode auto", "--mcp-config /etc/scout.json", "Bash(git status *)", "Bash(rg *)"},
+			forbidArgv:  []string{"--dangerously-skip-permissions"},
+		},
+		{
+			name:        "exact state path mtQualStep overrides 3-tag scout+roast+code",
+			wantSandbox: harness.SandboxDangerFullAccess,
+			wantMCPMode: MCPModeDefault,
+			wantBuiltin: []string{"Bash"},
+			wantArgv:    []string{"--dangerously-skip-permissions"},
+			forbidArgv:  []string{"--strict-mcp-config", "--mcp-config"},
+		},
+	}
+
+	for i, st := range steps {
+		ins, err := e.HandOutAs(id, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("step %d (%s) HandOutAs: %v %+v", i, st.name, err, ins)
+		}
+		var gotSB harness.HeadlessSandbox
+		if err := e.withDryRun(id, func(c *cycle) error {
+			gotSB = c.effectiveSandbox(c.st.insts[""])
+			return nil
+		}); err != nil {
+			t.Fatalf("step %d (%s) withDryRun: %v", i, st.name, err)
+		}
+		if gotSB != st.wantSandbox {
+			t.Fatalf("step %d (%s) effectiveSandbox = %q, want %q", i, st.name, gotSB, st.wantSandbox)
+		}
+		if ins[0].Tools == nil || ins[0].Tools.MCP.Mode != st.wantMCPMode || ins[0].Tools.MCP.Config != st.wantMCPPath ||
+			!slices.Equal(ins[0].Tools.BuiltinTools, st.wantBuiltin) {
+			t.Fatalf("step %d (%s) Tools = %+v, want MCP=(%s,%q) Builtin=%v",
+				i, st.name, ins[0].Tools, st.wantMCPMode, st.wantMCPPath, st.wantBuiltin)
+		}
+		if _, err := e.SpawnWith(id, ins[0].Claim, co, env, SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatalf("step %d (%s) SpawnWith: %v", i, st.name, err)
+		}
+		argv := strings.Join(argvs[i], " ")
+		for _, w := range st.wantArgv {
+			if !strings.Contains(argv, w) {
+				t.Errorf("step %d (%s) argv missing %q:\n%s", i, st.name, w, argv)
+			}
+		}
+		for _, fb := range st.forbidArgv {
+			if strings.Contains(argv, fb) {
+				t.Errorf("step %d (%s) argv unexpectedly contains %q:\n%s", i, st.name, fb, argv)
+			}
+		}
+		if _, err := e.Done(id, ins[0].Name, Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatalf("step %d (%s) Done: %v", i, st.name, err)
+		}
+	}
+
+	// 2. Order-insensitive canonical merge across profile layers + CLI flags.
+	pf, err := ParseProfileFile("combo-roles.toml", []byte(`
+default = "child"
+
+[profiles.base.headless.roles."roast+code"]
+sandbox = "read-only"
+mcp = "only:/etc/base.json"
+allow_tool = ["Bash(git status *)"]
+
+[profiles.child]
+base = "base"
+
+[profiles.child.headless.roles."code+roast"]
+mcp = "none"
+allow_tool = ["Bash(rg *)"]
+`))
+	if err != nil {
+		t.Fatalf("ParseProfileFile: %v", err)
+	}
+	rp, err := ResolveProfile("child", "mt-roles", ProfileLookupOptions{
+		BuiltinProfiles: pf,
+		Env:             func(string) string { return "" },
+	})
+	if err != nil || rp == nil || rp.Headless == nil {
+		t.Fatalf("ResolveProfile: (%+v, %v)", rp, err)
+	}
+	if len(rp.Headless.RoleSandbox) != 1 || rp.Headless.RoleSandbox["code+roast"] != harness.SandboxReadOnly {
+		t.Fatalf("canonical RoleSandbox = %+v", rp.Headless.RoleSandbox)
+	}
+	tpMerged, ok := rp.Headless.RoleTools["code+roast"]
+	if !ok || len(rp.Headless.RoleTools) != 1 || tpMerged.MCP.Mode != MCPModeNone ||
+		!slices.Equal(tpMerged.AllowedTools, []string{"Bash(git status *)", "Bash(rg *)"}) {
+		t.Fatalf("canonical RoleTools = %+v", rp.Headless.RoleTools)
+	}
+
+	// CLI flags with reversed tag order ("roast+code") overlay onto the same canonical key ("code+roast").
+	var fsFlags flags
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	defineHeadlessFlags(fs, &fsFlags)
+	if err := fs.Parse([]string{
+		"--headless-role-sandbox", "roast+code=workspace-write",
+		"--headless-role-disallow-tool", "roast+code=WebFetch",
+	}); err != nil {
+		t.Fatalf("parse CLI headless role flags: %v", err)
+	}
+	overlaid, err := overlayCLIHeadless(rp.Headless, fsFlags.headless, map[string]bool{
+		"headless-role-sandbox":       true,
+		"headless-role-disallow-tool": true,
+	})
+	if err != nil || overlaid == nil {
+		t.Fatalf("overlayCLIHeadless: (%+v, %v)", overlaid, err)
+	}
+	if len(overlaid.RoleSandbox) != 1 || overlaid.RoleSandbox["code+roast"] != harness.SandboxWorkspaceWrite {
+		t.Fatalf("overlaid RoleSandbox = %+v", overlaid.RoleSandbox)
+	}
+	if !slices.Equal(overlaid.RoleTools["code+roast"].DisallowedTools, []string{"WebFetch"}) ||
+		!slices.Equal(overlaid.RoleTools["code+roast"].AllowedTools, []string{"Bash(git status *)", "Bash(rg *)"}) {
+		t.Fatalf("overlaid RoleTools = %+v", overlaid.RoleTools)
+	}
+
+	// 3. Duplicate canonical role selector inside the SAME TOML roles table is refused,
+	//    and malformed '+' selectors are refused across TOML, CLI flags, and HeadlessConfig.
+	if _, err := ParseProfileFile("dup-roles.toml", []byte(`
+[profiles.p.headless.roles."roast+code"]
+mcp = "none"
+[profiles.p.headless.roles."code+roast"]
+sandbox = "read-only"
+`)); err == nil || !strings.Contains(err.Error(), "duplicate role selector") {
+		t.Fatalf("duplicate TOML canonical role selector = %v, want duplicate error", err)
+	}
+
+	for _, badRole := range []string{"+", "+code", "code+", "code++roast", "roast+roast", "roast+Bad", "main/Design+roast"} {
+		if _, err := ParseProfileFile("bad-role.toml", []byte(`[profiles.p.headless.roles.`+`"`+badRole+`"`+`]`+"\nmcp = \"none\"\n")); err == nil {
+			t.Errorf("ParseProfileFile accepted malformed role %q", badRole)
+		}
+		var out, errOut bytes.Buffer
+		if code := CLI(MainConfig{}, []string{"run", "x", "--headless-role-mcp", badRole + "=none"}, &out, &errOut); code == 0 {
+			t.Errorf("CLI --headless-role-mcp accepted malformed role %q", badRole)
+		}
+		if code := CLI(MainConfig{}, []string{"run", "x", "--headless-role-sandbox", badRole + "=read-only"}, &out, &errOut); code == 0 {
+			t.Errorf("CLI --headless-role-sandbox accepted malformed role %q", badRole)
+		}
+		eBad := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
+			Defs:     []*Def{d},
+			Harness:  "codex",
+			Headless: &HeadlessConfig{RoleSandbox: map[string]harness.HeadlessSandbox{badRole: harness.SandboxReadOnly}},
+		})
+		if _, err := eBad.Run(d, nil, nil); !errors.Is(err, ErrRejected) {
+			t.Errorf("Engine.Run accepted malformed HeadlessConfig.RoleSandbox key %q: %v", badRole, err)
+		}
 	}
 }

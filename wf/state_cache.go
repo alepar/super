@@ -216,7 +216,7 @@ func encodeRunMeta(st *runState) ([]byte, error) {
 				Units:         seg.units,
 				DegradedStart: seg.degradedStart,
 				MapGiven:      seg.mapGiven,
-				RulesGiven:    seg.rulesGiven,
+				RulesGiven:    cloneLabelRules(seg.rulesGiven),
 				Models:        seg.models,
 			}
 		}
@@ -314,7 +314,7 @@ func decodeRunMeta(raw []byte, def *Def) (*runState, error) {
 				units:         seg.Units,
 				degradedStart: seg.DegradedStart,
 				mapGiven:      seg.MapGiven,
-				rulesGiven:    seg.RulesGiven,
+				rulesGiven:    cloneLabelRules(seg.RulesGiven),
 				models:        seg.Models,
 			}
 		}

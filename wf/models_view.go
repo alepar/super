@@ -139,9 +139,9 @@ func RenderModelsHelp(def *Def) string {
 	b.WriteString("  all.effort=<effort>         override effort for every tier\n")
 	b.WriteString("  <harness>.<tier>[.effort]=… override tier model or effort for child harness <harness>\n")
 	b.WriteString("  <harness>.all[.effort]=…    override all tiers for child harness <harness>\n")
-	b.WriteString("  @<label>=<model>            ordered override for agent units carrying <label> (first match wins)\n")
-	b.WriteString("  @<label>.effort=<effort>    ordered effort override for agent units carrying <label> (first match wins)\n")
-	b.WriteString("  @<label>.harness=<harness>  ordered target-harness override for agent units carrying <label> (first match wins)\n")
+	b.WriteString("  @<label>[+<label>...]=<model>            override for agent units matching all listed labels (most tags wins, then order)\n")
+	b.WriteString("  @<label>[+<label>...].effort=<effort>    effort override for agent units matching all listed labels (most tags wins, then order)\n")
+	b.WriteString("  @<label>[+<label>...].harness=<harness>  target-harness override for agent units matching all listed labels (most tags wins, then order)\n")
 
 	fmt.Fprintf(&b, "\ntiers %s uses, and the steps each runs:\n", m.Def)
 	if len(m.Tiers) == 0 {
@@ -168,7 +168,7 @@ func RenderModelsHelp(def *Def) string {
 	}
 
 	if len(m.OwnEfforts) > 0 {
-		b.WriteString("\nsteps with their own effort (<tier>.effort and all.effort do not override them; @<label>.effort does):\n")
+		b.WriteString("\nsteps with their own effort (<tier>.effort and all.effort do not override them; @<label>[+<label>...].effort does):\n")
 		fmt.Fprintf(&b, "  %s\n", joinComma(m.OwnEfforts))
 	}
 

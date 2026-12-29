@@ -10,8 +10,8 @@ import (
 
 func TestParseAndFormatModelMapSpec(t *testing.T) {
 	got, err := form.ParseModelMapSpec(
-		"@research=Gemini Carbon (High),@design=Gemini Neon (High)",
-		"@scout.effort=low,@code.harness=codex,all=Gemini Carbon (High),strong.effort=harness default",
+		"@research=Gemini Carbon (High),@design=Gemini Neon (High),@roast+design.harness=claude",
+		"@scout+roast+design=fable,@scout.effort=low,@code.harness=codex,all=Gemini Carbon (High),strong.effort=harness default",
 	)
 	if err != nil {
 		t.Fatalf("ParseModelMapSpec: %v", err)
@@ -21,10 +21,12 @@ func TestParseAndFormatModelMapSpec(t *testing.T) {
 		"strong.effort": "harness default",
 	}
 	wantRules := []form.ParsedLabelRule{
-		{Label: "research", Attr: form.LabelAttrModel, Value: "Gemini Carbon (High)"},
-		{Label: "design", Attr: form.LabelAttrModel, Value: "Gemini Neon (High)"},
-		{Label: "scout", Attr: form.LabelAttrEffort, Value: "low"},
-		{Label: "code", Attr: form.LabelAttrHarness, Value: "codex"},
+		{Labels: []string{"research"}, Attr: form.LabelAttrModel, Value: "Gemini Carbon (High)"},
+		{Labels: []string{"design"}, Attr: form.LabelAttrModel, Value: "Gemini Neon (High)"},
+		{Labels: []string{"design", "roast"}, Attr: form.LabelAttrHarness, Value: "claude"},
+		{Labels: []string{"design", "roast", "scout"}, Attr: form.LabelAttrModel, Value: "fable"},
+		{Labels: []string{"scout"}, Attr: form.LabelAttrEffort, Value: "low"},
+		{Labels: []string{"code"}, Attr: form.LabelAttrHarness, Value: "codex"},
 	}
 	if !reflect.DeepEqual(got.Map, wantMap) {
 		t.Fatalf("Map = %#v, want %#v", got.Map, wantMap)
@@ -34,7 +36,7 @@ func TestParseAndFormatModelMapSpec(t *testing.T) {
 	}
 
 	formatted := form.FormatModelMapSpec(got.Map, got.LabelRules)
-	wantFormatted := "all=Gemini Carbon (High),strong.effort=harness default,@research=Gemini Carbon (High),@design=Gemini Neon (High),@scout.effort=low,@code.harness=codex"
+	wantFormatted := "all=Gemini Carbon (High),strong.effort=harness default,@research=Gemini Carbon (High),@design=Gemini Neon (High),@design+roast.harness=claude,@design+roast+scout=fable,@scout.effort=low,@code.harness=codex"
 	if formatted != wantFormatted {
 		t.Fatalf("FormatModelMapSpec = %q, want %q", formatted, wantFormatted)
 	}
@@ -47,9 +49,91 @@ func TestParseAndFormatModelMapSpec(t *testing.T) {
 		t.Fatalf("round-trip = %#v, want %#v", roundTrip, got)
 	}
 
-	wantRoutes := `@research="Gemini Carbon (High)", @design="Gemini Neon (High)", @scout.effort=low, @code.harness=codex`
+	wantRoutes := `@research="Gemini Carbon (High)", @design="Gemini Neon (High)", @design+roast.harness=claude, @design+roast+scout=fable, @scout.effort=low, @code.harness=codex`
 	if routes := form.FormatLabelRoutes(got.LabelRules); routes != wantRoutes {
 		t.Fatalf("FormatLabelRoutes = %q, want %q", routes, wantRoutes)
+	}
+}
+
+func TestLabelSelectorAndRoleSelectorHelpers(t *testing.T) {
+	valid := []struct {
+		raw  string
+		want []string
+		fmt  string
+	}{
+		{"design", []string{"design"}, "design"},
+		{"roast+design", []string{"design", "roast"}, "design+roast"},
+		{"scout+roast+design", []string{"design", "roast", "scout"}, "design+roast+scout"},
+		{"phase_1+0+a-b", []string{"0", "a-b", "phase_1"}, "0+a-b+phase_1"},
+	}
+	for _, tc := range valid {
+		got, err := form.ParseLabelSelector(tc.raw)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("ParseLabelSelector(%q) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.want)
+		}
+		if f := form.FormatLabelSelector(got); f != tc.fmt {
+			t.Fatalf("FormatLabelSelector(%v) = %q, want %q", got, f, tc.fmt)
+		}
+		if p, err := form.Parse[form.LabelSelector](tc.raw); err != nil || p.String() != tc.raw {
+			t.Fatalf("Parse[LabelSelector](%q) = (%q, %v)", tc.raw, p, err)
+		}
+	}
+	if got := form.FormatLabelSelector([]string{"roast", "design", "roast"}); got != "design+roast" {
+		t.Fatalf("FormatLabelSelector dedup/sort = %q, want design+roast", got)
+	}
+	if got := form.FormatLabelSelector(nil); got != "" {
+		t.Fatalf("FormatLabelSelector(nil) = %q, want empty", got)
+	}
+
+	invalid := []string{
+		"",
+		"+",
+		"+design",
+		"design+",
+		"design++roast",
+		"roast+roast",
+		"roast+design+roast",
+		"roast+Bad",
+		"roast+-bad",
+		"roast+a/b",
+		"roast+a b",
+	}
+	for _, bad := range invalid {
+		if got, err := form.ParseLabelSelector(bad); err == nil {
+			t.Errorf("ParseLabelSelector(%q) = %v, want error", bad, got)
+		}
+		if _, err := form.Parse[form.LabelSelector](bad); err == nil {
+			t.Errorf("Parse[LabelSelector](%q) succeeded, want error", bad)
+		}
+	}
+
+	// Non-'+' role selectors pass through unchanged (single labels and qualified state paths).
+	for _, singleOrState := range []string{"code", "main/Design", "Sub/Child/Judge"} {
+		labels, isMulti, err := form.ParseRoleLabelSelector(singleOrState)
+		if err != nil || isMulti || labels != nil {
+			t.Fatalf("ParseRoleLabelSelector(%q) = (%v, %v, %v), want (nil, false, nil)", singleOrState, labels, isMulti, err)
+		}
+		canon, err := form.CanonicalRoleSelector(singleOrState)
+		if err != nil || canon != singleOrState {
+			t.Fatalf("CanonicalRoleSelector(%q) = (%q, %v), want (%q, nil)", singleOrState, canon, err, singleOrState)
+		}
+	}
+
+	// '+'-combined role selectors parse and canonicalize.
+	rLabels, isMulti, err := form.ParseRoleLabelSelector("scout+roast+code")
+	if err != nil || !isMulti || !reflect.DeepEqual(rLabels, []string{"code", "roast", "scout"}) {
+		t.Fatalf("ParseRoleLabelSelector(scout+roast+code) = (%v, %v, %v)", rLabels, isMulti, err)
+	}
+	if canon, err := form.CanonicalRoleSelector("roast+code"); err != nil || canon != "code+roast" {
+		t.Fatalf("CanonicalRoleSelector(roast+code) = (%q, %v), want (code+roast, nil)", canon, err)
+	}
+	for _, badRole := range []string{"+", "+code", "code+", "code++roast", "roast+roast", "roast+Bad", "main/Design+roast"} {
+		if _, isMulti, err := form.ParseRoleLabelSelector(badRole); err == nil || !isMulti {
+			t.Errorf("ParseRoleLabelSelector(%q) = (isMulti=%v, err=%v), want (true, error)", badRole, isMulti, err)
+		}
+		if _, err := form.CanonicalRoleSelector(badRole); err == nil {
+			t.Errorf("CanonicalRoleSelector(%q) succeeded, want error", badRole)
+		}
 	}
 }
 
@@ -79,10 +163,18 @@ func TestParseModelMapSpecRefusals(t *testing.T) {
 		{"duplicate map key single", []string{"strong=opus,strong=sonnet"}, `maps "strong" twice`},
 		{"duplicate map key across flags", []string{"strong=opus", "strong=sonnet"}, `maps "strong" twice`},
 		{"duplicate label model", []string{"@design=opus", "@design=sonnet"}, `maps "@design" twice`},
+		{"duplicate combo label model reversed", []string{"@roast+design=opus,@design+roast=fable"}, `maps "@design+roast" twice`},
+		{"duplicate combo label across flags", []string{"@scout+roast+design.effort=low", "@design+scout+roast.effort=high"}, `maps "@design+roast+scout.effort" twice`},
+		{"duplicate combo label harness reversed", []string{"@roast+code.harness=codex,@code+roast.harness=claude"}, `maps "@code+roast.harness" twice`},
 		{"duplicate label effort", []string{"@design.effort=low,@design.effort=high"}, `maps "@design.effort" twice`},
 		{"duplicate label harness", []string{"@code.harness=codex,@code.harness=claude"}, `maps "@code.harness" twice`},
 		{"empty at label", []string{"@=opus"}, "empty label"},
+		{"leading plus in label", []string{"@+design=opus"}, "empty label segment"},
+		{"trailing plus in label", []string{"@design+=opus"}, "empty label segment"},
+		{"double plus in label", []string{"@design++roast=opus"}, "empty label segment"},
+		{"repeated tag in selector", []string{"@roast+roast=opus"}, `duplicate label "roast"`},
 		{"uppercase label", []string{"@Bad=opus"}, "invalid label"},
+		{"uppercase in combo label", []string{"@roast+Bad=opus"}, "invalid label"},
 		{"nested dot attr", []string{"@a.b=opus"}, "unknown label attribute"},
 		{"unknown label attr", []string{"@design.unknown=opus"}, "unknown label attribute"},
 		{"leading space in value", []string{"@design= Gemini Neon (High)"}, "leading or trailing space"},

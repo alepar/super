@@ -540,13 +540,13 @@ func (rp *ResolvedProfile) apply(ref ProfileLayerRef, p ProfileWorkflow, descrip
 	return nil
 }
 
-// profileLabelTargets records the winning explicit harness for each label.
+// profileLabelTargets records the winning explicit harness for each canonical label selector.
 type profileLabelTargets map[string]string
 
 func (targets profileLabelTargets) overlay(rules []LabelRule) {
 	for _, rule := range rules {
 		if rule.Attr == LabelRuleHarness {
-			targets[rule.Label] = normalizeHarness(rule.Value)
+			targets[rule.selectorKey()] = normalizeHarness(rule.Value)
 		}
 	}
 }
@@ -565,9 +565,10 @@ func (rp *ResolvedProfile) labelTargets() profileLabelTargets {
 func (targets profileLabelTargets) compatible(rules []LabelRule) []LabelRule {
 	declared := make(profileLabelTargets)
 	declared.overlay(rules)
-	return slices.DeleteFunc(slices.Clone(rules), func(rule LabelRule) bool {
-		bound := declared[rule.Label]
-		return rule.Attr == LabelRuleModel && bound != "" && bound != targets[rule.Label]
+	return slices.DeleteFunc(cloneLabelRules(rules), func(rule LabelRule) bool {
+		sel := rule.selectorKey()
+		bound := declared[sel]
+		return rule.Attr == LabelRuleModel && bound != "" && bound != targets[sel]
 	})
 }
 

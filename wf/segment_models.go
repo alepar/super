@@ -41,7 +41,7 @@ func (c *cycle) segmentModels(i int, h string) (SegmentModels, error) {
 		return c.resolveSegment(h, s.mapGiven, ModelsFromMap, s.rulesGiven)
 	}
 	rec, _ := recordedHarness(*st.started)
-	start := SegmentModels{ModelMap: st.started.ModelMap, LabelRules: slices.Clone(st.started.LabelRules), Models: st.started.Models, Efforts: st.started.Efforts, From: ModelsFromStart, Harness: rec, Children: st.started.ChildModels}
+	start := SegmentModels{ModelMap: st.started.ModelMap, LabelRules: cloneLabelRules(st.started.LabelRules), Models: st.started.Models, Efforts: st.started.Efforts, From: ModelsFromStart, Harness: rec, Children: st.started.ChildModels}
 	if s.Harness != "" {
 		// A binding from before per-segment maps recorded no resolution: the
 		// only recorded models are the start's, whatever harness bound it
@@ -94,7 +94,7 @@ func (c *cycle) resolveSegment(h string, modelMap map[string]string, from string
 	if err := checkExplicitHarnessModelValues(modelMap, labelRules, c.headless(), mcOpts); err != nil {
 		return SegmentModels{}, err
 	}
-	sm := SegmentModels{ModelMap: maps.Clone(modelMap), LabelRules: slices.Clone(labelRules), From: from, Harness: h}
+	sm := SegmentModels{ModelMap: maps.Clone(modelMap), LabelRules: cloneLabelRules(labelRules), From: from, Harness: h}
 	var resolved map[string]TierModel
 	var err error
 	if all := headlessAll(c.headless()); all != "" {
@@ -240,7 +240,7 @@ func recordedEventModels(recs []JournalRecord) *recordedModels {
 			var d RunStartedData
 			if json.Unmarshal(r.Data, &d) == nil {
 				rec, _ := recordedHarness(d)
-				rm.segs = append(rm.segs, &SegmentModels{ModelMap: d.ModelMap, LabelRules: slices.Clone(d.LabelRules), Models: d.Models, Efforts: d.Efforts, Children: d.ChildModels, From: ModelsFromStart, Harness: rec})
+				rm.segs = append(rm.segs, &SegmentModels{ModelMap: d.ModelMap, LabelRules: cloneLabelRules(d.LabelRules), Models: d.Models, Efforts: d.Efforts, Children: d.ChildModels, From: ModelsFromStart, Harness: rec})
 				bound = append(bound, false)
 			}
 		case JournalResumed, JournalRewound:

@@ -2708,18 +2708,18 @@ func (c *cycle) sampleAndReportUsage(run RunID) (rep, committedRep UsageReport, 
 	var activeLabelRules []LabelRule
 	if len(c.st.segments) > 0 {
 		if sm, err := c.currentModels(""); err == nil && len(sm.LabelRules) > 0 {
-			activeLabelRules = slices.Clone(sm.LabelRules)
+			activeLabelRules = cloneLabelRules(sm.LabelRules)
 		}
 	}
 	mcpCtx := c.prepareUsageMCPEnrichment(run)
 	rep = c.st.usageReport(run, phase, liveCoord, liveHeadless)
-	rep.LabelRules = slices.Clone(activeLabelRules)
+	rep.LabelRules = cloneLabelRules(activeLabelRules)
 	applyUsageMCPEnrichment(&rep, mcpCtx)
 	ended = c.st.ended
 	lastSeq = c.lastSeq
 	if !ended {
 		committedRep = c.st.usageReport(run, phase, nil, nil)
-		committedRep.LabelRules = slices.Clone(activeLabelRules)
+		committedRep.LabelRules = cloneLabelRules(activeLabelRules)
 		applyUsageMCPEnrichment(&committedRep, mcpCtx)
 		complete = true
 		resolvedAnyLive = false

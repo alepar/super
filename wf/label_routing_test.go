@@ -1299,3 +1299,314 @@ func TestEarlyModelDiscoveryRefusalAndHint(t *testing.T) {
 		}
 	})
 }
+
+type (
+	lrtComboDesign      struct{}
+	lrtComboDesignRoast struct{}
+	lrtComboCode        struct{}
+	lrtComboCodeRoast   struct{}
+	lrtComboScout       struct{}
+	lrtComboJudge       struct{}
+	lrtComboCritique    struct{}
+)
+
+func buildTagComboDef(name string) *wf.Def {
+	makeRoastSub := func(subName, modeTag string) *wf.Def {
+		sub := wf.New(subName).Labels("roast", modeTag)
+		scout := wf.NewAgent[lrtComboScout, lrtOut](sub).Labels("scout")
+		judge := wf.NewAgent[lrtComboJudge, lrtOut](sub).Labels("judge")
+		ok := wf.NewTerminal[lrtDone](sub, wf.Success)
+		stop := wf.NewTerminal[lrtStopped](sub, wf.Stopped)
+		sub.OnFailure(wf.Blocked, stop)
+		sub.OnFailure(wf.Unavailable, stop)
+
+		scout.Spec(wf.PromptText("scout"), wf.Retry[lrtComboScout](wf.Const(1), scout.To(stop, "stop")))
+		scout.Dispatch(wf.ModelTier(wf.TierTop))
+		scout.Then(scout.To(judge, "to-judge"))
+
+		judge.Spec(wf.PromptText("judge"), wf.Retry[lrtComboJudge](wf.Const(1), judge.To(stop, "stop")))
+		judge.Dispatch(wf.ModelTier(wf.TierStrong))
+		judge.Then(judge.To(ok, "ok"))
+
+		wf.Yield(ok, func(wf.Ctx) lrtOut { return lrtOut{OK: true} })
+		wf.Yield(stop, func(wf.Ctx) lrtOut { return lrtOut{} })
+		return sub
+	}
+
+	d := wf.New(name)
+	design := wf.NewAgent[lrtComboDesign, lrtOut](d).Labels("design")
+	designRoast := wf.NewSub[lrtComboDesignRoast](d, wf.Typed[string, lrtOut](makeRoastSub("design-roast-sub", "design")), func(wf.Ctx) string { return "in" })
+	code := wf.NewAgent[lrtComboCode, lrtOut](d).Labels("code")
+	codeRoast := wf.NewSub[lrtComboCodeRoast](d, wf.Typed[string, lrtOut](makeRoastSub("code-roast-sub", "code")), func(wf.Ctx) string { return "in" })
+	critique := wf.NewAgent[lrtComboCritique, lrtOut](d).Labels("critique")
+
+	done := wf.NewTerminal[lrtDone](d, wf.Success)
+	stop := wf.NewTerminal[lrtStopped](d, wf.Stopped)
+	d.OnFailure(wf.Blocked, stop)
+	d.OnFailure(wf.Unavailable, stop)
+
+	design.Spec(wf.PromptText("design"), wf.Retry[lrtComboDesign](wf.Const(1), design.To(stop, "stop")))
+	design.Dispatch(wf.ModelTier(wf.TierTop))
+	design.Then(design.To(designRoast, "to-design-roast"))
+
+	designRoast.Exits(
+		wf.OnExit[lrtDone](designRoast.To(code, "to-code")),
+		wf.OnExit[lrtStopped](designRoast.To(stop, "stop")),
+	)
+
+	code.Spec(wf.PromptText("code"), wf.Retry[lrtComboCode](wf.Const(1), code.To(stop, "stop")))
+	code.Dispatch(wf.ModelTier(wf.TierStrong))
+	code.Then(code.To(codeRoast, "to-code-roast"))
+
+	codeRoast.Exits(
+		wf.OnExit[lrtDone](codeRoast.To(critique, "to-critique")),
+		wf.OnExit[lrtStopped](codeRoast.To(stop, "stop")),
+	)
+
+	critique.Spec(wf.PromptText("critique"), wf.Retry[lrtComboCritique](wf.Const(1), critique.To(stop, "stop")))
+	critique.Dispatch(wf.ModelTier(wf.TierTop))
+	critique.Then(critique.To(done, "done"))
+
+	return d
+}
+
+type observedStepDispatch struct {
+	state   string
+	harness string
+	model   string
+	effort  string
+}
+
+func driveTagComboRun(t *testing.T, def *wf.Def, coord string, specs ...string) []observedStepDispatch {
+	t.Helper()
+	mm, rules, err := wf.ParseModelMapSpec(specs...)
+	if err != nil {
+		t.Fatalf("ParseModelMapSpec(%v): %v", specs, err)
+	}
+	h := newHarnessOpts(t, def, nil, wf.EngineOptions{
+		Harness:    coord,
+		ModelMap:   mm,
+		LabelRules: rules,
+		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+			return wf.HarnessCheckedData{Available: true}
+		},
+	})
+	run := h.run(def, nil)
+	e := h.e.(*wf.Engine)
+	var out []observedStepDispatch
+	for step := 0; step < 16; step++ {
+		ins, err := e.HandOutAs(run, 1, wf.Coordinator{Harness: coord, Session: "coord-1"})
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("step %d HandOutAs = %+v, %v", step, ins, err)
+		}
+		if ins[0].Kind == wf.InstructionEnded {
+			return out
+		}
+		u := ins[0]
+		childH := lastHandOutHarness(t, h.records(run))
+		effH := childH
+		if effH == "" {
+			effH = coord
+		}
+		out = append(out, observedStepDispatch{
+			state:   u.State,
+			harness: effH,
+			model:   u.Dispatch.Model,
+			effort:  u.Dispatch.Effort,
+		})
+		if _, err := e.PromptFetchAs(run, u.Name, claimToken(t, u), segChild(effH, "coord-1", u.Name)); err != nil {
+			t.Fatalf("step %d PromptFetchAs(%s): %v", step, u.State, err)
+		}
+		if _, err := e.Done(run, u.Name, wf.Submission{Output: json.RawMessage(`{"ok":true}`)}); err != nil {
+			t.Fatalf("step %d Done(%s): %v", step, u.State, err)
+		}
+	}
+	t.Fatal("tag combo run did not terminate within 16 steps")
+	return nil
+}
+
+func TestTagCombinationMatchingSpecificityAndBarrier(t *testing.T) {
+	def := buildTagComboDef("lr-tag-combo")
+
+	t.Run("specificity_beats_list_order_and_3tag_model_refines_2tag_harness", func(t *testing.T) {
+		// Deliberately place 1-tag rules BEFORE 2-tag rules and 2-tag rules BEFORE 3-tag rules.
+		// Also test order-insensitive tag spelling (@roast+design+scout vs @design+roast).
+		got := driveTagComboRun(t, def, "agy",
+			"@design.harness=agy,@design=Gemini Neon (High),@design.effort=medium",
+			"@code.harness=agy,@code=Gemini Carbon (High)",
+			"@roast+design.harness=claude,@design+roast=opus,@roast+design.effort=high",
+			"@roast+code.harness=codex",
+			"@scout+roast+design=sonnet,@roast+design+scout.effort=low",
+			"@critique.harness=codex",
+		)
+		want := []observedStepDispatch{
+			// 1. pure design ({design}): 1-tag @design rules apply.
+			{state: "lrtComboDesign", harness: "agy", model: "Gemini Neon (Medium)", effort: "medium"},
+			// 2. design-roast scout ({design, roast, scout}): 2-tag harness=claude, 3-tag model=sonnet & effort=low!
+			{state: "design-roast-sub/lrtComboScout", harness: "claude", model: "sonnet", effort: "low"},
+			// 3. design-roast judge ({design, judge, roast}): 2-tag harness=claude, 2-tag model=opus & effort=high!
+			{state: "design-roast-sub/lrtComboJudge", harness: "claude", model: "opus", effort: "high"},
+			// 4. pure code ({code}): 1-tag @code rules apply.
+			{state: "lrtComboCode", harness: "agy", model: "Gemini Carbon (High)", effort: "high"},
+			// 5. code-roast scout ({code, roast, scout}): 2-tag @code+roast.harness=codex beats 1-tag @code.harness=agy,
+			//    and barrier blocks 1-tag @code=Gemini Carbon (High) from leaking onto codex!
+			{state: "code-roast-sub/lrtComboScout", harness: "codex", model: "gpt-6.2-astra", effort: "high"},
+			// 6. code-roast judge ({code, judge, roast}): 2-tag @code+roast.harness=codex, codex TierStrong default!
+			{state: "code-roast-sub/lrtComboJudge", harness: "codex", model: "gpt-6.2-sol", effort: "high"},
+			// 7. critique ({critique}): 1-tag @critique.harness=codex.
+			{state: "lrtComboCritique", harness: "codex", model: "gpt-6.2-astra", effort: "high"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("observed dispatches:\ngot:  %+v\nwant: %+v", got, want)
+		}
+	})
+
+	t.Run("equal_specificity_breaks_ties_by_list_order", func(t *testing.T) {
+		// On design-roast scout ({design, roast, scout}), both @design+roast and @design+scout have 2 tags.
+		gotA := driveTagComboRun(t, def, "claude", "@design+scout=haiku,@design+roast=sonnet")
+		if gotA[1].model != "haiku" || gotA[2].model != "sonnet" {
+			t.Fatalf("order A: scout=%q (want haiku), judge=%q (want sonnet)", gotA[1].model, gotA[2].model)
+		}
+
+		gotB := driveTagComboRun(t, def, "claude", "@design+roast=sonnet,@design+scout=haiku")
+		if gotB[1].model != "sonnet" || gotB[2].model != "sonnet" {
+			t.Fatalf("order B: scout=%q (want sonnet), judge=%q (want sonnet)", gotB[1].model, gotB[2].model)
+		}
+	})
+
+	t.Run("1tag_cli_model_pin_never_leaks_across_2tag_harness_route", func(t *testing.T) {
+		// Simulates CLI `--model-map @design=opus` prepended ahead of profile `@roast+design.harness=codex`.
+		// Even though @design=opus is at index 0, its specificity (1) is strictly below @roast+design.harness=codex (2),
+		// so @design=opus applies to pure Design (claude) and is blocked from leaking onto DesignRoast (codex)!
+		got := driveTagComboRun(t, def, "claude",
+			"@design=opus",
+			"@roast+design.harness=codex",
+		)
+		if got[0].harness != "claude" || got[0].model != "opus" {
+			t.Fatalf("pure design = %+v, want claude/opus", got[0])
+		}
+		if got[1].harness != "codex" || got[1].model != "gpt-6.2-astra" {
+			t.Fatalf("design-roast scout = %+v, want codex/gpt-6.2-astra (1-tag claude pin must not leak)", got[1])
+		}
+		if got[2].harness != "codex" || got[2].model != "gpt-6.2-sol" {
+			t.Fatalf("design-roast judge = %+v, want codex/gpt-6.2-sol", got[2])
+		}
+	})
+}
+
+func TestTagCombinationValidationAndJSONCompatibility(t *testing.T) {
+	for _, k := range []string{"CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "HERMES_SESSION_ID"} {
+		t.Setenv(k, "")
+	}
+	def := buildTagComboDef("lr-combo-val")
+	state, ws := filepath.Join(t.TempDir(), "state"), t.TempDir()
+
+	// 1. Unknown tag inside a combination names the offending tag and valid labels.
+	code, _, er := singleCLI(def, "run", "--state-dir", state, "--workspace", ws, "--run-id", "r-typo",
+		"--harness", "claude", "--model-map", "@roast+desgin+scout=opus")
+	if code != 2 || !strings.Contains(er, `unknown label "@desgin"`) {
+		t.Fatalf("typo in combo = (%d, %q), want unknown label @desgin", code, er)
+	}
+
+	// 2. Unmatched combination of individually valid tags is refused!
+	for _, dead := range []string{"@critique+scout=opus", "@code+design.harness=codex", "@judge+scout.effort=low"} {
+		code, _, er := singleCLI(def, "run", "--state-dir", state, "--workspace", ws, "--run-id", "r-dead",
+			"--harness", "claude", "--model-map", dead)
+		if code != 2 || !strings.Contains(er, "matches no agent state in lr-combo-val") {
+			t.Fatalf("dead combo %q = (%d, %q), want unmatched combination refusal", dead, code, er)
+		}
+	}
+
+	// 3. Cross-specificity model validation:
+	//    - @roast+design.harness=claude + @roast+design+scout=Gemini Neon (High) fails fast at run preflight
+	//      because DesignRoast/Scout resolves to headless claude (which rejects AGY display names)!
+	//    - @roast+design.harness=codex + @roast+design+scout=opus fails fast against the Codex catalog!
+	code, _, er = singleCLI(def, "run", "--state-dir", state, "--workspace", ws, "--run-id", "r-bad-cross-cl",
+		"--harness", "agy", "--model-map", "@roast+design.harness=claude,@roast+design+scout=Gemini Neon (High)")
+	if code != 2 || !strings.Contains(er, "@design+roast+scout=Gemini Neon (High)") {
+		t.Fatalf("cross-specificity bad claude model = (%d, %q), want refusal on @design+roast+scout", code, er)
+	}
+	useCodexCatalog(t, `{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-6.2-astra","visibility":"list"}]}`)
+	code, _, er = singleCLI(def, "run", "--state-dir", state, "--workspace", ws, "--run-id", "r-bad-cross-cx",
+		"--harness", "claude", "--model-map", "@roast+design.harness=codex,@roast+design+scout=opus")
+	if code != 2 || !strings.Contains(er, "@design+roast+scout=opus") {
+		t.Fatalf("cross-specificity bad codex model = (%d, %q), want refusal on @design+roast+scout", code, er)
+	}
+
+	// 4. Programmatic LabelRule struct validation: both Label & Labels set, duplicate tags in Labels, empty rule.
+	badStructs := []struct {
+		name string
+		rule wf.LabelRule
+		want string
+	}{
+		{
+			name: "both Label and Labels",
+			rule: wf.LabelRule{Label: "design", Labels: []string{"design", "roast"}, Attr: wf.LabelRuleModel, Value: "opus"},
+			want: "cannot set both Label",
+		},
+		{
+			name: "duplicate tag in Labels",
+			rule: wf.LabelRule{Labels: []string{"roast", "design", "roast"}, Attr: wf.LabelRuleModel, Value: "opus"},
+			want: `duplicate label "@roast"`,
+		},
+		{
+			name: "empty Label and Labels",
+			rule: wf.LabelRule{Attr: wf.LabelRuleModel, Value: "opus"},
+			want: `invalid label "@"`,
+		},
+		{
+			name: "duplicate canonical rule across programmatic slice",
+			rule: wf.LabelRule{Labels: []string{"roast", "design"}, Attr: wf.LabelRuleModel, Value: "sonnet"},
+			want: `maps "@design+roast" twice`,
+		},
+	}
+	for _, tc := range badStructs {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := []wf.LabelRule{tc.rule}
+			if tc.name == "duplicate canonical rule across programmatic slice" {
+				rules = []wf.LabelRule{
+					{Labels: []string{"design", "roast"}, Attr: wf.LabelRuleModel, Value: "opus"},
+					tc.rule,
+				}
+			}
+			e := wf.NewEngine(wf.MemJournal(), wf.NewAdapters(), wf.EngineOptions{
+				Defs:       []*wf.Def{def},
+				Harness:    "claude",
+				LabelRules: rules,
+			})
+			if _, err := e.Run(def, nil, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Run(%s) = %v, want substring %q", tc.name, err, tc.want)
+			}
+		})
+	}
+
+	// 5. JSON round-trip & backwards compatibility + live re-attach equivalence across tag order.
+	_, parsed, err := wf.ParseModelMapSpec("@design=opus,@scout+roast+design=sonnet")
+	if err != nil || len(parsed) != 2 {
+		t.Fatalf("ParseModelMapSpec = (%+v, %v)", parsed, err)
+	}
+	if parsed[0].Label != "design" || parsed[0].Labels != nil {
+		t.Fatalf("1-tag LabelRule = %+v, want Label=\"design\" Labels=nil", parsed[0])
+	}
+	if parsed[1].Label != "" || !slices.Equal(parsed[1].Labels, []string{"design", "roast", "scout"}) {
+		t.Fatalf("3-tag LabelRule = %+v, want Label=\"\" Labels=[design roast scout]", parsed[1])
+	}
+	raw0, err := json.Marshal(parsed[0])
+	if err != nil || string(raw0) != `{"label":"design","attr":"model","value":"opus"}` {
+		t.Fatalf("1-tag JSON = %s (%v)", raw0, err)
+	}
+	raw1, err := json.Marshal(parsed[1])
+	if err != nil || string(raw1) != `{"labels":["design","roast","scout"],"attr":"model","value":"sonnet"}` {
+		t.Fatalf("3-tag JSON = %s (%v)", raw1, err)
+	}
+
+	// Start a live run with @roast+design=opus and re-attach with @design+roast=opus -> succeeds!
+	if code, _, er := singleCLI(def, "run", "--state-dir", state, "--workspace", ws, "--run-id", "r-attach-combo",
+		"--harness", "claude", "--model-map", "@roast+design=opus"); code != 0 {
+		t.Fatalf("start combo run = (%d, %s)", code, er)
+	}
+	if code, _, er := singleCLI(def, "run", "--state-dir", state, "--workspace", ws, "--run-id", "r-attach-combo",
+		"--harness", "claude", "--model-map", "@design+roast=opus"); code != 0 {
+		t.Fatalf("live re-attach with reversed tag order failed (%d): %s", code, er)
+	}
+}

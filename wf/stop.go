@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 )
@@ -289,7 +288,7 @@ func (e *Engine) resume(run RunID, op *Operator) error {
 		if !c.st.paused && !atBoundary {
 			return fmt.Errorf("%w: resume: run %s is not stopped", ErrRejected, run)
 		}
-		rd := ResumedData{ModelMap: modelMap, LabelRules: slices.Clone(labelRules)}
+		rd := ResumedData{ModelMap: modelMap, LabelRules: cloneLabelRules(labelRules)}
 		if err := c.resumeBudget(&rd); err != nil {
 			return err
 		}

@@ -122,7 +122,8 @@ func validRoleSelector(role string) bool {
 			return false
 		}
 	}
-	return true
+	_, _, err := form.ParseRoleLabelSelector(role)
+	return err == nil
 }
 
 // DispatchHints are the per-agent hints of an agent state: the model, effort

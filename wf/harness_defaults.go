@@ -343,17 +343,21 @@ func checkExplicitHarnessModelValues(modelMap map[string]string, labelRules []La
 	labelHarness := map[string]string{}
 	labelEffort := map[string]string{}
 	for _, r := range labelRules {
+		selKey := r.selectorKey()
+		if selKey == "" {
+			continue
+		}
 		switch r.Attr {
 		case LabelRuleHarness:
-			if _, exists := labelHarness[r.Label]; !exists {
-				labelHarness[r.Label] = normalizeHarness(r.Value)
+			if _, exists := labelHarness[selKey]; !exists {
+				labelHarness[selKey] = normalizeHarness(r.Value)
 			}
 		case LabelRuleEffort:
-			if _, exists := labelEffort[r.Label]; !exists {
+			if _, exists := labelEffort[selKey]; !exists {
 				if r.Value != EffortHarnessDefault {
-					labelEffort[r.Label] = r.Value
+					labelEffort[selKey] = r.Value
 				} else {
-					labelEffort[r.Label] = ""
+					labelEffort[selKey] = ""
 				}
 			}
 		}
@@ -363,17 +367,18 @@ func checkExplicitHarnessModelValues(modelMap map[string]string, labelRules []La
 		if r.Attr != LabelRuleModel {
 			continue
 		}
-		lh, ok := labelHarness[r.Label]
+		selKey := r.selectorKey()
+		lh, ok := labelHarness[selKey]
 		if !ok || lh == "" {
 			continue
 		}
-		rawKey := "@" + r.Label
+		rawKey := "@" + selKey
 		switch {
 		case all != "":
 			if err := validateTargetModel(rawKey, r.Value, lh, true, opts); err != nil {
 				return err
 			}
-			if err := validateTargetModelEffort(rawKey, r.Value, labelEffort[r.Label], lh, true); err != nil {
+			if err := validateTargetModelEffort(rawKey, r.Value, labelEffort[selKey], lh, true); err != nil {
 				return err
 			}
 		case harness.HeadlessFor(lh) == nil:
@@ -385,7 +390,7 @@ func checkExplicitHarnessModelValues(modelMap map[string]string, labelRules []La
 				if errHL := validateTargetModel(rawKey, r.Value, lh, true, opts); errHL != nil {
 					return errInt
 				}
-				if errEff := validateTargetModelEffort(rawKey, r.Value, labelEffort[r.Label], lh, true); errEff != nil {
+				if errEff := validateTargetModelEffort(rawKey, r.Value, labelEffort[selKey], lh, true); errEff != nil {
 					return errEff
 				}
 			}

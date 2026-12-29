@@ -150,11 +150,12 @@ headless settings. `headless.harness = "none"` restores native subagents.
 `[profiles.<name>.headless.roles.<role>]` configures per-role policy.
 
 Pair a harness-specific model pin with its route in the same `model_map`
-array, for example `["@code.harness=claude", "@code=opus"]`. The merged
+array, for example `["@roast+design.harness=claude", "@roast+design=opus"]`. The merged
 profiles can inherit the pin only when Claude is their winning harness for
-that label. To change harness and pin a model, set both in the higher layer.
-A model entry declared without a same-label harness follows ordinary label
-matching and precedence. The CLI applies `--model-map` over the merged
+that canonical selector. To change harness and pin a model, set both in the higher layer.
+A model entry declared without a same-selector harness follows ordinary label
+matching and precedence (for example `@roast+design+scout=fable` refining an
+inherited `@roast+design.harness=claude` route). The CLI applies `--model-map` over the merged
 profile rules. Bare tier keys such as `strong` apply to the coordinator's
 own models or the run's default headless harness. Use a qualified key such
 as `claude.strong` to target a harness directly.
@@ -300,13 +301,26 @@ and `Def`; prompt-cache seed sessions (`seed:<session>`) inherit the label
 intersection of their seeded group, and driving LLM coordinator sessions carry
 `"coordinator"` (computed as `after - before` across coordinator snapshots, with
 `Coordinator.Program` suppressing outer-shell attribution under `wf drive`).
-The same effective labels also power ordered operator routing in repeatable
-`--model-map`: `@<label>=<model>`, `@<label>.effort=<effort>` (or
-`harness default`), and `@<label>.harness=<harness>` (evaluated left-to-right,
-first match wins per dimension, with a cross-harness model barrier and a static
-`OnFamily` primary-harness guard), inspected offline via
+The same effective labels also power operator routing in repeatable
+`--model-map` and `profiles.toml`: `@<label>[+<label>...]=<model>`,
+`@<label>[+<label>...].effort=<effort>` (or `harness default`), and
+`@<label>[+<label>...].harness=<harness>`. A rule matches an agent unit when
+every tag in its `+`-combined selector is present in the unit's effective
+labels (`+` selectors are order-insensitive, so `@roast+design` and
+`@design+roast` canonicalize identically). Among matching rules for a dimension
+(`harness`, `model`, `effort`), the rule with the most tags wins; equal tag
+counts break by list order (first match wins, with CLI flags and higher profile
+layers preceding lower layers). Pass 2 enforces a cross-harness model barrier
+over rank: a matching model rule ranked strictly below the winning `.harness`
+rule (fewer tags, or equal tags at a later index) for a different selector is
+skipped unless that selector's own `.harness` targets the winning harness, and
+an unqualified model rule without a `.harness` match stays on the run's primary
+harness rather than crossing onto static `OnFamily` peer children. Every tag in
+a selector must appear on a reachable agent state of the definition, and every
+multi-tag combination (`@a+b...`) must match at least one reachable agent state.
+Label targets are inspected offline via
 `workflow models <def> [--json]` and surfaced on `wf status`, bootstrap, and
-`wf usage`. Mapped models (tier, `all`, `<harness>.<tier>`, and `@<label>`) are
+`wf usage`. Mapped models (tier, `all`, `<harness>.<tier>`, and `@<label>[+<label>...]`) are
 validated immediately at `run` and `resume` against the target harness's
 supported catalog (`harness.DiscoverModels` / `ModelSpec.ListModels` plus
 structural checks), failing fast with exit 2 (`refused:`) and a `fix:` hint
@@ -1178,8 +1192,9 @@ resume and `wf.Replay`), and runtime `HeadlessConfig.RoleTools`
 `--headless-role-disallow-tool <role=rule>`,
 `--headless-role-min-mcp-tools <role=server=N>`, and nested `profiles.toml`
 `[profiles.<name>.headless.roles.<role>]` tables reusing the same field names
-plus `sandbox`, matching state/inherited labels first and higher-precedence
-qualified state names last). Setting `MCPNone` on an overlay clears any inherited
+plus `sandbox`, matching sorted single labels first, then `+`-combined
+multi-label selectors (`"roast+design"`) ordered by increasing tag count and
+canonical selector, and higher-precedence qualified state names last). Setting `MCPNone` on an overlay clears any inherited
 MCP config and `MinMCPTools` so pure reasoning or judge states load zero MCP
 servers, while `MCPDefault` resets back to login-home MCP; `BuiltinTools` replaces
 inherited `BuiltinTools` when non-empty (and sole `"default"` clears back to the

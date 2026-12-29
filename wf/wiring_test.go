@@ -996,12 +996,15 @@ func TestStatusSchemaRoundTrips(t *testing.T) {
 	}
 	statuses = append(statuses, string(madeJSON))
 
-	// A run with a --model-map (including ordered @label rules) whose segment a coordinator bound.
-	tierFan := tieredFan("models-status", 1, wf.TierStrong, 1).Labels("work")
+	// A run with a --model-map (including ordered @label and @a+b rules) whose segment a coordinator bound.
+	tierFan := tieredFan("models-status", 1, wf.TierStrong, 1).Labels("work", "phase")
 	mapped := newHarnessOpts(t, tierFan, nil, wf.EngineOptions{
-		Harness:    "codex",
-		ModelMap:   map[string]string{"all": "gpt-6.1-terra"},
-		LabelRules: []wf.LabelRule{{Label: "work", Attr: wf.LabelRuleModel, Value: "gpt-6.1-terra"}},
+		Harness:  "codex",
+		ModelMap: map[string]string{"all": "gpt-6.1-terra"},
+		LabelRules: []wf.LabelRule{
+			{Label: "work", Attr: wf.LabelRuleModel, Value: "gpt-6.1-terra"},
+			{Labels: []string{"phase", "work"}, Attr: wf.LabelRuleEffort, Value: "high"},
+		},
 	})
 	mappedRun := mapped.run(tierFan, nil)
 	// Its coordinator then moves to another records root: the note's Root.

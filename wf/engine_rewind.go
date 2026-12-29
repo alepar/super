@@ -138,7 +138,7 @@ func (e *Engine) Rewind(run RunID, to string) (RewindReport, error) {
 // (<run>.rw<k>) and carries the source's run dir to it.
 func (e *Engine) writeRewind(run RunID, kept []JournalRecord, d RewoundData) (RewindReport, error) {
 	d.ModelMap = e.opts.BoundaryModelMap
-	d.LabelRules = slices.Clone(e.opts.BoundaryLabelRules)
+	d.LabelRules = cloneLabelRules(e.opts.BoundaryLabelRules)
 	for k := 1; k <= rewindLimit; k++ {
 		fork := forkRunID(run, k)
 		done, err := e.writeFork(fork, kept, d)
@@ -193,7 +193,7 @@ func (e *Engine) withRecords(run RunID, f func([]JournalRecord)) error {
 func (e *Engine) writeFork(fork RunID, prefix []JournalRecord, d RewoundData) (bool, error) {
 	// The map was checked before any side effect (checkBoundaryModelMap).
 	d.ModelMap = e.opts.BoundaryModelMap
-	d.LabelRules = slices.Clone(e.opts.BoundaryLabelRules)
+	d.LabelRules = cloneLabelRules(e.opts.BoundaryLabelRules)
 	unlock, err := e.j.Lock(fork)
 	if err != nil {
 		return false, err
