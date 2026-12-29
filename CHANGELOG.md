@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.47.0
+
+The Go module is `github.com/alepar/super` at tag `v0.47.0`. GitHub plugin installs use `plugin-v0.47.0`.
+
+### What changed
+
+- Set explicit environment values for headless workers and bridge seeds with repeatable `--child-env-set NAME=VALUE` or profile `headless.env_set`. The engine records the effective values with the run so they apply when driving it later. Duplicate CLI keys, reserved names, and set keys covered by a drop rule are refused.
+- Named workflow workers record failures and prompt refusals before returning. The coordinator advances the run through pending effects, snapshots, and downstream commands.
+- Isolated runs clear the inherited Herdr Threads continuity key and preserve an ambient child marker.
+
 ## v0.46.0
 
 The Go module is `github.com/alepar/super` at tag `v0.46.0`. GitHub plugin installs use `plugin-v0.46.0`.
