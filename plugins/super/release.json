@@ -1,0 +1,23 @@
+{
+  "engine_module": "github.com/alepar/super",
+  "engine_version": "v0.48.0",
+  "files": {
+    "LICENSE-APACHE": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08",
+    "LICENSE-MIT": "c6c1a726ada0caaa36f1dbe63d1c68c7a9acca7a24100b2c01274d8b0afe78a9",
+    "README.md": "114fff88920e64e7a6853a23a76ff3f8c409ed3690beb2f562cd5b8a112f98ae",
+    "skills/super-eval/SKILL.md": "0f7ba75519193e59691990dcc0ecea99bb0f430d39b78cd76aca4114dad87e08",
+    "skills/super-eval/agents/openai.yaml": "fb6fd7092d59b0108912ae3ecbcfa55ff52698bb58aa91fa3462a2fa2ddc8e2a",
+    "skills/super-feedback/SKILL.md": "8093f339d9842d74ea8a24bedcda7d25581552b56061ff496e9e3979ffcc4a10",
+    "skills/super-feedback/agents/openai.yaml": "93459e3c23f93a0143f6aeda9fc083645d889f2a77722f6e41fe6f94fe313b4b",
+    "skills/super-feedback/analyst-prompt.md": "7605fb9bd916e1bee1aaac4d7ecaa502e0f30a86dc14b90e233a5644f26f423c",
+    "skills/super-feedback/report-template.md": "8e4a2fd107212ecfd26980a0b6d7e9b7be4eb500be28b5a556129699db7a1c2d",
+    "skills/super-optimize/SKILL.md": "da1889932e36ead7fe9483a620dc4bdbd1247c327274af3462e854a634659c85",
+    "skills/super-optimize/agents/openai.yaml": "7f73d77c6e72433a5f60300fbc8e424204a3bfe3f46f9ff57919c47a4c2a9bf3",
+    "skills/super/SKILL.md": "e520b7152ba895739fb2843a5615667340a643c6c1a4e943d01a0d6489d27daf",
+    "skills/super/agents/openai.yaml": "18d492e01b930936b95b4c11f22515eddc6fa70f3013de00f37f93ebdbe09cfb",
+    "skills/super/workflow-checks.md": "0c5a2b49c2f3bc6925aa17f8876842c07f2503e0d36cd2dc5fce74dbd3a468df"
+  },
+  "name": "super",
+  "payload_sha256": "375ff30c0f7336cdc00d8fb8a06176e6b75a423a4f6d12ed9976b633384a7a16",
+  "version": "0.48.0"
+}
