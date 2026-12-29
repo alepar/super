@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.49.0
+
+The Go module is `github.com/alepar/super` at tag `v0.49.0`. GitHub plugin installs use `plugin-v0.49.0`.
+
+### What changed
+
+- Claude, Codex, and Antigravity now default to medium effort for Light and high for Standard, Strong, and Top. Pi keeps low on its Light model because that model lacks a medium setting.
+- Codex tiers are Luna, Terra, Sol, and Astra from Light to Top. The engine selects the newest available version in each family using the target catalog and uses stable defaults if discovery is unavailable. Explicit model pins retain precedence.
+- Antigravity tiers now select Hydrogen, Helium, Carbon, and Neon, using native display names and headless IDs as appropriate.
+- The engine records catalog-backed choices when binding a fresh segment, including possible dynamic graph tiers. Carried and replayed model assignments use the recorded choices.
+
 ## v0.48.0
 
 The Go module is `github.com/alepar/super` at tag `v0.48.0`. GitHub plugin installs use `plugin-v0.48.0`.
