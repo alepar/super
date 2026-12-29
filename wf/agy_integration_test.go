@@ -233,8 +233,8 @@ func TestAgyModelMapAndResume(t *testing.T) {
 		}
 		def2 := lightDef("agy-light")
 		state2 := agyRun(t, def2)
-		if text := mustSingle(t, def2, "wf", "next", "1", "--state-dir", state2); strings.Contains(text, `"Model"`) || !strings.Contains(text, "invoke_subagent") {
-			t.Fatalf("a light unit with no map names a Model:\n%s", text)
+		if text := mustSingle(t, def2, "wf", "next", "1", "--state-dir", state2); !strings.Contains(text, `"Model":"Gemini Hydrogen (Medium)"`) || !strings.Contains(text, "invoke_subagent") {
+			t.Fatalf("a light unit with no map should use Gemini Hydrogen (Medium):\n%s", text)
 		}
 		code, out, er := singleCLI(lightDef("agy-light"), "run", "--state-dir", filepath.Join(t.TempDir(), "s"), "--workspace", t.TempDir(), "--run-id", "r1", "--model-map", "light=gemini-3.8-flash-high")
 		if code == 0 || !strings.Contains(out+er, "light=gemini-3.8-flash-high") || !strings.Contains(out+er, "inherit, flash_lite, flash, pro") {

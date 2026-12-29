@@ -120,15 +120,17 @@ func TestCodexHarnessRowResolvesWithoutMap(t *testing.T) {
 	if probe.Harness != "codex" || rs.Harness != "codex" {
 		t.Errorf("harness: preflight %q, run_started %q, want codex for both", probe.Harness, rs.Harness)
 	}
-	if want := "gpt-6.2-astra"; rs.Models["strong"] != want {
+	if want := "gpt-6.2-sol"; rs.Models["strong"] != want {
 		t.Errorf("run_started Models = %v, want strong=%s (codex row)", rs.Models, want)
 	}
 }
 
-// codexEnv makes this test's environment a codex session, so a run created
-// with --harness codex matches it.
+// codexEnv supplies an offline Codex session for the CLI tier fixtures.
 func codexEnv(t *testing.T) {
 	t.Helper()
+	offline := t.TempDir()
+	t.Setenv("PATH", offline)
+	t.Setenv("CODEX_HOME", offline)
 	t.Setenv("CLAUDECODE", "")
 	t.Setenv("CODEX_THREAD_ID", "thread-1")
 }

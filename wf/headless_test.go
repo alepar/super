@@ -114,6 +114,9 @@ func fakeHeadlessMain() int {
 		}
 		fmt.Println(name + " 9.9.9 (fake)")
 		return 0
+	case "debug models":
+		// This fixture exercises launch behavior with offline tier defaults.
+		return 2
 	case "exec fork --help":
 		if name != "codex" || os.Getenv("WF_TEST_FAKE_NO_FORK") == "1" {
 			fmt.Fprintln(os.Stderr, "error: unrecognized subcommand 'fork'")
@@ -553,7 +556,7 @@ func TestHeadlessPrimitiveClaudeToCodex(t *testing.T) {
 	}
 	argv, env := e.fake("codex")
 	got := strings.Join(argv, " ")
-	for _, want := range []string{"exec", "-s danger-full-access", `approval_policy="never"`, "-C " + e.state, "-m gpt-6.2-astra", "model_reasoning_effort=xhigh", "--json -"} {
+	for _, want := range []string{"exec", "-s danger-full-access", `approval_policy="never"`, "-C " + e.state, "-m gpt-6.2-astra", "model_reasoning_effort=high", "--json -"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("codex argv lacks %q: %s", want, got)
 		}
@@ -1116,8 +1119,8 @@ func TestChildTablesSurviveResume(t *testing.T) {
 	operator("stop", "r1", "--reason", "again")
 	operator("resume", "r1", "--operator", "op", "--reason", "carry")
 	e.must("next", "r1", "--timeout", "1s")
-	if got := strings.Join(tables(), " "); got != "gpt-x/high gpt-y/xhigh gpt-y/xhigh" {
-		t.Errorf("child tables per segment: %s, want gpt-x/high gpt-y/xhigh gpt-y/xhigh", got)
+	if got := strings.Join(tables(), " "); got != "gpt-x/high gpt-y/high gpt-y/high" {
+		t.Errorf("child tables per segment: %s, want gpt-x/high gpt-y/high gpt-y/high", got)
 	}
 	if got := e.handedModels(); !strings.HasPrefix(got, "gpt-x") || !strings.HasSuffix(got, "gpt-y") {
 		t.Errorf("hand-outs spawned with %s: want gpt-x first, gpt-y after the resume", got)
@@ -1134,8 +1137,8 @@ func TestFamilyOtherResolves(t *testing.T) {
 	if !strings.Contains(out, "spawn r1") {
 		t.Fatalf("no spawn offer:\n%s", out)
 	}
-	if got := e.handedModels(); got != "gpt-6.2-astra" {
-		t.Errorf("the other family's strong tier spawned with %q, want codex's gpt-6.2-astra", got)
+	if got := e.handedModels(); got != "gpt-6.2-sol" {
+		t.Errorf("the other family's strong tier spawned with %q, want codex's gpt-6.2-sol", got)
 	}
 	e2 := newHeadlessE2E(t, "claude")
 	e2.must("run", "family-other", "--run-id", "r1", "--workspace", e2.ws, "--family", "claude=claude")

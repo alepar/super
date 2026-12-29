@@ -961,7 +961,9 @@ func (c *cycle) resolveDynamicNodeTier(in *instance, d DispatchHints, coord stri
 	if target == "" {
 		return d
 	}
-	if resolved, _, err := resolveTiersFor(target, []Tier{d.Tier}, modelMap, d.Family != ""); err == nil {
+	// A runtime-only tier absent from the binding uses the offline row. A
+	// catalog probe here would let a later issue or replay change its model.
+	if resolved, _, err := resolveTiersWith(target, []Tier{d.Tier}, modelMap, d.Family != "", modelCheckOpts{skipDiscovery: true}); err == nil {
 		if tm, ok := resolved[string(d.Tier)]; ok {
 			d.Model = tm.Model
 			if d.Effort == "" && tm.Effort != "" {
@@ -1019,17 +1021,21 @@ func (c *cycle) resolveDispatch(in *instance, h DispatchHints, coord string, sm 
 	}
 
 	var d DispatchHints
+	modelMap := sm.ModelMap
 	if !isHeadless {
 		h.Family = ""
 		d = spawnDispatch(h, coord, sm)
 		d = c.resolveDynamicNodeTier(in, d, coord, sm)
 	} else {
-		d = spawnDispatch(h, target, c.childModels(sm, coord, target))
+		child := c.childModels(sm, coord, target)
+		modelMap = child.ModelMap
+		d = spawnDispatch(h, target, child)
 		d.AgentType, d.Family = "", Family(target)
 		d = c.resolveDynamicNodeTier(in, d, coord, sm)
 	}
 	if applyLabelModel {
-		d.Model = m.model
+		explicitEffort := h.Effort != "" || pairedMapEffort(modelMap, string(d.Tier)) != ""
+		d = dispatchWithModelPin(d, m.model, effH, explicitEffort, isHeadless)
 	}
 	if m.effortSet {
 		d.Effort = escalatePinnedEffort(m.effort, r, k, effH, isHeadless, noEscalateRun)
@@ -1038,8 +1044,22 @@ func (c *cycle) resolveDispatch(in *instance, h DispatchHints, coord string, sm 
 	}
 	if isHeadless {
 		d.Effort = harness.EffectiveHeadlessEffort(harness.HeadlessFor(effH), d.Model, d.Effort)
+	} else if resolve := harness.For(effH).Models().ResolveInteractiveEffort; resolve != nil {
+		tm := resolve(harness.Tier{Model: d.Model, Effort: d.Effort})
+		d.Model, d.Effort = tm.Model, tm.Effort
 	}
 	return d, nil
+}
+
+// dispatchWithModelPin lets the adapter reconcile effort with an explicitly
+// selected model. Label effort is applied separately by the caller.
+func dispatchWithModelPin(d DispatchHints, model, target string, explicitEffort, headless bool) DispatchHints {
+	d.Model = model
+	if resolve := harness.For(target).Models().ResolveTier; resolve != nil {
+		tm := resolve(string(d.Tier), harness.Tier{Model: d.Model, Effort: d.Effort}, true, explicitEffort, headless, harness.TierCatalog{})
+		d.Model, d.Effort = tm.Model, tm.Effort
+	}
+	return d
 }
 
 // inputDigest reads already-bound input observations and returns their

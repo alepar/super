@@ -76,6 +76,7 @@ func (pi) Models() ModelSpec {
 		Check:         func(model string) error { return validateSlugModel("pi", model) },
 		DiscoveryHint: piModelDiscoveryHint,
 		ListModels:    piListModels,
+		EffortLadder:  []string{"low", "high"},
 	}
 }
 
@@ -147,9 +148,9 @@ func (pi) InspectCoordinator(string, []string) CoordinatorEvidence {
 	return CoordinatorEvidence{ChildVerbs: map[string]int{}}
 }
 
-// Tiers: OpenRouter models through pi's openrouter provider, at thinking
-// levels each one has in pi's catalog (both lack medium and xhigh; pi would
-// clamp them). GLM 5.3 Flash always thinks; its tiers never name off.
+// Tiers: OpenRouter models through pi's openrouter provider. Light uses low
+// because DeepSeek V4.1 Flash lacks medium. Both models lack xhigh, and GLM
+// 5.3 Flash always thinks.
 func (pi) Tiers() map[string]Tier {
 	const deepseek, glm = "openrouter/deepseek/deepseek-v4.1-flash-1017", "openrouter/z-ai/glm-5.3-flash"
 	return map[string]Tier{

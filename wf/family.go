@@ -500,10 +500,27 @@ func familyStates(def *Def) map[Family][]Tier {
 	return res
 }
 
-func resolvedStateTargets(def *Def, coord string, cfg *HeadlessConfig, rules []LabelRule) (children map[string][]Tier, own []Tier) {
+func resolvedStateTargets(def *Def, coord string, cfg *HeadlessConfig, rules []LabelRule, includeDynamic bool) (children map[string][]Tier, own []Tier) {
 	children = map[string][]Tier{}
 	ownUsed := map[Tier]bool{}
-	walkDefAgentStates(def, func(_ string, _ *node, k *agentKind, effLabels []string) {
+	addTiers := func(target string, tiers []Tier) {
+		if target == "" {
+			for _, tier := range tiers {
+				ownUsed[tier] = true
+			}
+			return
+		}
+		if children[target] == nil {
+			children[target] = []Tier{}
+		}
+		for _, tier := range tiers {
+			if !slices.Contains(children[target], tier) {
+				children[target] = append(children[target], tier)
+			}
+		}
+	}
+	allDynamicTargets := false
+	walkDefAgentStates(def, func(_ string, _ *node, k *agentKind, effLabels []string, dynamic bool) {
 		h := hintsOf(k.dispatch)
 		m := matchLabelRules(effLabels, rules)
 		fam := h.Family
@@ -511,6 +528,21 @@ func resolvedStateTargets(def *Def, coord string, cfg *HeadlessConfig, rules []L
 			fam = Family(m.harness)
 		}
 		t, ok := resolveFamily(fam, coord, cfg)
+		// Runtime graph nodes choose tiers and families after binding. A
+		// label harness rule still fixes that state's possible destination.
+		if includeDynamic && dynamic {
+			if !m.harnessSet {
+				allDynamicTargets = true
+			} else if ok {
+				h := t
+				if h == "" {
+					h = coord
+				}
+				if harness.For(h).Models().ListTierModels != nil {
+					addTiers(t, dispatchTiers)
+				}
+			}
+		}
 		if !ok {
 			return
 		}
@@ -525,21 +557,18 @@ func resolvedStateTargets(def *Def, coord string, cfg *HeadlessConfig, rules []L
 				}
 			}
 		}
-		if t == "" {
-			for _, tier := range stateTiers {
-				ownUsed[tier] = true
-			}
-			return
-		}
-		if children[t] == nil {
-			children[t] = []Tier{}
-		}
-		for _, tier := range stateTiers {
-			if !slices.Contains(children[t], tier) {
-				children[t] = append(children[t], tier)
-			}
-		}
+		addTiers(t, stateTiers)
 	})
+	if allDynamicTargets {
+		for _, h := range harness.Names() {
+			if harness.For(h).Models().ListTierModels == nil {
+				continue
+			}
+			if target, ok := resolveFamily(Family(h), coord, cfg); ok && (target == "" || harness.HeadlessFor(target) != nil) {
+				addTiers(target, dispatchTiers)
+			}
+		}
+	}
 	for t := range children {
 		slices.SortFunc(children[t], func(a, b Tier) int {
 			return slices.Index(dispatchTiers, a) - slices.Index(dispatchTiers, b)
@@ -557,7 +586,7 @@ func resolvedStateTargets(def *Def, coord string, cfg *HeadlessConfig, rules []L
 // resolve to for a coordinator of harness coord, each with the tiers its states
 // use, the coordinator's own harness left out.
 func childTargets(def *Def, coord string, cfg *HeadlessConfig, labelRules ...[]LabelRule) map[string][]Tier {
-	children, _ := resolvedStateTargets(def, coord, cfg, flattenLabelRules(labelRules...))
+	children, _ := resolvedStateTargets(def, coord, cfg, flattenLabelRules(labelRules...), false)
 	return children
 }
 
@@ -566,7 +595,7 @@ func childTargets(def *Def, coord string, cfg *HeadlessConfig, labelRules ...[]L
 // itself, not to a headless child harness), in dispatchTiers order. Under
 // HeadlessConfig.All there are none.
 func coordinatorTiers(def *Def, coord string, cfg *HeadlessConfig, labelRules ...[]LabelRule) []Tier {
-	_, own := resolvedStateTargets(def, coord, cfg, flattenLabelRules(labelRules...))
+	_, own := resolvedStateTargets(def, coord, cfg, flattenLabelRules(labelRules...), true)
 	return own
 }
 
@@ -667,8 +696,9 @@ func keysForTarget(modelMap map[string]string, target string, cfg *HeadlessConfi
 }
 
 // childTables resolves, for a coordinator of harness coord, every child
-// harness def's family hints reach: its tier table under the map's keys
-// for that target (keysForTarget). A value the child harness refuses is
+// harness def's family hints reach and any catalog-backed harness runtime
+// graph nodes may target. Potential graph targets get model tables without
+// adding headless preflight checks. A value the child harness refuses is
 // errBadModelMap.
 func childTables(def *Def, coord string, modelMap map[string]string, cfg *HeadlessConfig, labelRules ...[]LabelRule) (map[string]SegmentModels, error) {
 	return childTablesWith(def, coord, modelMap, cfg, modelCheckOpts{cfg: cfg}, labelRules...)
@@ -677,7 +707,7 @@ func childTables(def *Def, coord string, modelMap map[string]string, cfg *Headle
 func childTablesWith(def *Def, coord string, modelMap map[string]string, cfg *HeadlessConfig, opts modelCheckOpts, labelRules ...[]LabelRule) (map[string]SegmentModels, error) {
 	opts.cfg = cfg
 	rules := flattenLabelRules(labelRules...)
-	targets := childTargets(def, coord, cfg, rules)
+	targets, _ := resolvedStateTargets(def, coord, cfg, rules, true)
 	if len(targets) == 0 {
 		return nil, nil
 	}
@@ -713,7 +743,11 @@ func (c *cycle) childModels(sm SegmentModels, coord, target string) SegmentModel
 	if cm, ok := sm.Children[target]; ok {
 		return cm
 	}
-	tables, err := childTables(c.st.def, coord, sm.ModelMap, c.headless(), sm.LabelRules)
+	opts := c.modelCheckOpts()
+	// Old bindings did not journal child tables. Their fallback must be
+	// deterministic even if the current runtime has a different catalog.
+	opts.skipDiscovery = true
+	tables, err := childTablesWith(c.st.def, coord, sm.ModelMap, c.headless(), opts, sm.LabelRules)
 	if err == nil {
 		if cm, ok := tables[target]; ok {
 			return cm

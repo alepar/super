@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/alepar/super/form"
-	"github.com/alepar/super/harness"
 	"os"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/alepar/super/form"
+	"github.com/alepar/super/harness"
 )
 
 // harnessTiers maps each abstract model tier to a concrete model per harness;
@@ -18,21 +19,7 @@ import (
 // generic has no row on purpose: there is no fallback model, so a generic run
 // with tiered states must supply --model-map (the model-tiers check refuses).
 //
-// claude: light=haiku, standard=sonnet, strong=opus, top=fable.
-// codex: light=gpt-6-luna, standard=gpt-6.2-sol, strong and top=gpt-6.2-astra.
-//
-// Effort is part of the tier.
-// claude: the Agent tool takes a per-spawn effort parameter on non-fork
-// subagents (Claude Code v2.1.292+): https://code.claude.com/docs/en/sub-agents
-// ("Choose an effort level": the parameter overrides the effort field).
-// Levels available depend on the model, so top stays at high.
-// codex: spawn_agent takes reasoning_effort ("Reasoning effort override for the
-// new agent. Omit to inherit the parent effort."):
-// https://github.com/openai/codex/blob/rust-v0.167.1/codex-rs/core/src/tools/handlers/multi_agents_spec.rs
-// An empty effort leaves the choice to the harness.
-// agy: every tier inherit, the coordinator's model (spec §3); the values agy
-// takes are its own tier names (harness.ModelChecker).
-// pi: OpenRouter models at pi's catalog thinking levels (harness/pi.go).
+// The adapter may refine these offline defaults at resolution time.
 // Every registered harness whose adapter declares a non-empty Tiers() map gets
 // a row here; harnesses returning nil/empty (hermes, opencode, generic) have
 // none, so a tiered run on them requires --model-map or degrades.
@@ -153,6 +140,19 @@ type modelCheckOpts struct {
 	cfg           *HeadlessConfig
 	env           harness.Env
 	skipDiscovery bool
+	catalogs      map[tierCatalogTarget]harness.TierCatalog // shared within one validation or resolution pass
+}
+
+type tierCatalogTarget struct {
+	harness string
+	cfg     *HeadlessConfig
+}
+
+func (opts modelCheckOpts) withTierCatalogs() modelCheckOpts {
+	if opts.catalogs == nil {
+		opts.catalogs = make(map[tierCatalogTarget]harness.TierCatalog)
+	}
+	return opts
 }
 
 type badModelValueError struct {
@@ -174,27 +174,49 @@ func envForTargetHarness(base harness.Env, target string, cfg *HeadlessConfig) h
 	if base == nil {
 		base = os.Getenv
 	}
-	if cfg == nil || len(cfg.Homes) == 0 {
+	if cfg == nil || (len(cfg.Homes) == 0 && len(cfg.EnvSet) == 0) {
 		return base
 	}
 	homeOverride := cfg.Homes[target]
-	if homeOverride == "" {
-		return base
-	}
-	hl := harness.HeadlessFor(target)
-	if hl == nil {
-		return base
-	}
-	homeVar := hl.Spec().Env.LoginHomeVar
-	if homeVar == "" {
-		return base
+	var homeVar string
+	if hl := harness.HeadlessFor(target); hl != nil {
+		homeVar = hl.Spec().Env.LoginHomeVar
 	}
 	return func(k string) string {
-		if k == homeVar {
+		if k == homeVar && homeOverride != "" {
 			return homeOverride
+		}
+		if value, ok := cfg.EnvSet[k]; ok {
+			return value
 		}
 		return base(k)
 	}
+}
+
+func tierCatalog(spec harness.ModelSpec, target string, headless bool, opts modelCheckOpts) harness.TierCatalog {
+	if spec.ListTierModels == nil || opts.skipDiscovery {
+		return harness.TierCatalog{}
+	}
+	cfg := opts.cfg
+	if !headless {
+		cfg = nil
+	}
+	if len(cfg.customCmd(target)) != 0 {
+		return harness.TierCatalog{}
+	}
+	key := tierCatalogTarget{harness: target, cfg: cfg}
+	if catalog, ok := opts.catalogs[key]; ok {
+		return catalog
+	}
+	var profile string
+	if cfg != nil {
+		profile = cfg.Profile
+	}
+	catalog := spec.ListTierModels(context.Background(), envForTargetHarness(opts.env, target, cfg), cfg.bin(target), profile)
+	if opts.catalogs != nil {
+		opts.catalogs[key] = catalog
+	}
+	return catalog
 }
 
 func validateTargetModel(key, model, targetHarness string, isHeadless bool, opts modelCheckOpts) error {
@@ -213,8 +235,9 @@ func validateTargetModel(key, model, targetHarness string, isHeadless bool, opts
 			check = hl.ValidateModel
 		}
 	}
+	spec := adapter.Models()
 	if check == nil {
-		check = adapter.Models().Check
+		check = spec.Check
 	}
 	if check != nil {
 		if err := check(model); err != nil {
@@ -227,11 +250,25 @@ func validateTargetModel(key, model, targetHarness string, isHeadless bool, opts
 	if opts.skipDiscovery {
 		return nil
 	}
-	bin := opts.cfg.bin(norm)
-	env := envForTargetHarness(opts.env, norm, opts.cfg)
-	supported, err := harness.DiscoverModels(context.Background(), adapter, env, bin, isHeadless)
-	if err != nil || len(supported) == 0 {
+	catalog := tierCatalog(spec, norm, isHeadless, opts)
+	if catalog.Pin != "" && model == catalog.Pin {
 		return nil
+	}
+	supported := catalog.SelectableModels
+	if supported == nil {
+		cfg := opts.cfg
+		if spec.ListTierModels != nil && !isHeadless {
+			// A catalog-backed interactive runtime's fallback uses the
+			// same coordinator environment as its public probe.
+			cfg = nil
+		}
+		bin := cfg.bin(norm)
+		env := envForTargetHarness(opts.env, norm, cfg)
+		fallback, err := harness.DiscoverModels(context.Background(), adapter, env, bin, isHeadless)
+		if err != nil || len(fallback) == 0 {
+			return nil
+		}
+		supported = fallback
 	}
 	if slices.Contains(supported, model) {
 		return nil
@@ -276,6 +313,7 @@ func pairedMapEffort(modelMap map[string]string, key string) string {
 }
 
 func checkExplicitHarnessModelValues(modelMap map[string]string, labelRules []LabelRule, cfg *HeadlessConfig, opts modelCheckOpts) error {
+	opts = opts.withTierCatalogs()
 	opts.cfg = cfg
 	if len(modelMap) > 0 {
 		keys := make([]string, 0, len(modelMap))
@@ -364,31 +402,33 @@ func resolveTiersFor(harness string, tiers []Tier, modelMap map[string]string, h
 	return resolveTiersWith(harness, tiers, modelMap, headless, modelCheckOpts{})
 }
 
-func resolveTiersWith(harness string, tiers []Tier, modelMap map[string]string, headless bool, opts modelCheckOpts) (models map[string]TierModel, unresolved []Tier, err error) {
+func resolveTiersWith(targetHarness string, tiers []Tier, modelMap map[string]string, headless bool, opts modelCheckOpts) (models map[string]TierModel, unresolved []Tier, err error) {
+	opts = opts.withTierCatalogs()
 	modelMap = ownKeys(modelMap) // keys qualified with a harness are its children's (keysFor)
 	if err := checkEfforts(modelMap); err != nil {
 		return nil, nil, err
 	}
-	if err := checkModelValuesWith(harness, modelMap, headless, opts); err != nil {
+	if err := checkModelValuesWith(targetHarness, modelMap, headless, opts); err != nil {
 		return nil, nil, err
 	}
 	models = map[string]TierModel{}
-	if _, ok := noModelHarness(harness); ok {
+	if _, ok := noModelHarness(targetHarness); ok {
 		// No model reaches the harness's children: every tier runs on the
 		// coordinator's model, and no map value applies.
 		return models, slices.Clone(tiers), nil
 	}
-	row := harnessTiers()[normalizeHarness(harness)]
+	target := normalizeHarness(targetHarness)
+	row := harnessTiers()[target]
+	spec := harness.For(target).Models()
 	for _, t := range tiers {
 		tm, inRow := row[t]
+		modelPinned := true
 		if to, ok := modelMap[string(t)]; ok {
 			tm.Model = to
 		} else if to, ok := modelMap[allTiersKey]; ok {
 			tm.Model = to
 		} else if inRow {
-			if to, ok := modelMap[tm.Model]; ok {
-				tm.Model = to
-			}
+			tm.Model, modelPinned = mappedTierModel(modelMap, tm.Model, spec.LegacyTierModels[string(t)])
 		} else {
 			unresolved = append(unresolved, t)
 			continue
@@ -403,14 +443,34 @@ func resolveTiersWith(harness string, tiers []Tier, modelMap map[string]string, 
 				tm.Effort = ""
 			}
 		}
+		if spec.ResolveTier != nil {
+			var available harness.TierCatalog
+			if !modelPinned {
+				available = tierCatalog(spec, target, headless, opts)
+			}
+			r := spec.ResolveTier(string(t), harness.Tier{Model: tm.Model, Effort: tm.Effort}, modelPinned, ok, headless, available)
+			tm = TierModel{Model: r.Model, Effort: r.Effort}
+		}
 		if headless && tm.Model != "" && tm.Effort != "" {
-			if err := validateTargetModelEffort(string(t), tm.Model, tm.Effort, harness, true); err != nil {
+			if err := validateTargetModelEffort(string(t), tm.Model, tm.Effort, targetHarness, true); err != nil {
 				return nil, nil, err
 			}
 		}
 		models[string(t)] = tm
 	}
 	return models, unresolved, nil
+}
+
+func mappedTierModel(modelMap map[string]string, model string, legacy []string) (string, bool) {
+	if to, ok := modelMap[model]; ok {
+		return to, true
+	}
+	for _, key := range legacy {
+		if to, ok := modelMap[key]; ok {
+			return to, true
+		}
+	}
+	return model, false
 }
 
 // allTiersKey is the --model-map key that pins every tier: "all=<model>",
@@ -454,6 +514,7 @@ func checkModelValuesWith(h string, modelMap map[string]string, isHeadless bool,
 	if h == "" || len(modelMap) == 0 {
 		return nil
 	}
+	opts = opts.withTierCatalogs()
 	keys := make([]string, 0, len(modelMap))
 	for k := range modelMap {
 		keys = append(keys, k)
@@ -526,6 +587,13 @@ func knownModels(def *Def) []string {
 	for _, row := range harnessTiers() {
 		for _, tm := range row {
 			set[tm.Model] = true
+		}
+	}
+	for _, h := range harness.Names() {
+		for _, ids := range harness.For(h).Models().LegacyTierModels {
+			for _, id := range ids {
+				set[id] = true
+			}
 		}
 	}
 	seen := map[*Def]bool{}

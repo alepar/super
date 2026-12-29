@@ -210,6 +210,42 @@ Active tracks are surfaced in `RunStatus.ProgressTracks`
   gate or approval hold, tracks render `· paused` and suppress the ETA until
   resumed.
 
+### Default dispatch tiers
+
+The engine resolves declared tiers and their default efforts for the target
+harness when it binds a fresh model table.
+
+| Harness | Light | Standard | Strong | Top |
+| --- | --- | --- | --- | --- |
+| Claude | `haiku` · medium | `sonnet` · high | `opus` · high | `fable` · high |
+| Codex | Luna · medium | Terra · high | Sol · high | Astra · high |
+| AGY | Hydrogen · medium | Helium · high | Carbon · high | Neon · high |
+| Pi | DeepSeek V4.1 Flash · low | DeepSeek V4.1 Flash · high | GLM 5.3 Flash · high | GLM 5.3 Flash · high |
+
+Codex selects the newest selectable version in each family using
+`codex debug models` for the target binary and profile. It compares version
+components numerically. If the catalog is unavailable or lacks the family,
+the defaults are `gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, and
+`gpt-6.2-astra` in tier order. A named Codex profile selected with
+`--headless-profile` supplies its `model` pin or its `model_catalog_json`
+override for discovery. A model pinned by the run profile or `--model-map`
+takes precedence over the native profile model. Explicit pins can name
+models the catalog exposes outside the default picker. When the public
+catalog is unavailable, Codex uses its existing cache for validation and
+falls back to structural validation when neither source is available.
+A model-map key can name a built-in default model ID or a previous default
+ID for the tier. If both named keys match, the current default ID wins.
+A carried or replayed model table keeps the model and effort it recorded.
+
+AGY uses effort-qualified display names, such as `Gemini Hydrogen (Medium)`,
+for native subagents. Headless children use model IDs with a separate effort
+where supported. Explicit model IDs with an effort suffix encode that effort
+and refuse a conflicting explicit effort override. A headless label model of
+`inherit` uses the harness's effort unless the workflow or model map sets an
+effort explicitly. Carbon supports automatic
+headless retry escalation through high. Pi uses low for Light because the
+default DeepSeek model has no medium level.
+
 ### Labeled usage statistics
 
 Attach composable usage labels to `Agent`, `Sub`, `Map`, `SpawnGraph`, or `Def`
@@ -232,8 +268,7 @@ first match wins per dimension, with a cross-harness model barrier and a static
 validated immediately at `run` and `resume` against the target harness's
 supported catalog (`harness.DiscoverModels` / `ModelSpec.ListModels` plus
 structural checks), failing fast with exit 2 (`refused:`) and a `fix:` hint
-naming the harness's exact discovery command (`agy models`,
-`jq -r '.models[].slug' "${CODEX_HOME:-$HOME/.codex}/models_cache.json"`,
+naming the harness's discovery command (`agy models`, `codex debug models`,
 Claude aliases `opus`/`sonnet`/`haiku`/`opusplan`/`default` or `claude-*` IDs,
 and `pi --list-models`).
 
@@ -953,6 +988,8 @@ A downstream `Compute` derives the final assessment from the joined results.
   inheriting that tier's default effort and still passes through `--model-map`;
   `Effort` overrides template effort and attempt-1 `StartEffort`/`Escalate` rung 0
   while remaining eligible to step upward on verifier-driven retries).
+  Runtime `Tier` and `Family` choices for catalog-backed harnesses use the
+  models recorded at segment binding, including nodes added during expansion.
 - **Required bounds:** `Bounds(wf.GraphBounds{MaxNodes, MaxDepth, MaxExpandRounds})`
   must set `MaxNodes > 0`, `MaxDepth > 0`, and `MaxExpandRounds >= 0`. The
   engine rejects cycles, duplicate IDs, off-template nodes, and batches that
@@ -1437,8 +1474,8 @@ claim. Unknown and inherited models use the `#otherwise` arms.
 | Family | Light | Standard | Strong | Top |
 | --- | --- | --- | --- | --- |
 | `claude` | `claude-haiku-5-5`, `haiku` | `claude-sonnet-5-5`, `sonnet` | `claude-opus-5-5`, `opus` | `fable` |
-| `gpt` | `gpt-6-luna` | `gpt-6.2-sol` | `gpt-6.1-terra` | `gpt-6.2-astra` |
-| `gemini` | `flash_lite`, `hydrogen`, `Gemini Hydrogen (...)`, `gemini-4-hydrogen-*` | `gemini-3.8-flash-low`, `gemini-3.8-flash-high`, `flash`, `helium`, `Gemini Helium (...)`, `gemini-4-helium-*` | `pro`, `carbon`, `Gemini Carbon (...)`, `Orchestrator (Carbon)`, `gemini-4-carbon-*` | `neon`, `Gemini Neon (...)`, `Orchestrator (Neon)`, `gemini-4-neon-*` |
+| `gpt` | Luna (e.g. `gpt-6-luna`) | Terra (e.g. `gpt-6.1-terra`) | Sol (e.g. `gpt-6.2-sol`) | Astra (e.g. `gpt-6.2-astra`) |
+| `gemini` | `flash_lite`, `hydrogen`, `Gemini Hydrogen (...)`, `gemini-4-hydrogen-*` | `gemini-3.8-flash-low`, `gemini-3.8-flash-high`, `flash`, `helium`, `Gemini Helium (...)`, `gemini-helium-*`, `gemini-4-helium-*` | `pro`, `carbon`, `Gemini Carbon (...)`, `Orchestrator (Carbon)`, `gemini-4-carbon-*` | `neon`, `Gemini Neon (...)`, `Orchestrator (Neon)`, `gemini-4-neon-*` |
 | `open` | `openrouter/deepseek/deepseek-v4.1-flash-1017` | | `openrouter/z-ai/glm-5.3-flash` | |
 
 The short aliases in the Claude and Gemini rows apply only to the `claude`

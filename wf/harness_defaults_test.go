@@ -35,6 +35,7 @@ func namesSlot(t *testing.T, out string, paths ...string) bool {
 // These cases catch wrong default selection, dropped overrides and inconsistent
 // journal/status/bootstrap propagation through the real CLI.
 func TestRunPersistsHarness(t *testing.T) {
+	useCodexCatalog(t, `{"models":[{"slug":"opus","visibility":"list"}]}`)
 	for _, tc := range []struct {
 		name, harness, codex, claude string
 		wantHarness                  string
@@ -121,6 +122,7 @@ func TestRunRefusesSlotsFlag(t *testing.T) {
 }
 
 func TestResumePreservesHarness(t *testing.T) {
+	useCodexCatalog(t, `{"models":[{"slug":"opus","visibility":"list"}]}`)
 	t.Setenv("CODEX_THREAD_ID", "original")
 	t.Setenv("CLAUDECODE", "")
 	def := clAgentDef("capacity")
@@ -253,9 +255,8 @@ func agyTierDef() *wf.Def {
 	return d
 }
 
-// an earlier revision: an agy run resolves every tier to inherit with no degraded
-// note, and a --model-map value agy does not take is refused.
-func TestAgyRunResolvesTiersToInherit(t *testing.T) {
+// AGY journals its native display names and refuses headless IDs in interactive mode.
+func TestAgyRunResolvesNativeTiers(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-1")
@@ -276,9 +277,12 @@ func TestAgyRunResolvesTiersToInherit(t *testing.T) {
 	if len(started.Models) != 4 {
 		t.Fatalf("models = %v, want the four tiers", started.Models)
 	}
-	for tier, m := range started.Models {
-		if m != "inherit" {
-			t.Errorf("%s = %q, want inherit", tier, m)
+	for tier, model := range map[string]string{
+		"light": "Gemini Hydrogen (Medium)", "standard": "Gemini Helium (High)",
+		"strong": "Gemini Carbon (High)", "top": "Gemini Neon (High)",
+	} {
+		if got := started.Models[tier]; got != model {
+			t.Errorf("%s = %q, want %q", tier, got, model)
 		}
 	}
 	for _, r := range h.kind(run, wf.JournalDegraded) {

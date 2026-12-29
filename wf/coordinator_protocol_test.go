@@ -679,8 +679,8 @@ func TestDispatchFollowsTheCallersHarness(t *testing.T) {
 	if err != nil || len(got) != 1 {
 		t.Fatalf("hand-out = %+v, %v", got, err)
 	}
-	if dp := got[0].Dispatch; dp.Model != "gpt-6.2-astra" || dp.AgentType != "" {
-		t.Fatalf("codex caller got dispatch %+v, want gpt-6.2-astra and no agent type", dp)
+	if dp := got[0].Dispatch; dp.Model != "gpt-6.2-sol" || dp.AgentType != "" {
+		t.Fatalf("codex caller got dispatch %+v, want gpt-6.2-sol and no agent type", dp)
 	}
 	h2 := newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: "claude"})
 	run2 := h2.run(d, nil)

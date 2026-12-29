@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +13,24 @@ import (
 
 	"github.com/alepar/super/wf"
 )
+
+// useCodexCatalog supplies public discovery to fixtures that run the real
+// model validation path without depending on the installed Codex catalog.
+func useCodexCatalog(t *testing.T, catalog string) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "catalog.json"), []byte(catalog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const stub = `#!/bin/sh
+[ "$1 $2" = 'debug models' ] || exit 1
+exec /bin/cat "${0%/*}/catalog.json"
+`
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
 
 // harness is the shared engine test harness: NewEngine over MemJournal, a
 // registry holding one runtime and a fixed clock.
@@ -41,6 +61,7 @@ func newHarnessOpts(t *testing.T, d *wf.Def, rt wf.AdapterRuntime, opts wf.Engin
 		}
 	}
 	opts.Clock = func() time.Time { return h.now }
+	opts.SkipModelDiscovery = true
 	opts.Defs = append(opts.Defs, d)
 	h.e = wf.NewEngine(h.j, h.reg, opts)
 	return h

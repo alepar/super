@@ -129,6 +129,20 @@ type ModelSpec struct {
 	Check         func(model string) error                                                        // nil means any model is accepted
 	DiscoveryHint string                                                                          // exact command or source to list supported models
 	ListModels    func(ctx context.Context, env Env, bin string, headless bool) ([]string, error) // optional live supported-model discovery
+	EffortLadder  []string                                                                        // ordered retry efforts; nil derives from Tiers for adapters without a declared ladder
+	// ListTierModels probes the target runtime for defaults and may also
+	// provide authoritative evidence for validating explicit model pins.
+	ListTierModels           func(ctx context.Context, env Env, bin, profile string) TierCatalog
+	ResolveTier              func(tier string, tm Tier, modelPinned, effortPinned, headless bool, catalog TierCatalog) Tier
+	ResolveInteractiveEffort func(Tier) Tier
+	LegacyTierModels         map[string][]string // prior default IDs retained as model-map keys by tier
+}
+
+// TierCatalog describes the target runtime's model catalog and profile pin.
+type TierCatalog struct {
+	Models           []string // candidate IDs for tier defaults
+	SelectableModels []string // IDs available to explicit pins; nil means unavailable
+	Pin              string   // native profile model pin, if set
 }
 
 // Limits describes tool-output, tool-timeout, and subagent concurrency caps.
@@ -515,7 +529,7 @@ func (claude) Coordinator() CoordinatorSpec {
 
 const (
 	claudeModelDiscoveryHint = "aliases (opus, sonnet, haiku, opusplan, default) or full claude-* model IDs"
-	codexModelDiscoveryHint  = `jq -r '.models[].slug' "${CODEX_HOME:-$HOME/.codex}/models_cache.json"`
+	codexModelDiscoveryHint  = "codex debug models"
 )
 
 func validateSlugModel(harnessName, model string) error {
@@ -543,6 +557,7 @@ func (c claude) Models() ModelSpec {
 		Aliases:       claudeModelAliases,
 		Check:         func(model string) error { return validateSlugModel("claude", model) },
 		DiscoveryHint: claudeModelDiscoveryHint,
+		EffortLadder:  []string{"low", "medium", "high"},
 	}
 }
 
@@ -654,8 +669,8 @@ func (claude) Resolve(root, session string, wants []Want) map[Want]Child {
 
 func (claude) Tiers() map[string]Tier {
 	return map[string]Tier{
-		"light":    {"haiku", "low"},
-		"standard": {"sonnet", "medium"},
+		"light":    {"haiku", "medium"},
+		"standard": {"sonnet", "high"},
 		"strong":   {"opus", "high"},
 		"top":      {"fable", "high"},
 	}
@@ -723,6 +738,8 @@ func (c codex) Coordinator() CoordinatorSpec {
 	}
 }
 
+// codexListModels provides compatibility validation when the public runtime
+// catalog cannot be read.
 func codexListModels(_ context.Context, env Env, _ string, _ bool) ([]string, error) {
 	if env == nil {
 		env = os.Getenv
@@ -760,10 +777,17 @@ func codexListModels(_ context.Context, env Env, _ string, _ bool) ([]string, er
 
 func (c codex) Models() ModelSpec {
 	return ModelSpec{
-		Classify:      c.modelClass,
-		Check:         func(model string) error { return validateSlugModel("codex", model) },
-		DiscoveryHint: codexModelDiscoveryHint,
-		ListModels:    codexListModels,
+		Classify:       c.modelClass,
+		Check:          func(model string) error { return validateSlugModel("codex", model) },
+		DiscoveryHint:  codexModelDiscoveryHint,
+		ListModels:     codexListModels,
+		ListTierModels: codexTierCatalog,
+		ResolveTier:    codexResolveTier,
+		EffortLadder:   []string{"low", "medium", "high", "xhigh"},
+		LegacyTierModels: map[string][]string{
+			"standard": {"gpt-6.2-sol"},
+			"strong":   {"gpt-6.2-astra"},
+		},
 	}
 }
 
@@ -840,10 +864,10 @@ func (codex) ChildLive(string) (bool, error) { return false, nil }
 
 func (codex) Tiers() map[string]Tier {
 	return map[string]Tier{
-		"light":    {"gpt-6-luna", "low"},
-		"standard": {"gpt-6.2-sol", "medium"},
-		"strong":   {"gpt-6.2-astra", "high"},
-		"top":      {"gpt-6.2-astra", "xhigh"},
+		"light":    {"gpt-6-luna", "medium"},
+		"standard": {"gpt-6.1-terra", "high"},
+		"strong":   {"gpt-6.2-sol", "high"},
+		"top":      {"gpt-6.2-astra", "high"},
 	}
 }
 

@@ -270,6 +270,7 @@ func TestRewindForkBindDecides(t *testing.T) {
 // goes through the same verb entry; the run here has not died, so it is
 // refused for that, never for the map.
 func TestFanoutUnitBoundByAgyRefuses(t *testing.T) {
+	useCodexCatalog(t, `{"models":[{"slug":"gemini-3.8-flash-high","visibility":"list"}]}`)
 	_, d, reg, run, ws, state, _ := liveSiblingsRun(t, false)
 	opts := wf.EngineOptions{Defs: []*wf.Def{d}, Workspace: ws, StateRoot: state, Snapshots: true,
 		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) }, BoundaryModelMap: agyBadMap}
@@ -310,6 +311,9 @@ func TestFanoutUnitBoundByAgyRefuses(t *testing.T) {
 	}
 	if _, err := unit.HandOutAs(run, 1, wf.Coordinator{Harness: "codex", Session: "codex-unit"}); err != nil {
 		t.Fatalf("codex binding the same fork: %v", err)
+	}
+	if recs, err = wf.ReadJournal(fork.StateDir, run); err != nil || count() != before+1 {
+		t.Fatalf("codex did not journal a binding on the fork (%v)", err)
 	}
 }
 

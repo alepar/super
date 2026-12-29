@@ -382,6 +382,8 @@ func (k *spawnGraphKind) childDefs() []*Def {
 	return out
 }
 
+func (k *spawnGraphKind) dynamicChildDispatch() bool { return true }
+
 func (k *spawnGraphKind) childFailureEdges(ch *Def, _ string) ([]*edgeData, bool, bool) {
 	if !slices.Contains(k.childDefs(), ch) {
 		return nil, false, false

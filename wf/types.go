@@ -415,6 +415,9 @@ type stepKind interface {
 	// leaf states, one for Sub/Map, or all allowlisted templates for a
 	// multi-template composite state).
 	childDefs() []*Def
+	// dynamicChildDispatch reports whether runtime child data can override
+	// the model tier or harness of states in the child definitions.
+	dynamicChildDispatch() bool
 	// childFailureEdges reports whether this state hosts child definition ch,
 	// and returns the parent edges reachable when ch ends at non-delivered
 	// terminal termName (plus unmapped=true if a Sub omits an exit for termName).

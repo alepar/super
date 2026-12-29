@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -414,15 +415,20 @@ func agyHeadlessCheckModel(model string) error {
 	return nil
 }
 
-// agyHeadlessCheckModelEffort rejects explicit model+effort pairs where an agy
-// model slug already embeds a different effort tier (e.g. gemini-4-carbon-high
-// with effort low), which agy CLI rejects as a conflicting model selection.
+// agyHeadlessCheckModelEffort rejects a conflicting effort for a suffixed
+// slug and unsupported effort variants of the built-in tier families.
 func agyHeadlessCheckModelEffort(model, effort string) error {
 	if model == "" || model == agyInherit || effort == "" {
 		return nil
 	}
 	base, embedded, ok := form.SplitAgyModelEffort(model)
-	if !ok || embedded == effort {
+	if !ok {
+		if family, known := agyTierFamilyForSlug(model); known && family.display[effort] == "" {
+			return fmt.Errorf("agy model %q has no selectable %q effort variant", model, effort)
+		}
+		return nil
+	}
+	if embedded == effort {
 		return nil
 	}
 	return fmt.Errorf("agy model %q already embeds effort %q and conflicts with effort %q; use unsuffixed base slug %q with effort %q, %q, or omit the conflicting effort override",
@@ -433,8 +439,8 @@ func agyHeadlessCheckModelEffort(model, effort string) error {
 // launch: when model embeds a canonical effort suffix (e.g.
 // gemini-4-carbon-high), the pinned slug's effort governs even when a step
 // default or retry escalation proposes another tier ("none" maps to "" since
-// wf's effort vocabulary omits "none"). Unsuffixed models and inherit keep
-// effort unchanged.
+// wf's effort vocabulary omits "none"). For built-in base slugs, cap an
+// automatic escalation at the highest selectable effort the family offers.
 func agyHeadlessEffectiveEffort(model, effort string) string {
 	if model == "" || model == agyInherit {
 		return effort
@@ -444,6 +450,13 @@ func agyHeadlessEffectiveEffort(model, effort string) string {
 			return ""
 		}
 		return embedded
+	}
+	if family, known := agyTierFamilyForSlug(model); known {
+		for i := slices.Index(canonicalEfforts[:], effort); i >= 0; i-- {
+			if candidate := canonicalEfforts[i]; family.display[candidate] != "" {
+				return candidate
+			}
+		}
 	}
 	return effort
 }

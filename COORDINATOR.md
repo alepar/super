@@ -75,8 +75,8 @@ reasoning efforts and target harnesses the run's children spawn with. A key is a
 tier (`light`, `standard`, `strong`, `top`), `all` (every tier), `<tier>.effort`
 or `all.effort` (an effort: low, medium, high, xhigh, max, or `harness default`),
 `<harness>.<tier>[.effort]` or `<harness>.all[.effort]` for a child harness, a
-model the harness's tier table or an untiered state names (rewritten once, not
-chained), or an ordered label rule `@<label>=<model>`,
+model the harness's tier table or an untiered state names (including retained
+previous default IDs, with one rewrite per model), or an ordered label rule `@<label>=<model>`,
 `@<label>.effort=<effort>` or `@<label>.harness=<harness>` matching any agent
 unit whose effective labels contain `<label>` (evaluated in CLI priority order:
 first match wins independently for harness, model and effort; a lower-priority
@@ -103,17 +103,19 @@ force.
 A harness that takes only some model values refuses any other, and `--model-map`
 validates mapped models immediately against each target harness's live supported
 model catalog when available (falling back to structural validation offline) and
-prints a `fix:` line naming the exact discovery command:
-- **agy:** run `agy models` — interactive `invoke_subagent` takes column 2
-  display names (such as `"Gemini Neon (High)"` or `"Gemini Carbon (High)"`)
-  plus `inherit`, `flash_lite`, `flash` and `pro` (every agy tier defaults to
-  `inherit`, the coordinator's own model), while headless agy children take
-  column 1 canonical model slugs or `inherit` (section 4a).
-- **codex:** run `jq -r '.models[].slug' "${CODEX_HOME:-$HOME/.codex}/models_cache.json"`
-  to list the exact supported model slugs.
-- **claude:** takes aliases (`opus`, `sonnet`, `haiku`, `opusplan`, `default`)
+prints a `fix:` line naming the discovery command.
+
+- **agy** accepts column 2 display names from `agy models` for interactive
+  `invoke_subagent`, as well as `inherit`, `flash_lite`, `flash` and `pro`.
+  Headless children accept column 1 model IDs, their unsuffixed bases with a
+  separate effort, and `inherit` (section 4a).
+- **codex** uses `codex debug models` for the supported model IDs of the target
+  binary and profile. An explicit `--model-map` pin wins over the model set
+  by the selected `--headless-profile`.
+- **claude** takes aliases (`opus`, `sonnet`, `haiku`, `opusplan`, `default`)
   or full `claude-*` model IDs.
-- **pi:** run `pi --list-models` to list configured `<provider>/<model>` IDs.
+- **pi** lists configured `<provider>/<model>` IDs with `pi --list-models`.
+
 `workflow models <def> [--json]` prints a definition's tiers, `@<label>` targets,
 and these per-harness model discovery hints.
 opencode takes none: its `task` tool has no model parameter, so every opencode
@@ -180,7 +182,9 @@ map names.
 
 Model tiers are hints. A harness with no tier table runs those children on the
 session's model, and the run journals a degraded `tiers` record that the report
-counts. Run creation never refuses for a missing table.
+counts. Run creation never refuses for a missing table. When a fresh table is
+bound, Codex resolves each unpinned tier to the latest selectable model in that
+tier's family. See the [default dispatch tiers](docs/ENGINE.md#default-dispatch-tiers).
 
 ## 2. The loop
 

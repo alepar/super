@@ -104,21 +104,6 @@ func TestAgyResumeAndChildren(t *testing.T) {
 	}
 }
 
-func TestAgyTiersAreInherit(t *testing.T) {
-	tiers := For("agy").Tiers()
-	if len(tiers) != 4 {
-		t.Fatalf("Tiers = %v", tiers)
-	}
-	for _, tier := range []string{"light", "standard", "strong", "top"} {
-		if got := tiers[tier]; got != (Tier{Model: "inherit"}) {
-			t.Errorf("tier %s = %+v, want inherit", tier, got)
-		}
-	}
-	if len(agyTiers) != 4 || agyTiers[0] != agyInherit {
-		t.Fatalf("agyTiers = %v", agyTiers)
-	}
-}
-
 func TestAgyLimits(t *testing.T) {
 	a := For("agy")
 	lim := a.Limits(envMap(nil), "")

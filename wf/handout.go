@@ -967,7 +967,8 @@ func (c *cycle) callerDispatch(in *instance) DispatchHints {
 		noEsc := c.st != nil && c.st.started != nil && c.st.started.NoEscalateRetries
 		ov := c.st.nodeDispatchOverrides(in)
 		hints = applyEscalationHints(hints, r, stepK, noEsc, ov)
-		d := spawnDispatch(hints, target, c.childModels(sm, h, target))
+		child := c.childModels(sm, h, target)
+		d := spawnDispatch(hints, target, child)
 		d.AgentType, d.Family = "", Family(target)
 		d = c.resolveDynamicNodeTier(in, d, h, sm)
 
@@ -980,8 +981,10 @@ func (c *cycle) callerDispatch(in *instance) DispatchHints {
 		if all := headlessAll(c.headless()); all != "" {
 			primaryHarness = all
 		}
-		if m.modelSet && (!m.harnessSet || m.harness == target) && (m.harnessSet || primaryHarness == "" || target == primaryHarness) {
-			d.Model = m.model
+		applyLabelModel := m.modelSet && (!m.harnessSet || m.harness == target) && (m.harnessSet || primaryHarness == "" || target == primaryHarness)
+		if applyLabelModel {
+			explicitEffort := hints.Effort != "" || pairedMapEffort(child.ModelMap, string(d.Tier)) != ""
+			d = dispatchWithModelPin(d, m.model, target, explicitEffort, true)
 		}
 		if m.effortSet && (!m.harnessSet || m.harness == target) {
 			d.Effort = escalatePinnedEffort(m.effort, r, stepK, target, true, noEsc)
@@ -989,6 +992,11 @@ func (c *cycle) callerDispatch(in *instance) DispatchHints {
 			d = applyDefaultEffortEscalation(d, r, stepK, target, true, noEsc, ov.effort)
 			if d.Effort == "" {
 				d.Effort = prior.Effort
+				if applyLabelModel {
+					// Prior session effort is a fallback and cannot override
+					// the label model's own effort selection.
+					d = dispatchWithModelPin(d, m.model, target, false, true)
+				}
 			}
 		}
 		if d.Model == "" {

@@ -36,12 +36,12 @@ func TestTieredRunJournalsModelsAndIssuesConcreteModel(t *testing.T) {
 	d := tierDef("p", wf.ModelTier(wf.TierStrong))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: "codex"})
 	run := h.run(d, nil)
-	if m := runStartedOf(t, h, run).Models; m["strong"] != "gpt-6.2-astra" {
-		t.Fatalf("Models = %v, want strong=gpt-6.2-astra", m)
+	if m := runStartedOf(t, h, run).Models; m["strong"] != "gpt-6.2-sol" {
+		t.Fatalf("Models = %v, want strong=gpt-6.2-sol", m)
 	}
 	ins := h.next(run)
-	if len(ins) != 1 || ins[0].Dispatch.Model != "gpt-6.2-astra" || ins[0].Dispatch.Tier != wf.TierStrong {
-		t.Fatalf("instruction = %+v, want model gpt-6.2-astra tier strong", ins)
+	if len(ins) != 1 || ins[0].Dispatch.Model != "gpt-6.2-sol" || ins[0].Dispatch.Tier != wf.TierStrong {
+		t.Fatalf("instruction = %+v, want model gpt-6.2-sol tier strong", ins)
 	}
 }
 
@@ -52,8 +52,8 @@ func TestResumeUsesJournaledModels(t *testing.T) {
 	defer wf.SetHarnessTierModel("codex", wf.TierStrong, wf.TierModel{Model: "gpt-changed", Effort: "low"})()
 	fresh := wf.NewEngine(h.j, h.reg, wf.EngineOptions{Defs: []*wf.Def{d}})
 	ins, err := fresh.Next(run, "")
-	if err != nil || len(ins) != 1 || ins[0].Dispatch.Model != "gpt-6.2-astra" || ins[0].Dispatch.Effort != "high" {
-		t.Fatalf("resumed instruction = %+v, %v, want the journaled gpt-6.2-astra at high", ins, err)
+	if err != nil || len(ins) != 1 || ins[0].Dispatch.Model != "gpt-6.2-sol" || ins[0].Dispatch.Effort != "high" {
+		t.Fatalf("resumed instruction = %+v, %v, want the journaled gpt-6.2-sol at high", ins, err)
 	}
 }
 
@@ -70,7 +70,7 @@ func TestPreTierJournalResolvesAsBefore(t *testing.T) {
 }
 
 func TestResolvedModelsAndHarnessBind(t *testing.T) {
-	for harness, want := range map[string]string{"claude": "opus", "codex": "gpt-6.2-astra"} {
+	for harness, want := range map[string]string{"claude": "opus", "codex": "gpt-6.2-sol"} {
 		d := tierDef("h={{harness}} m={{resolvedModels}}", wf.ModelTier(wf.TierStrong))
 		h := newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: harness})
 		run := h.run(d, nil)
@@ -128,13 +128,13 @@ func TestChildOfTieredParentUsesParentModels(t *testing.T) {
 	d := subDef("parent", chChild(wf.ModelTier(wf.TierStrong)))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: "codex"})
 	run := h.run(d, nil)
-	if runStartedOf(t, h, run).Models["strong"] != "gpt-6.2-astra" {
+	if runStartedOf(t, h, run).Models["strong"] != "gpt-6.2-sol" {
 		t.Fatal("parent run_started lacks the child's tier")
 	}
 	defer wf.SetHarnessTierModel("codex", wf.TierStrong, wf.TierModel{Model: "gpt-changed", Effort: "high"})()
 	ins := h.next(run)
-	if len(ins) != 1 || ins[0].Dispatch.Model != "gpt-6.2-astra" || ins[0].Dispatch.Tier != wf.TierStrong {
-		t.Fatalf("child instruction = %+v, want the parent's journaled gpt-6.2-astra", ins)
+	if len(ins) != 1 || ins[0].Dispatch.Model != "gpt-6.2-sol" || ins[0].Dispatch.Tier != wf.TierStrong {
+		t.Fatalf("child instruction = %+v, want the parent's journaled gpt-6.2-sol", ins)
 	}
 }
 
@@ -155,7 +155,7 @@ func TestRunWithUnresolvedTiersSaysTheyWereNotApplied(t *testing.T) {
 
 func TestScriptedRunsCarryTierEffortPerHarness(t *testing.T) {
 	for _, c := range []struct{ harness, model, effort string }{
-		{"codex", "gpt-6.2-astra", "high"},
+		{"codex", "gpt-6.2-sol", "high"},
 		{"claude", "opus", "high"},
 	} {
 		d := tierDef("p", wf.ModelTier(wf.TierStrong))
@@ -187,8 +187,8 @@ func TestModelMapOverridesTierEffort(t *testing.T) {
 	d := tierDef("p", wf.ModelTier(wf.TierStrong))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: "codex", ModelMap: map[string]string{"strong.effort": "xhigh"}})
 	run := h.run(d, nil)
-	if ins := h.next(run); len(ins) != 1 || ins[0].Dispatch.Model != "gpt-6.2-astra" || ins[0].Dispatch.Effort != "xhigh" {
-		t.Fatalf("instruction = %+v, want gpt-6.2-astra at xhigh", ins)
+	if ins := h.next(run); len(ins) != 1 || ins[0].Dispatch.Model != "gpt-6.2-sol" || ins[0].Dispatch.Effort != "xhigh" {
+		t.Fatalf("instruction = %+v, want gpt-6.2-sol at xhigh", ins)
 	}
 	h = newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: "codex", ModelMap: map[string]string{"strong.effort": "harness default"}})
 	run = h.run(d, nil)
@@ -259,7 +259,7 @@ func TestResolvedModelsKeepsFlatStringShape(t *testing.T) {
 	d := tierDef("m={{resolvedModels}}", wf.ModelTier(wf.TierStrong))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: "codex"})
 	ins := h.next(h.run(d, nil))
-	if len(ins) != 1 || !strings.Contains(ins[0].Prompt, `m={"strong":"gpt-6.2-astra"}`) {
+	if len(ins) != 1 || !strings.Contains(ins[0].Prompt, `m={"strong":"gpt-6.2-sol"}`) {
 		t.Fatalf("prompt = %+v, want the flat tier -> model string map, no effort", ins)
 	}
 }

@@ -134,12 +134,18 @@ func agyListModels(ctx context.Context, env Env, bin string, headless bool) ([]s
 
 func (a agy) Models() ModelSpec {
 	return ModelSpec{
-		Classify:      a.modelClass,
-		Aliases:       agyModelAliases,
-		Lookup:        agyLookupModelTarget,
-		Check:         a.CheckModel,
-		DiscoveryHint: agyModelDiscoveryHint,
-		ListModels:    agyListModels,
+		Classify:                 a.modelClass,
+		Aliases:                  agyModelAliases,
+		Lookup:                   agyLookupModelTarget,
+		Check:                    a.CheckModel,
+		DiscoveryHint:            agyModelDiscoveryHint,
+		ListModels:               agyListModels,
+		ResolveTier:              agyResolveTier,
+		ResolveInteractiveEffort: agyResolveInteractiveEffort,
+		EffortLadder:             []string{},
+		LegacyTierModels: map[string][]string{
+			"light": {agyInherit}, "standard": {agyInherit}, "strong": {agyInherit}, "top": {agyInherit},
+		},
 	}
 }
 
@@ -157,15 +163,85 @@ const agyAgentType = "self"
 // AgentType: every unit is a "self" subagent.
 func (agy) AgentType() string { return agyAgentType }
 
-// Tiers: every engine tier runs on the coordinator's model; a --model-map
-// value picks another agy tier.
+type agyTierFamily struct {
+	slug    string
+	effort  string
+	display map[string]string // effort -> exact invoke_subagent display name
+}
+
+// The native tool takes display names. Headless agy takes the same family's
+// base slug plus --effort, so an effort override can select another variant.
+var agyTierFamilies = map[string]agyTierFamily{
+	"light": {slug: "gemini-4-hydrogen", effort: "medium", display: map[string]string{
+		"low": "Gemini Hydrogen (Low)", "medium": "Gemini Hydrogen (Medium)",
+		"high": "Gemini Hydrogen (High)", "xhigh": "Gemini Hydrogen (XHigh)",
+	}},
+	"standard": {slug: "gemini-helium", effort: "high", display: map[string]string{
+		"low": "Gemini Helium (Low)", "medium": "Gemini Helium (Medium)",
+		"high": "Gemini Helium (High)", "xhigh": "Gemini Helium (XHigh)",
+	}},
+	"strong": {slug: "gemini-4-carbon", effort: "high", display: map[string]string{
+		"low": "Gemini Carbon (Low)", "medium": "Gemini Carbon (Medium)",
+		"high": "Gemini Carbon (High)",
+	}},
+	"top": {slug: "gemini-4-neon", effort: "high", display: map[string]string{
+		"low": "Gemini Neon (Low)", "medium": "Gemini Neon (Medium)",
+		"high": "Gemini Neon (High)", "xhigh": "Gemini Neon (XHigh)",
+	}},
+}
+
 func (agy) Tiers() map[string]Tier {
-	return map[string]Tier{
-		"light":    {Model: agyInherit},
-		"standard": {Model: agyInherit},
-		"strong":   {Model: agyInherit},
-		"top":      {Model: agyInherit},
+	tiers := make(map[string]Tier, len(agyTierFamilies))
+	for tier, family := range agyTierFamilies {
+		tiers[tier] = Tier{Model: family.display[family.effort], Effort: family.effort}
 	}
+	return tiers
+}
+
+func agyResolveTier(tier string, tm Tier, modelPinned, effortPinned, headless bool, _ TierCatalog) Tier {
+	if headless {
+		if family, ok := agyTierFamilies[tier]; !modelPinned && ok && tm.Model == family.display[family.effort] {
+			tm.Model = family.slug
+		}
+		if modelPinned && !effortPinned {
+			if tm.Model == agyInherit {
+				tm.Effort = ""
+			} else {
+				tm.Effort = agyHeadlessEffectiveEffort(tm.Model, tm.Effort)
+			}
+		}
+		return tm
+	}
+	if modelPinned && !effortPinned {
+		// A display-name pin already selects its variant. The tier's default
+		// effort must not replace it. Custom displays and aliases stay usable.
+		tm.Effort = ""
+	}
+	return agyResolveInteractiveEffort(tm)
+}
+
+func agyTierFamilyForSlug(slug string) (agyTierFamily, bool) {
+	for _, family := range agyTierFamilies {
+		if slug == family.slug {
+			return family, true
+		}
+	}
+	return agyTierFamily{}, false
+}
+
+func agyResolveInteractiveEffort(tm Tier) Tier {
+	for _, family := range agyTierFamilies {
+		for embedded, display := range family.display {
+			if tm.Model != display {
+				continue
+			}
+			if selected, ok := family.display[tm.Effort]; ok {
+				return Tier{Model: selected, Effort: tm.Effort}
+			}
+			return Tier{Model: display, Effort: embedded}
+		}
+	}
+	return tm
 }
 
 // agySpawnArgs are invoke_subagent's flat arguments in 1.5.12's form, one

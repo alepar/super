@@ -165,6 +165,7 @@ func TestTemplateVariantFollowsOlderWinningOffer(t *testing.T) {
 			d := claimVariantDef(t, tc.paged)
 			h := newHarnessOpts(t, d, nil, wf.EngineOptions{
 				Harness: "claude", PagedPrompts: tc.paged, HandOutWindow: time.Minute,
+				ModelMap: map[string]string{"gpt-6.2-sol": "gpt-6.2-astra"},
 			})
 			run := h.run(d, nil)
 			e := h.e.(*wf.Engine)
@@ -267,7 +268,7 @@ func TestTemplateVariantFollowsReofferAfterResume(t *testing.T) {
 		t.Fatalf("hand-outs = %+v, want two offers from different segments", hands)
 	}
 	checkClaimVariant(t, issued.Prompt, "claude", "light")
-	checkClaimVariant(t, fetchClaimVariant(t, resumed, run, latest.Claim, segChild("codex", "coord", "kid"), false), "gpt", "standard")
+	checkClaimVariant(t, fetchClaimVariant(t, resumed, run, latest.Claim, segChild("codex", "coord", "kid"), false), "gpt", "strong")
 }
 
 type claimVariantProcess struct {

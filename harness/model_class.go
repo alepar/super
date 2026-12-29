@@ -48,15 +48,11 @@ func ModelClassForTemplateClass(class string) string {
 // knownModelTargets is the single catalog of concrete model IDs whose family
 // and template class apply across every harness.
 var knownModelTargets = map[string]ModelTarget{
-	"claude-haiku-5-5":      {Family: "claude", Class: "light"},
-	"claude-sonnet-5-5":     {Family: "claude", Class: "standard"},
-	"claude-opus-5-5":       {Family: "claude", Class: "strong"},
-	"gpt-6-luna":            {Family: "gpt", Class: "light"},
-	"gpt-6.2-sol":           {Family: "gpt", Class: "standard"},
-	"gpt-6.1-terra":         {Family: "gpt", Class: "strong"},
-	"gpt-6.2-astra":         {Family: "gpt", Class: "top"},
-	"gemini-3.8-flash-low":  {Family: "gemini", Class: "standard"},
-	"gemini-3.8-flash-high": {Family: "gemini", Class: "standard"},
+	"claude-haiku-5-5":                             {Family: "claude", Class: "light"},
+	"claude-sonnet-5-5":                            {Family: "claude", Class: "standard"},
+	"claude-opus-5-5":                              {Family: "claude", Class: "strong"},
+	"gemini-3.8-flash-low":                         {Family: "gemini", Class: "standard"},
+	"gemini-3.8-flash-high":                        {Family: "gemini", Class: "standard"},
 	"openrouter/deepseek/deepseek-v4.1-flash-1017": {Family: "open", Class: "light"},
 	"openrouter/z-ai/glm-5.3-flash":                {Family: "open", Class: "strong"},
 }
@@ -84,6 +80,13 @@ type adapterUnwrapper interface {
 
 const maxUnwrapDepth = 16
 
+func knownModelTarget(model string) ModelTarget {
+	if t, ok := knownModelTargets[model]; ok {
+		return t
+	}
+	return codexModelTarget(model)
+}
+
 // LookupModelTarget resolves model against the concrete model catalog first,
 // then against harness-scoped aliases and Lookup on a.Models() (unwrapping
 // adapter decorators that implement Unwrap() Adapter up to a fixed depth
@@ -92,7 +95,7 @@ func LookupModelTarget(a Adapter, model string) ModelTarget {
 	if model == "" {
 		return ModelTarget{}
 	}
-	if t, ok := knownModelTargets[model]; ok {
+	if t := knownModelTarget(model); t != (ModelTarget{}) {
 		return t
 	}
 	for range maxUnwrapDepth {
@@ -345,7 +348,7 @@ func normalizeModelClass(cls string) string {
 }
 
 func knownModelClass(aliases map[string]ModelTarget, lowerModel string) string {
-	if t, ok := knownModelTargets[lowerModel]; ok {
+	if t := knownModelTarget(lowerModel); t != (ModelTarget{}) {
 		if cls := ModelClassForTemplateClass(t.Class); cls != ModelClassUnknown {
 			return cls
 		}
@@ -405,7 +408,7 @@ func agyLookupModelTarget(model string) ModelTarget {
 	if m == "" || m == agyInherit {
 		return ModelTarget{}
 	}
-	if t, ok := knownModelTargets[m]; ok {
+	if t := knownModelTarget(m); t != (ModelTarget{}) {
 		return t
 	}
 	if t, ok := agyModelAliases[m]; ok {

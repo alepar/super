@@ -55,14 +55,14 @@ func TestModelClassInputInPromptTemplate(t *testing.T) {
 			wantCompact: true,
 		},
 		{
-			name:        "codex-sol-standard",
+			name:        "codex-terra-standard",
 			harnessName: "codex",
 			tier:        wf.TierStandard,
 			wantClass:   "standard",
 			wantCompact: false,
 		},
 		{
-			name:        "codex-astra-frontier",
+			name:        "codex-sol-frontier",
 			harnessName: "codex",
 			tier:        wf.TierStrong,
 			wantClass:   "frontier",

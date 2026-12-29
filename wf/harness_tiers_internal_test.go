@@ -14,24 +14,26 @@ func TestHarnessTiersRows(t *testing.T) {
 	if _, ok := harnessTiers()["generic"]; ok {
 		t.Fatal("generic must have no tier row")
 	}
-	want := map[Tier]TierModel{TierLight: {"haiku", "low"}, TierStandard: {"sonnet", "medium"}, TierStrong: {"opus", "high"}, TierTop: {"fable", "high"}}
+	want := map[Tier]TierModel{TierLight: {"haiku", "medium"}, TierStandard: {"sonnet", "high"}, TierStrong: {"opus", "high"}, TierTop: {"fable", "high"}}
 	if !reflect.DeepEqual(harnessTiers()["claude"], want) {
 		t.Fatalf("claude row = %v", harnessTiers()["claude"])
 	}
 	for _, h := range []string{"claude", "codex"} {
-		models, un, _ := resolveTiers(h, dispatchTiers, nil)
+		models, un, _ := resolveTiersWith(h, dispatchTiers, nil, false, modelCheckOpts{skipDiscovery: true})
 		if len(un) != 0 || len(models) != len(dispatchTiers) {
 			t.Fatalf("%s: models=%v unresolved=%v", h, models, un)
 		}
 	}
-	for tier, m := range harnessTiers()["codex"] {
-		if !strings.HasPrefix(m.Model, "gpt-") {
-			t.Fatalf("codex %s = %q, want a GPT id", tier, m)
-		}
+	wantCodex := map[Tier]TierModel{
+		TierLight: {"gpt-6-luna", "medium"}, TierStandard: {"gpt-6.1-terra", "high"},
+		TierStrong: {"gpt-6.2-sol", "high"}, TierTop: {"gpt-6.2-astra", "high"},
 	}
-	wantAgy := map[Tier]TierModel{}
-	for _, tier := range dispatchTiers {
-		wantAgy[tier] = TierModel{Model: "inherit"}
+	if !reflect.DeepEqual(harnessTiers()["codex"], wantCodex) {
+		t.Fatalf("codex row = %v", harnessTiers()["codex"])
+	}
+	wantAgy := map[Tier]TierModel{
+		TierLight: {"Gemini Hydrogen (Medium)", "medium"}, TierStandard: {"Gemini Helium (High)", "high"},
+		TierStrong: {"Gemini Carbon (High)", "high"}, TierTop: {"Gemini Neon (High)", "high"},
 	}
 	if !reflect.DeepEqual(harnessTiers()["agy"], wantAgy) {
 		t.Fatalf("agy row = %v", harnessTiers()["agy"])
@@ -158,8 +160,9 @@ func TestModelTiersCheck(t *testing.T) {
 // a tier key still wins over it, and a model key no longer reaches a tier.
 // all.effort sets every tier's effort; a <tier>.effort key wins over it.
 func TestResolveTiersAll(t *testing.T) {
+	opts := modelCheckOpts{skipDiscovery: true}
 	for _, h := range []string{"claude", "codex", "generic", "hermes"} {
-		m, un, err := resolveTiers(h, dispatchTiers, map[string]string{"all": "gpt-6.1-terra"})
+		m, un, err := resolveTiersWith(h, dispatchTiers, map[string]string{"all": "gpt-6.1-terra"}, false, opts)
 		if err != nil || len(un) != 0 {
 			t.Fatalf("%s: unresolved=%v err=%v", h, un, err)
 		}
@@ -169,13 +172,13 @@ func TestResolveTiersAll(t *testing.T) {
 			}
 		}
 	}
-	m, _, _ := resolveTiers("codex", dispatchTiers, map[string]string{"all": "terra", "top": "astra", "gpt-6-luna": "luna2"})
-	if m["top"].Model != "astra" || m["light"].Model != "terra" || m["strong"].Effort != "high" {
-		t.Fatalf("all with a tier key and a model key: %v", m)
+	m, _, err := resolveTiersWith("codex", dispatchTiers, map[string]string{"all": "terra", "top": "astra", "gpt-6-luna": "luna2"}, false, opts)
+	if err != nil || m["top"].Model != "astra" || m["light"].Model != "terra" || m["strong"].Effort != "high" {
+		t.Fatalf("all with a tier key and a model key: %v, %v", m, err)
 	}
-	m, _, _ = resolveTiers("codex", dispatchTiers, map[string]string{"all.effort": "low", "top.effort": "xhigh"})
-	if m["light"].Effort != "low" || m["strong"].Effort != "low" || m["top"].Effort != "xhigh" || m["strong"].Model != "gpt-6.2-astra" {
-		t.Fatalf("all.effort: %v", m)
+	m, _, err = resolveTiersWith("codex", dispatchTiers, map[string]string{"all.effort": "low", "top.effort": "xhigh"}, false, opts)
+	if err != nil || m["light"].Effort != "low" || m["strong"].Effort != "low" || m["top"].Effort != "xhigh" || m["strong"].Model != "gpt-6.2-sol" {
+		t.Fatalf("all.effort: %v, %v", m, err)
 	}
 }
 
@@ -216,6 +219,9 @@ func TestCheckModelMapKeys(t *testing.T) {
 // entry, checks keys and efforts only; a value is checked once, by
 // checkModelValues inside resolveTiers, against the harness that binds.
 func TestModelMapChecksSplit(t *testing.T) {
+	offline := t.TempDir()
+	t.Setenv("PATH", offline)
+	t.Setenv("CODEX_HOME", offline)
 	d := New("agy-values")
 	agentWithTier(d, TierLight)
 	bad := map[string]string{"light": "gemini-3.8-flash-high"}
@@ -271,7 +277,7 @@ func TestModelMapChecksSplit(t *testing.T) {
 		t.Fatalf("resolve: un=%v err=%v", un, err)
 	}
 	for _, tier := range tiers {
-		if m[string(tier)] != (TierModel{Model: "inherit"}) {
+		if m[string(tier)] != harnessTiers()["agy"][tier] {
 			t.Fatalf("%s = %v", tier, m[string(tier)])
 		}
 	}
@@ -279,7 +285,7 @@ func TestModelMapChecksSplit(t *testing.T) {
 		t.Fatalf("resolve gemini-x = %v", err)
 	}
 	m, _, err = resolveTiers("agy", tiers, map[string]string{"light": "flash"})
-	if err != nil || m["light"].Model != "flash" || m["top"].Model != "inherit" {
+	if err != nil || m["light"].Model != "flash" || m["top"].Model != "Gemini Neon (High)" {
 		t.Fatalf("resolve flash: %v %v", m, err)
 	}
 }
@@ -314,23 +320,23 @@ func TestHeadlessAllBareModelMapKeysAndPrecedence(t *testing.T) {
 	t.Run("bare keys reach default headless target without leaking to FamilyOther", func(t *testing.T) {
 		d := buildMixedDef("hm-bare-no-leak")
 		cfg := &HeadlessConfig{All: "claude"}
-		tables, err := childTables(d, "codex", map[string]string{"strong": "sonnet"}, cfg)
+		tables, err := childTablesWith(d, "codex", map[string]string{"strong": "sonnet"}, cfg, modelCheckOpts{skipDiscovery: true})
 		if err != nil {
 			t.Fatalf("childTables: %v", err)
 		}
 		if tables["claude"].Models["strong"] != "sonnet" || tables["claude"].From != ModelsFromMap {
 			t.Fatalf("claude child table = %+v, want strong=sonnet from map", tables["claude"])
 		}
-		if tables["codex"].Models["strong"] != "gpt-6.2-astra" || tables["codex"].From != ModelsFromDefaults {
+		if tables["codex"].Models["strong"] != "gpt-6.2-sol" || tables["codex"].From != ModelsFromDefaults {
 			t.Fatalf("codex child table = %+v, want untouched codex defaults (no leak)", tables["codex"])
 		}
 
 		// Non-headless mixed run: bare strong=opus on claude coordinator must NOT leak to codex child.
-		nonHeadless, err := childTables(d, "claude", map[string]string{"strong": "opus"}, nil)
+		nonHeadless, err := childTablesWith(d, "claude", map[string]string{"strong": "opus"}, nil, modelCheckOpts{skipDiscovery: true})
 		if err != nil {
 			t.Fatalf("non-headless childTables: %v", err)
 		}
-		if nonHeadless["codex"].Models["strong"] != "gpt-6.2-astra" || nonHeadless["codex"].From != ModelsFromDefaults {
+		if nonHeadless["codex"].Models["strong"] != "gpt-6.2-sol" || nonHeadless["codex"].From != ModelsFromDefaults {
 			t.Fatalf("non-headless codex child table = %+v, want untouched codex defaults", nonHeadless["codex"])
 		}
 	})
@@ -410,11 +416,12 @@ func TestHeadlessAllBareModelMapKeysAndPrecedence(t *testing.T) {
 		j := MemJournal()
 		cfg := &HeadlessConfig{All: "claude"}
 		e := NewEngine(j, NewAdapters(), EngineOptions{
-			Defs:     []*Def{d},
-			RunID:    "r-hm",
-			Harness:  "codex",
-			ModelMap: map[string]string{"strong": "sonnet", "opus": "haiku"},
-			Headless: cfg,
+			Defs:               []*Def{d},
+			RunID:              "r-hm",
+			Harness:            "codex",
+			ModelMap:           map[string]string{"strong": "sonnet", "opus": "haiku"},
+			Headless:           cfg,
+			SkipModelDiscovery: true,
 		}).(*Engine)
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
@@ -433,8 +440,8 @@ func TestHeadlessAllBareModelMapKeysAndPrecedence(t *testing.T) {
 			t.Fatal(err)
 		}
 		ins2, err := e.HandOutAs(run, 1, co)
-		if err != nil || len(ins2) != 1 || ins2[0].Dispatch.Model != "gpt-6.2-astra" || ins2[0].Dispatch.Family != "codex" {
-			t.Fatalf("FamilyOther offer = %+v (%v), want codex child with gpt-6.2-astra", ins2, err)
+		if err != nil || len(ins2) != 1 || ins2[0].Dispatch.Model != "gpt-6.2-sol" || ins2[0].Dispatch.Family != "codex" {
+			t.Fatalf("FamilyOther offer = %+v (%v), want codex child with gpt-6.2-sol", ins2, err)
 		}
 		if _, err := e.PromptFetchWhole(run, "", ins2[0].Claim, harness.Caller{Harness: "codex", Session: "c1", Agent: "a2"}); err != nil {
 			t.Fatal(err)
@@ -489,6 +496,7 @@ func TestHeadlessAllBareModelMapKeysAndPrecedence(t *testing.T) {
 
 		eBad := NewEngine(MemJournal(), NewAdapters(), EngineOptions{
 			Defs: []*Def{d}, Harness: "agy", ModelMap: badMap, Headless: cfg,
+			SkipModelDiscovery: true,
 		}).(*Engine)
 		if _, err := eBad.Run(d, nil, nil); !errors.Is(err, errBadModelMap) {
 			t.Fatalf("Engine.Run(--headless agy, top=flash_lite) = %v, want errBadModelMap", err)
@@ -497,6 +505,7 @@ func TestHeadlessAllBareModelMapKeysAndPrecedence(t *testing.T) {
 		j := MemJournal()
 		eGood := NewEngine(j, NewAdapters(), EngineOptions{
 			Defs: []*Def{d}, RunID: "r-agy-hl", Harness: "agy", ModelMap: goodMap, Headless: cfg,
+			SkipModelDiscovery: true,
 		}).(*Engine)
 		run, err := eGood.Run(d, nil, nil)
 		if err != nil {

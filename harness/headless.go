@@ -611,7 +611,14 @@ func EffortLadder(name string, headless bool) []string {
 			}
 		}
 	}
-	tiers := For(canon).Tiers()
+	adapter := For(canon)
+	if ladder := adapter.Models().EffortLadder; ladder != nil {
+		if len(ladder) == 0 {
+			return nil
+		}
+		return slices.Clone(ladder)
+	}
+	tiers := adapter.Tiers()
 	if len(tiers) == 0 {
 		return nil
 	}

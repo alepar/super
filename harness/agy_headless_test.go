@@ -406,6 +406,7 @@ func TestAgyHeadlessValidateModelEffortAndEffectiveEffort(t *testing.T) {
 		{"gemini-4-neon-xhigh", "xhigh"},
 		{"gemini-4-carbon", "low"},
 		{"gemini-4-carbon", "high"},
+		{"gemini-helium", "xhigh"},
 		{"gemini-pro-orchestrator", ""},
 	} {
 		if err := harness.ValidateHeadlessModelEffort(hl, tc.model, tc.effort); err != nil {
@@ -431,9 +432,12 @@ func TestAgyHeadlessValidateModelEffortAndEffectiveEffort(t *testing.T) {
 			t.Errorf("ValidateHeadlessModelEffort(%q, %q) = %v, want conflict + base slug %q", tc.model, tc.effort, err, tc.wantBase)
 		}
 	}
+	if err := harness.ValidateHeadlessModelEffort(hl, "gemini-4-carbon", "xhigh"); err == nil {
+		t.Error("ValidateHeadlessModelEffort accepted Carbon XHigh")
+	}
 
 	// EffectiveHeadlessEffort reports the slug's embedded effort for suffixed agy models,
-	// preserves effort for unsuffixed/inherit models, and leaves custom/other harnesses unchanged.
+	// caps effort on built-in base slugs, and leaves custom and inherited models alone.
 	for _, tc := range []struct {
 		model  string
 		effort string
@@ -446,6 +450,9 @@ func TestAgyHeadlessValidateModelEffortAndEffectiveEffort(t *testing.T) {
 		{"gemini-4-carbon-none", "low", ""},
 		{"gemini-4-carbon", "low", "low"},
 		{"gemini-4-carbon", "", ""},
+		{"gemini-4-carbon", "xhigh", "high"},
+		{"gemini-4-neon", "xhigh", "xhigh"},
+		{"custom-model", "xhigh", "xhigh"},
 		{"inherit", "low", "low"},
 		{"", "low", "low"},
 	} {

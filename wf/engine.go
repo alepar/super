@@ -431,7 +431,7 @@ func (e *Engine) modelCheckOpts(cfg *HeadlessConfig) modelCheckOpts {
 		cfg:           cfg,
 		env:           e.opts.env,
 		skipDiscovery: e.opts.SkipModelDiscovery || e.recordedReplay,
-	}
+	}.withTierCatalogs()
 }
 
 func (c *cycle) modelCheckOpts() modelCheckOpts {

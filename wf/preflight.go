@@ -65,7 +65,7 @@ type Refusal struct {
 // (A3c). Resolution is resolveTiers, the same call run creation makes.
 func modelTiersCheck(def *Def) PreflightCheck {
 	return PreflightCheck{Name: "model-tiers", Run: func(c PreflightContext) *Refusal {
-		opts := modelCheckOpts{cfg: c.Headless, env: c.Env}
+		opts := (modelCheckOpts{cfg: c.Headless, env: c.Env}).withTierCatalogs()
 		err := checkModelMap(def, c.ModelMap, c.LabelRules)
 		if err == nil {
 			err = checkExplicitHarnessModelValues(c.ModelMap, c.LabelRules, c.Headless, opts)

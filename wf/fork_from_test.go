@@ -3160,13 +3160,15 @@ func TestCodexMultiCallRolloutEnrichmentForkParity(t *testing.T) {
 	}
 
 	e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
-		Defs:            []*wf.Def{d},
-		RunID:           "r-cx-mc-rollout",
-		StateRoot:       state,
-		Workspace:       ws,
-		Harness:         "claude",
-		Headless:        &wf.HeadlessConfig{PersistLeafForks: true},
-		HeadlessProcess: proc,
+		Defs:               []*wf.Def{d},
+		RunID:              "r-cx-mc-rollout",
+		ModelMap:           map[string]string{"codex.top": "gpt-6.2-astra"}, // matches synthetic rollouts
+		SkipModelDiscovery: true,
+		StateRoot:          state,
+		Workspace:          ws,
+		Harness:            "claude",
+		Headless:           &wf.HeadlessConfig{PersistLeafForks: true},
+		HeadlessProcess:    proc,
 		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
 			return wf.HarnessCheckedData{Available: true}
 		},
@@ -3336,12 +3338,14 @@ func TestCodexMultiCallRolloutEnrichmentForkParity(t *testing.T) {
 			}
 		}
 		epEng := wf.NewEngine(wf.FileJournal(epState), wf.NewAdapters(), wf.EngineOptions{
-			Defs:            []*wf.Def{epDef},
-			RunID:           "r-cx-ephem-ub",
-			StateRoot:       epState,
-			Workspace:       epWs,
-			Harness:         "claude",
-			HeadlessProcess: epProc,
+			Defs:               []*wf.Def{epDef},
+			RunID:              "r-cx-ephem-ub",
+			ModelMap:           map[string]string{"codex.top": "gpt-6.2-astra"},
+			SkipModelDiscovery: true,
+			StateRoot:          epState,
+			Workspace:          epWs,
+			Harness:            "claude",
+			HeadlessProcess:    epProc,
 			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
 				return wf.HarnessCheckedData{Available: true}
 			},

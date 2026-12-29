@@ -210,8 +210,8 @@ func TestTemplateCLIPreviewsConcreteModel(t *testing.T) {
 		model, family, class string
 	}{
 		{"gpt-6.2-astra", "GPT family", "Top class"},
-		{"gpt-6.1-terra", "GPT family", "Strong class"},
-		{"gpt-6.2-sol", "GPT family", "Standard class"},
+		{"gpt-6.1-terra", "GPT family", "Standard class"},
+		{"gpt-6.2-sol", "GPT family", "Strong class"},
 		{"gpt-unlisted", "Default family", "Default class"},
 		{"", "Default family", "Default class"},
 	} {

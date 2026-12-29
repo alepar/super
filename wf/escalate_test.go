@@ -318,7 +318,7 @@ func TestDefaultUpwardEffortEscalationAndFaultIsolation(t *testing.T) {
 			}
 			return nil
 		})
-		w.Dispatch(wf.ModelTier(wf.TierStandard))
+		w.Dispatch(wf.ModelTier(wf.TierLight))
 		w.Observes(obs)
 		w.Spec(wf.PromptText("solve"), wf.Attempts(5, w.To(stop, "exhausted")), chk)
 		w.Then(w.To(done, "ok"))
@@ -364,7 +364,7 @@ func TestDefaultUpwardEffortEscalationAndFaultIsolation(t *testing.T) {
 			return ins[0]
 		}
 
-		// Attempt 1 (k=0): Codex TierStandard starts at declared "medium" (never downgraded to "low").
+		// Attempt 1 (k=0): Codex TierLight starts at its default "medium".
 		in1 := nextClaimed()
 		if in1.Dispatch.Effort != "medium" {
 			t.Fatalf("attempt 1 effort = %q, want medium", in1.Dispatch.Effort)
@@ -481,7 +481,7 @@ func TestDefaultUpwardEffortEscalationAndFaultIsolation(t *testing.T) {
 			}
 			return nil
 		})
-		w.Dispatch(wf.ModelTier(wf.TierStandard))
+		w.Dispatch(wf.ModelTier(wf.TierLight))
 		wf.MaxVisits(wf.Const(5), w.To(stop, "visit-cap").Ends(wf.Stopped, "visit cap"))
 		w.Spec(wf.PromptText("produce"), wf.Attempts(3, w.To(stop, "exhausted")), chk)
 		w.Then(w.To(comp, "to-comp"))
@@ -696,9 +696,10 @@ func TestStartEffortAndExplicitEscalateLadder(t *testing.T) {
 
 		j := wf.MemJournal()
 		e := wf.NewEngine(j, nil, wf.EngineOptions{
-			Defs:     []*wf.Def{d},
-			Harness:  "claude",
-			ModelMap: map[string]string{"strong": "opus", "codex.strong": "gpt-6.2-custom"},
+			Defs:               []*wf.Def{d},
+			Harness:            "claude",
+			ModelMap:           map[string]string{"strong": "opus", "codex.strong": "gpt-6.2-custom"},
+			SkipModelDiscovery: true,
 		}).(*wf.Engine)
 		run, err := e.Run(d, nil, nil)
 		if err != nil {
@@ -733,7 +734,7 @@ func TestStartEffortAndExplicitEscalateLadder(t *testing.T) {
 			model, effort, classWord string
 		}{
 			{"haiku", "low", "`compact`"},
-			{"sonnet", "medium", "`standard`"},
+			{"sonnet", "high", "`standard`"},
 			{"opus", "high", "`frontier`"},
 			{"opus", "high", "`frontier`"}, // clamped at last rung
 		}
@@ -768,8 +769,8 @@ func TestStartEffortAndExplicitEscalateLadder(t *testing.T) {
 		if err != nil || len(insCX1) != 1 {
 			t.Fatalf("cx1 HandOutAs = %+v, %v", insCX1, err)
 		}
-		if insCX1[0].Dispatch.Effort != "low" {
-			t.Fatalf("cx1 effort = %q, want low", insCX1[0].Dispatch.Effort)
+		if insCX1[0].Dispatch.Effort != "medium" {
+			t.Fatalf("cx1 effort = %q, want medium", insCX1[0].Dispatch.Effort)
 		}
 		if err := e.Started(run, insCX1[0].Name, wf.Claim{Harness: "codex", Session: "coord-cl", Agent: "cx-1"}); err != nil {
 			t.Fatal(err)
@@ -1071,13 +1072,13 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 		}
 
 		// Default Codex leaf fork: Visit 1 forks t-scout WITH --ephemeral even with SendBack remaining,
-		// and Visit 2 cleanly re-forks upstream t-scout WITH --ephemeral at escalated effort=high (zero DegradedForkSessionMissing!).
+		// and Visit 2 cleanly re-forks upstream t-scout WITH --ephemeral at the escalated xhigh effort.
 		epProc, epSt := runSendBackCase(t, false)
-		if !slices.Contains(epProc.argvs[1], "t-scout") || !slices.Contains(epProc.argvs[1], "model_reasoning_effort=medium") || !slices.Contains(epProc.argvs[1], "--ephemeral") {
-			t.Fatalf("default work visit 1 argv = %q, want fork t-scout at medium WITH --ephemeral", epProc.argvs[1])
+		if !slices.Contains(epProc.argvs[1], "t-scout") || !slices.Contains(epProc.argvs[1], "model_reasoning_effort=high") || !slices.Contains(epProc.argvs[1], "--ephemeral") {
+			t.Fatalf("default work visit 1 argv = %q, want fork t-scout at high WITH --ephemeral", epProc.argvs[1])
 		}
-		if !slices.Contains(epProc.argvs[2], "t-scout") || slices.Contains(epProc.argvs[2], "t-work-v1") || !slices.Contains(epProc.argvs[2], "model_reasoning_effort=high") || !slices.Contains(epProc.argvs[2], "--ephemeral") {
-			t.Fatalf("default work visit 2 argv = %q, want re-fork upstream t-scout at high WITH --ephemeral", epProc.argvs[2])
+		if !slices.Contains(epProc.argvs[2], "t-scout") || slices.Contains(epProc.argvs[2], "t-work-v1") || !slices.Contains(epProc.argvs[2], "model_reasoning_effort=xhigh") || !slices.Contains(epProc.argvs[2], "--ephemeral") {
+			t.Fatalf("default work visit 2 argv = %q, want re-fork upstream t-scout at xhigh WITH --ephemeral", epProc.argvs[2])
 		}
 		if strings.Contains(epProc.stdins[2], "This turn resumes a forked copy of your prior session") {
 			t.Fatalf("upstream fallback visit 2 stdin must not claim prior attempt is in session:\n%s", epProc.stdins[2])
@@ -1088,13 +1089,13 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 			}
 		}
 
-		// PersistLeafForks=true: Visit 1 omits --ephemeral, and Visit 2 forks t-work-v1 (precedence over t-scout) at high effort!
+		// PersistLeafForks=true: Visit 1 omits --ephemeral, and Visit 2 forks t-work-v1 (precedence over t-scout) at xhigh effort.
 		pProc, _ := runSendBackCase(t, true)
 		if !slices.Contains(pProc.argvs[1], "t-scout") || slices.Contains(pProc.argvs[1], "--ephemeral") {
 			t.Fatalf("persisted work visit 1 argv = %q, want fork t-scout WITHOUT --ephemeral", pProc.argvs[1])
 		}
-		if !slices.Contains(pProc.argvs[2], "t-work-v1") || slices.Contains(pProc.argvs[2], "t-scout") || !slices.Contains(pProc.argvs[2], "model_reasoning_effort=high") || slices.Contains(pProc.argvs[2], "--ephemeral") {
-			t.Fatalf("persisted work visit 2 argv = %q, want fork t-work-v1 at high WITHOUT --ephemeral", pProc.argvs[2])
+		if !slices.Contains(pProc.argvs[2], "t-work-v1") || slices.Contains(pProc.argvs[2], "t-scout") || !slices.Contains(pProc.argvs[2], "model_reasoning_effort=xhigh") || slices.Contains(pProc.argvs[2], "--ephemeral") {
+			t.Fatalf("persisted work visit 2 argv = %q, want fork t-work-v1 at xhigh WITHOUT --ephemeral", pProc.argvs[2])
 		}
 		if !strings.Contains(pProc.stdins[2], "This turn resumes a forked copy of your prior session") {
 			t.Fatalf("persisted work visit 2 stdin missing continuation preamble:\n%s", pProc.stdins[2])
@@ -1337,8 +1338,8 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 		// Work attempt 2 has retryCand="escWork#1" whose stream has no thread_id:
 		// MUST fall back cleanly to a fresh session (and NOT fork stale t-scout-ok!).
 		_, _ = drv.Step(e)
-		if slices.Contains(proc.argvs[2], "fork") || slices.Contains(proc.argvs[2], "t-scout-ok") || !slices.Contains(proc.argvs[2], "model_reasoning_effort=high") {
-			t.Fatalf("work attempt 2 argv = %q, want fresh launch at high effort without stale t-scout-ok", proc.argvs[2])
+		if slices.Contains(proc.argvs[2], "fork") || slices.Contains(proc.argvs[2], "t-scout-ok") || !slices.Contains(proc.argvs[2], "model_reasoning_effort=xhigh") {
+			t.Fatalf("work attempt 2 argv = %q, want fresh launch at xhigh effort without stale t-scout-ok", proc.argvs[2])
 		}
 	})
 }
@@ -1462,12 +1463,12 @@ func TestEscalationOptOutsSQLiteFoldcheckAndReplay(t *testing.T) {
 	}
 
 	// 4. Run --escalate-retries=false with explicit .Escalate(...) ladders (both effort-only and tier+effort):
-	// bypasses the explicit ladder completely and retains declared TierStrong ("gpt-6.2-astra", "high") on both attempts!
+	// bypasses the explicit ladder completely and retains declared TierStrong ("gpt-6.2-sol", "high") on both attempts!
 	aRunNoExplicitEffort := runOptCase(t, "run-no-explicit-effort", func(p wf.RetryPolicy[escWork]) wf.RetryPolicy[escWork] {
 		return p.Escalate(wf.EscalationStep{Effort: "low"}, wf.EscalationStep{Effort: "xhigh"})
 	}, true, false)
-	if !slices.Contains(aRunNoExplicitEffort[0], "gpt-6.2-astra") || !slices.Contains(aRunNoExplicitEffort[0], "model_reasoning_effort=high") ||
-		!slices.Contains(aRunNoExplicitEffort[1], "gpt-6.2-astra") || !slices.Contains(aRunNoExplicitEffort[1], "model_reasoning_effort=high") {
+	if !slices.Contains(aRunNoExplicitEffort[0], "gpt-6.2-sol") || !slices.Contains(aRunNoExplicitEffort[0], "model_reasoning_effort=high") ||
+		!slices.Contains(aRunNoExplicitEffort[1], "gpt-6.2-sol") || !slices.Contains(aRunNoExplicitEffort[1], "model_reasoning_effort=high") {
 		t.Fatalf("NoEscalateRetries=true must bypass explicit effort ladder and keep declared TierStrong=high:\n0=%q\n1=%q", aRunNoExplicitEffort[0], aRunNoExplicitEffort[1])
 	}
 
@@ -1477,9 +1478,9 @@ func TestEscalationOptOutsSQLiteFoldcheckAndReplay(t *testing.T) {
 			wf.EscalationStep{Tier: wf.TierStandard, Effort: "medium"},
 		)
 	}, true, false)
-	if !slices.Contains(aRunNoExplicitTier[0], "gpt-6.2-astra") || !slices.Contains(aRunNoExplicitTier[0], "model_reasoning_effort=high") ||
-		!slices.Contains(aRunNoExplicitTier[1], "gpt-6.2-astra") || !slices.Contains(aRunNoExplicitTier[1], "model_reasoning_effort=high") {
-		t.Fatalf("NoEscalateRetries=true must bypass explicit tier+effort ladder and keep declared TierStrong=(gpt-6.2-astra, high):\n0=%q\n1=%q", aRunNoExplicitTier[0], aRunNoExplicitTier[1])
+	if !slices.Contains(aRunNoExplicitTier[0], "gpt-6.2-sol") || !slices.Contains(aRunNoExplicitTier[0], "model_reasoning_effort=high") ||
+		!slices.Contains(aRunNoExplicitTier[1], "gpt-6.2-sol") || !slices.Contains(aRunNoExplicitTier[1], "model_reasoning_effort=high") {
+		t.Fatalf("NoEscalateRetries=true must bypass explicit tier+effort ladder and keep declared TierStrong=(gpt-6.2-sol, high):\n0=%q\n1=%q", aRunNoExplicitTier[0], aRunNoExplicitTier[1])
 	}
 
 	// 5. Run --fork-retries=false with .StartEffort("low"): escalates low -> medium, fresh launch on retry!

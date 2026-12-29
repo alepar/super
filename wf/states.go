@@ -21,6 +21,7 @@ func (b base) renderHead(n *node) string     { return n.name + " " + b.name }
 func (b base) hashInto(n *node, w io.Writer) { io.WriteString(w, b.name) }
 func (b base) terminal() bool                { return false }
 func (b base) childDefs() []*Def             { return nil }
+func (b base) dynamicChildDispatch() bool    { return false }
 func (b base) childFailureEdges(*Def, string) ([]*edgeData, bool, bool) {
 	return nil, false, false
 }

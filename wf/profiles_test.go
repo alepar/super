@@ -871,6 +871,9 @@ func triHarnessTestMain() int {
 	case name == "codex" && joined == "login status":
 		fmt.Fprintln(os.Stderr, "Logged in using ChatGPT")
 		return 0
+	case name == "codex" && joined == "debug models":
+		fmt.Println(`{"models":[{"slug":"gpt-5.4","visibility":"list"}]}`)
+		return 0
 	case name == "codex" && (joined == "exec fork --help" || joined == "exec resume --help"):
 		fmt.Println("Usage: codex exec [fork|resume]")
 		return 0
@@ -979,11 +982,6 @@ func TestTriHarnessProfileDrivenHeadlessRun(t *testing.T) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-	}
-
-	// Write Codex models_cache.json so early live model discovery validates gpt-5.4.
-	if err := os.WriteFile(filepath.Join(codexHome, "models_cache.json"), []byte(`{"models":[{"slug":"gpt-5.4"}]}`), 0o600); err != nil {
-		t.Fatal(err)
 	}
 
 	// Write scoped MCP config for @critique.

@@ -81,6 +81,8 @@ that tree holds every declared asset; pass `--assets` to pick one.
     `Model` clears inherited/template `Tier` and tier-default effort while still honoring
     `--model-map`, and `Effort` overrides template effort and attempt-1 `StartEffort` while
     remaining eligible to escalate upward on verifier-driven retries).
+    Runtime `Tier` and `Family` choices use the segment's recorded defaults
+    for catalog-backed harnesses, including nodes added during expansion.
   - `SpawnGraph.Join` supports `AllSettled()` and `AllOK()`. Read the joined
     `wf.GraphResult` (`Completed`, `Failed`, `Dropped`, `SourceError`, `ByID`) in a
     downstream `Compute` via `wf.GraphJoined(c, g)` and decode typed node outputs with

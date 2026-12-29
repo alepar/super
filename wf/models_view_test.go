@@ -145,7 +145,7 @@ func TestInspectModelsAndRenderModelsHelp(t *testing.T) {
 	wantHarnesses := map[string]string{
 		"agy":    "agy models",
 		"claude": "opus, sonnet, haiku, opusplan, default",
-		"codex":  "models_cache.json",
+		"codex":  "codex debug models",
 		"pi":     "pi --list-models",
 	}
 	foundHarnesses := map[string]string{}
@@ -172,7 +172,7 @@ func TestInspectModelsAndRenderModelsHelp(t *testing.T) {
 		"mvRoastJudge=high",
 		"Model discovery by harness:",
 		"agy models",
-		"models_cache.json",
+		"codex debug models",
 		"opus, sonnet, haiku, opusplan, default",
 		"pi --list-models",
 	} {

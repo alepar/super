@@ -27,7 +27,7 @@ func tieredFan(name string, par int, tier wf.Tier, items ...int) *wf.Def {
 // boundaryEngine is an engine on h's journal whose resume, rewind or fork
 // journals modelMap on the boundary it opens.
 func boundaryEngine(h *harness, d *wf.Def, modelMap map[string]string) *wf.Engine {
-	return wf.NewEngine(h.j, h.reg, wf.EngineOptions{Defs: []*wf.Def{d}, Clock: func() time.Time { return h.now }, BoundaryModelMap: modelMap}).(*wf.Engine)
+	return wf.NewEngine(h.j, h.reg, wf.EngineOptions{Defs: []*wf.Def{d}, Clock: func() time.Time { return h.now }, BoundaryModelMap: modelMap, SkipModelDiscovery: true}).(*wf.Engine)
 }
 
 // handedModels are the models the run's handed_out records journaled, by unit.
@@ -57,8 +57,8 @@ func TestAllPinsEveryTierAcrossARun(t *testing.T) {
 	e := h.e.(*wf.Engine)
 	for i := 0; i < 3; i++ {
 		u := runUnit(t, e, run, "codex", "c-coord")
-		if u.Dispatch.Model != "gpt-6.1-terra" || u.Dispatch.Effort != "xhigh" {
-			t.Fatalf("unit %s spawns %q at %q, want gpt-6.1-terra at the top tier's xhigh", u.Name, u.Dispatch.Model, u.Dispatch.Effort)
+		if u.Dispatch.Model != "gpt-6.1-terra" || u.Dispatch.Effort != "high" {
+			t.Fatalf("unit %s spawns %q at %q, want gpt-6.1-terra at the top tier's high", u.Name, u.Dispatch.Model, u.Dispatch.Effort)
 		}
 	}
 	end, err := e.HandOutAs(run, 1, wf.Coordinator{Harness: "codex", Session: "c-coord"})
@@ -88,8 +88,8 @@ func TestResumeWithANewMapChangesTheNextHandOut(t *testing.T) {
 		t.Fatalf("hand-out %+v, %v", ins, err)
 	}
 	claimed, offered := agentsOf(ins)[0], agentsOf(ins)[1]
-	if claimed.Dispatch.Model != "gpt-6.2-astra" || offered.Dispatch.Model != "gpt-6.2-astra" {
-		t.Fatalf("first segment spawns %q, %q; want the codex table's gpt-6.2-astra", claimed.Dispatch.Model, offered.Dispatch.Model)
+	if claimed.Dispatch.Model != "gpt-6.2-sol" || offered.Dispatch.Model != "gpt-6.2-sol" {
+		t.Fatalf("first segment spawns %q, %q; want the codex table's gpt-6.2-sol", claimed.Dispatch.Model, offered.Dispatch.Model)
 	}
 	if _, err := e.PromptFetchAs(run, claimed.Name, claimToken(t, claimed), segChild("codex", "c1", "kid-a")); err != nil {
 		t.Fatal(err)
@@ -115,11 +115,11 @@ func TestResumeWithANewMapChangesTheNextHandOut(t *testing.T) {
 		t.Fatalf("the next new unit = %+v, %v; want it on gpt-6.1-terra", third, err)
 	}
 	hm := handedModels(t, h, run)
-	if got := hm[claimed.Name]; len(got) != 1 || got[0] != "gpt-6.2-astra" {
-		t.Fatalf("claimed unit's recorded models = %v, want only gpt-6.2-astra", got)
+	if got := hm[claimed.Name]; len(got) != 1 || got[0] != "gpt-6.2-sol" {
+		t.Fatalf("claimed unit's recorded models = %v, want only gpt-6.2-sol", got)
 	}
-	if got := hm[offered.Name]; len(got) != 2 || got[0] != "gpt-6.2-astra" || got[1] != "gpt-6.1-terra" {
-		t.Fatalf("re-offered unit's recorded models = %v, want gpt-6.2-astra then gpt-6.1-terra", got)
+	if got := hm[offered.Name]; len(got) != 2 || got[0] != "gpt-6.2-sol" || got[1] != "gpt-6.1-terra" {
+		t.Fatalf("re-offered unit's recorded models = %v, want gpt-6.2-sol then gpt-6.1-terra", got)
 	}
 	var resumed wf.ResumedData
 	if err := json.Unmarshal(h.kind(run, wf.JournalResumed)[0].Data, &resumed); err != nil || resumed.ModelMap["strong"] != "gpt-6.1-terra" {
@@ -129,14 +129,14 @@ func TestResumeWithANewMapChangesTheNextHandOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(st.Segments) != 2 || st.Segments[0].Models["strong"] != "gpt-6.2-astra" || st.Segments[1].Models["strong"] != "gpt-6.1-terra" || st.Segments[1].ModelsFrom != wf.ModelsFromMap {
+	if len(st.Segments) != 2 || st.Segments[0].Models["strong"] != "gpt-6.2-sol" || st.Segments[1].Models["strong"] != "gpt-6.1-terra" || st.Segments[1].ModelsFrom != wf.ModelsFromMap {
 		t.Fatalf("segments = %+v", st.Segments)
 	}
 	if st.Models == nil || st.Models.Models["strong"] != "gpt-6.1-terra" {
 		t.Fatalf("status models = %+v", st.Models)
 	}
 	view := wf.RenderStatus(st)
-	for _, want := range []string{"models: strong=gpt-6.1-terra (--model-map strong=gpt-6.1-terra)", "codex 1-", "strong=gpt-6.2-astra", "resume, strong=gpt-6.1-terra"} {
+	for _, want := range []string{"models: strong=gpt-6.1-terra (--model-map strong=gpt-6.1-terra)", "codex 1-", "strong=gpt-6.2-sol", "resume, strong=gpt-6.1-terra"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("status lacks %q:\n%s", want, view)
 		}
@@ -330,7 +330,7 @@ func TestReplayFollowsRecordedSegmentModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := runUnit(t, e, run, "codex", "c2")
-	if first.Dispatch.Model != "gpt-6.2-astra" || second.Dispatch.Model != "gpt-6.1-terra" {
+	if first.Dispatch.Model != "gpt-6.2-sol" || second.Dispatch.Model != "gpt-6.1-terra" {
 		t.Fatalf("recorded spawns %q then %q", first.Dispatch.Model, second.Dispatch.Model)
 	}
 	recs := h.records(run)
@@ -369,7 +369,7 @@ func TestReplayFollowsRecordedSegmentModels(t *testing.T) {
 		return rep, got
 	}
 	before, base := replay(recs)
-	if len(base.issued) != 2 || !strings.Contains(base.issued[0], `"strong":"gpt-6.2-astra"`) || !strings.Contains(base.issued[1], `"strong":"gpt-6.1-terra"`) {
+	if len(base.issued) != 2 || !strings.Contains(base.issued[0], `"strong":"gpt-6.2-sol"`) || !strings.Contains(base.issued[1], `"strong":"gpt-6.1-terra"`) {
 		t.Fatalf("replayed issues do not follow the recorded segments: %q", base.issued)
 	}
 	if len(base.fetched) != 2 {
@@ -572,7 +572,7 @@ func TestAFirstCheckpointForkKeepsItsHistorysHarnessAndModels(t *testing.T) {
 	}
 	d := tieredFan("snap-models", 1, wf.TierStrong, 1, 2)
 	e := wf.NewEngine(wf.FileJournal(state), reg, wf.EngineOptions{Defs: []*wf.Def{d}, Workspace: ws, StateRoot: state, Snapshots: true, RunID: "src",
-		Harness: "codex", ModelMap: map[string]string{"all": "chosen"},
+		Harness: "codex", ModelMap: map[string]string{"all": "chosen"}, SkipModelDiscovery: true,
 		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) }}).(*wf.Engine)
 	run, err := e.Run(d, nil, nil)
 	if err != nil {
@@ -801,8 +801,8 @@ func TestReplayHandsOutAsTheClaimedHandOutDid(t *testing.T) {
 	}
 	issued := replayedOf(t, h.records(run), d, wf.JournalInstructionIssued)
 	var is wf.InstructionIssuedData
-	if len(issued) != 1 || json.Unmarshal(issued[0].Data, &is) != nil || is.Dispatch.Model != "gpt-6.2-astra" {
-		t.Fatalf("replayed issue dispatch = %+v, want the issue's gpt-6.2-astra", is.Dispatch)
+	if len(issued) != 1 || json.Unmarshal(issued[0].Data, &is) != nil || is.Dispatch.Model != "gpt-6.2-sol" {
+		t.Fatalf("replayed issue dispatch = %+v, want the issue's gpt-6.2-sol", is.Dispatch)
 	}
 }
 
@@ -811,7 +811,7 @@ func TestReplayHandsOutAsTheClaimedHandOutDid(t *testing.T) {
 // replays its hand-out with the issued dispatch, not an empty one.
 func TestReplayOfALegacyHandOutKeepsTheIssuedDispatch(t *testing.T) {
 	d := tieredFan("replay-legacy", 1, wf.TierStrong, 1)
-	h := newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: "codex"})
+	h := newHarnessOpts(t, d, nil, wf.EngineOptions{Harness: "codex", ModelMap: map[string]string{"strong": "gpt-6.2-astra"}})
 	run := h.run(d, nil)
 	runUnit(t, h.e.(*wf.Engine), run, "codex", "c1")
 	legacy := slices.Clone(h.records(run))

@@ -53,7 +53,7 @@ func InspectModels(def *Def) DefModels {
 		tierSet[t][state] = true
 	}
 
-	walkDefAgentStates(def, func(statePath string, n *node, k *agentKind, effLabels []string) {
+	walkDefAgentStates(def, func(statePath string, n *node, k *agentKind, effLabels []string, _ bool) {
 		h := hintsOf(k.dispatch)
 		addTier(h.Tier, n.name)
 		if k.retry != nil {

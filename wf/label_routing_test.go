@@ -132,8 +132,8 @@ func TestLabelRoutingMultiLabelPrecedenceAndComposition(t *testing.T) {
 			t.Fatalf("stepA HandOutAs = %+v, %v", insA, err)
 		}
 		uA := agentsOf(insA)[0]
-		if uA.Dispatch.Model != "inherit" || uA.Dispatch.Effort != "low" {
-			t.Fatalf("stepA Dispatch = %+v, want model=inherit effort=low", uA.Dispatch)
+		if uA.Dispatch.Model != "Gemini Carbon (Low)" || uA.Dispatch.Effort != "low" {
+			t.Fatalf("stepA Dispatch = %+v, want Gemini Carbon (Low) at low", uA.Dispatch)
 		}
 		if _, err := e.PromptFetchAs(run, uA.Name, claimToken(t, uA), segChild("agy", "agy-1", "kid-a")); err != nil {
 			t.Fatal(err)
@@ -147,8 +147,8 @@ func TestLabelRoutingMultiLabelPrecedenceAndComposition(t *testing.T) {
 			t.Fatalf("stepB HandOutAs = %+v, %v", insB, err)
 		}
 		uB := agentsOf(insB)[0]
-		if uB.Dispatch.Model != "Gemini Carbon (High)" || uB.Dispatch.Effort != "low" {
-			t.Fatalf("stepB Dispatch = %+v, want model=%q effort=low", uB.Dispatch, "Gemini Carbon (High)")
+		if uB.Dispatch.Model != "Gemini Carbon (Low)" || uB.Dispatch.Effort != "low" {
+			t.Fatalf("stepB Dispatch = %+v, want Gemini Carbon (Low) at low", uB.Dispatch)
 		}
 	})
 }
@@ -166,7 +166,7 @@ func TestLabelRoutingCrossHarnessModelBarrier(t *testing.T) {
 			name:        "later_unqualified_label_does_not_leak_across_harness_switch",
 			spec:        "@research.harness=codex,@design=opus",
 			wantHarness: "codex",
-			wantModel:   "gpt-6.2-astra",
+			wantModel:   "gpt-6.2-sol",
 		},
 		{
 			name:        "same_label_model_before_harness",
@@ -274,8 +274,8 @@ func TestLabelRoutingStaticOnFamilyPrimaryHarnessGuard(t *testing.T) {
 		t.Fatalf("peer HandOutAs = %+v, %v", ins2, err)
 	}
 	u2 := agentsOf(ins2)[0]
-	if gotH := lastHandOutHarness(t, h.records(run)); gotH != "codex" || u2.Dispatch.Model != "gpt-6.2-astra" {
-		t.Fatalf("peer unit = harness %q model %q, want codex model gpt-6.2-astra", gotH, u2.Dispatch.Model)
+	if gotH := lastHandOutHarness(t, h.records(run)); gotH != "codex" || u2.Dispatch.Model != "gpt-6.2-sol" {
+		t.Fatalf("peer unit = harness %q model %q, want codex model gpt-6.2-sol", gotH, u2.Dispatch.Model)
 	}
 }
 
@@ -991,8 +991,8 @@ TCLASS=OTHER
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(pf2.Prompt, "CLASS=`standard`") || !strings.Contains(pf2.Prompt, "FAMILY=GPT") {
-			t.Fatalf("step 2 prompt missing gpt/standard classification:\n%s", pf2.Prompt)
+		if !strings.Contains(pf2.Prompt, "CLASS=`frontier`") || !strings.Contains(pf2.Prompt, "FAMILY=GPT") || !strings.Contains(pf2.Prompt, "TCLASS=STRONG") {
+			t.Fatalf("step 2 prompt missing GPT Strong classification:\n%s", pf2.Prompt)
 		}
 	})
 
@@ -1061,7 +1061,7 @@ TCLASS=OTHER
 		if filepath.Base(proc.argvs[1][0]) != "codex" || argAfter(proc.argvs[1], "-m") != "gpt-6.2-sol" {
 			t.Fatalf("step 2 argv = %q, want codex -m gpt-6.2-sol", proc.argvs[1])
 		}
-		if !strings.Contains(proc.stdins[1], "CLASS=`standard`") || !strings.Contains(proc.stdins[1], "FAMILY=GPT") {
+		if !strings.Contains(proc.stdins[1], "CLASS=`frontier`") || !strings.Contains(proc.stdins[1], "FAMILY=GPT") || !strings.Contains(proc.stdins[1], "TCLASS=STRONG") {
 			t.Fatalf("step 2 stdin:\n%s", proc.stdins[1])
 		}
 	})
@@ -1236,24 +1236,24 @@ func TestEarlyModelDiscoveryRefusalAndHint(t *testing.T) {
 		}
 	})
 
-	t.Run("codex_models_cache_validates_early_at_run_resume_rewind_and_fanout", func(t *testing.T) {
+	t.Run("codex_public_catalog_validates_early_at_run_resume_rewind_and_fanout", func(t *testing.T) {
 		codexHome := t.TempDir()
-		const cacheJSON = `{"models":[{"slug":"gpt-5.3-codex"},{"slug":"gpt-5.4-mini"}]}`
+		const cacheJSON = `{"models":[{"slug":"gpt-5.9-bogus"}]}`
 		if err := os.WriteFile(filepath.Join(codexHome, "models_cache.json"), []byte(cacheJSON), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		useCodexCatalog(t, `{"models":[{"slug":"gpt-5.3-codex","visibility":"hide"},{"slug":"gpt-5.4-mini","visibility":"list"}]}`)
 		t.Setenv("CODEX_HOME", codexHome)
-		hn.ResetModelDiscoveryCache()
 
 		state, ws := filepath.Join(t.TempDir(), "state"), t.TempDir()
 
-		// Supported slug from models_cache.json succeeds.
+		// Exact legacy slug from the public catalog succeeds.
 		if code, _, er := singleCLI(def, "run", "--state-dir", state, "--workspace", ws, "--run-id", "r-cx-ok",
 			"--harness", "codex", "--model-map", "strong=gpt-5.3-codex"); code != 0 {
 			t.Fatalf("supported codex slug failed (%d): %s", code, er)
 		}
 
-		// Unsupported slug fails immediately at `run` with exit 2, preview, and jq fix hint.
+		// Unsupported slug fails immediately at `run` with exit 2, preview, and catalog fix hint.
 		code, _, er := singleCLI(def, "run", "--state-dir", state, "--workspace", ws, "--run-id", "r-cx-bad",
 			"--harness", "codex", "--model-map", "strong=gpt-5.9-bogus")
 		if code != 2 {
@@ -1262,7 +1262,7 @@ func TestEarlyModelDiscoveryRefusalAndHint(t *testing.T) {
 		for _, want := range []string{
 			"refused:",
 			`model "gpt-5.9-bogus" is not in codex's supported models (gpt-5.3-codex, gpt-5.4-mini)`,
-			"fix: run jq -r '.models[].slug'",
+			"fix: run codex debug models",
 		} {
 			if !strings.Contains(er, want) {
 				t.Errorf("codex run refusal stderr missing %q:\n%s", want, er)
@@ -1280,20 +1280,20 @@ func TestEarlyModelDiscoveryRefusalAndHint(t *testing.T) {
 		for _, badSpec := range []string{"codex.strong=gpt-5.9-bogus", "@research.harness=codex,@research=gpt-5.9-bogus"} {
 			code, _, er := singleCLI(def, "wf", "resume", "--state-dir", bState, "--operator", "op", "--reason", "r",
 				"--model-map", badSpec)
-			if code != 2 || !strings.Contains(er, "refused:") || !strings.Contains(er, "gpt-5.9-bogus") || !strings.Contains(er, "fix: run jq -r '.models[].slug'") {
+			if code != 2 || !strings.Contains(er, "refused:") || !strings.Contains(er, "gpt-5.9-bogus") || !strings.Contains(er, "fix: run codex debug models") {
 				t.Fatalf("resume(%s) = (%d, %q), want exit 2 discovery refusal", badSpec, code, er)
 			}
 
 			multiCfg := wf.MainConfig{Defs: []wf.Registration{{Def: def}}}
 			code, _, er = cliCall(multiCfg, "dev", "rewind", "r-bnd", "--to", "died", "--state-dir", bState,
 				"--model-map", badSpec)
-			if code != 2 || !strings.Contains(er, "refused:") || !strings.Contains(er, "gpt-5.9-bogus") || !strings.Contains(er, "fix: run jq -r '.models[].slug'") {
+			if code != 2 || !strings.Contains(er, "refused:") || !strings.Contains(er, "gpt-5.9-bogus") || !strings.Contains(er, "fix: run codex debug models") {
 				t.Fatalf("rewind(%s) = (%d, %q), want exit 2 discovery refusal", badSpec, code, er)
 			}
 
 			code, _, er = cliCall(multiCfg, "dev", "fanout", "r-bnd", "--state-dir", bState,
 				"--out", t.TempDir(), "--coordinator-cmd", `["true"]`, "--model-map", badSpec)
-			if code != 2 || !strings.Contains(er, "refused:") || !strings.Contains(er, "gpt-5.9-bogus") || !strings.Contains(er, "fix: run jq -r '.models[].slug'") {
+			if code != 2 || !strings.Contains(er, "refused:") || !strings.Contains(er, "gpt-5.9-bogus") || !strings.Contains(er, "fix: run codex debug models") {
 				t.Fatalf("fanout(%s) = (%d, %q), want exit 2 discovery refusal", badSpec, code, er)
 			}
 		}

@@ -80,15 +80,15 @@ func flattenLabelRules(sets ...[]LabelRule) []LabelRule {
 
 // walkDefAgentStates visits every reachable agent state in def (descending into
 // Sub, Map, and SpawnGraph child definitions via stepKind.childDefs), computing
-// each state's relative path and static effective label set matching
-// runState.effectiveLabels.
-func walkDefAgentStates(def *Def, visit func(statePath string, n *node, k *agentKind, effectiveLabels []string)) {
+// each state's relative path, static effective label set matching
+// runState.effectiveLabels, and whether an ancestor can override dispatch.
+func walkDefAgentStates(def *Def, visit func(statePath string, n *node, k *agentKind, effectiveLabels []string, dynamic bool)) {
 	if def == nil {
 		return
 	}
 	onPath := map[*Def]bool{}
-	var walk func(d *Def, prefix string, inherited []string)
-	walk = func(d *Def, prefix string, inherited []string) {
+	var walk func(d *Def, prefix string, inherited []string, dynamic bool)
+	walk = func(d *Def, prefix string, inherited []string, dynamic bool) {
 		if d == nil || onPath[d] {
 			return
 		}
@@ -106,7 +106,7 @@ func walkDefAgentStates(def *Def, visit func(statePath string, n *node, k *agent
 			}
 			if k, ok := n.kind.(*agentKind); ok {
 				eff := canonicalLabels(append(append([]string(nil), dLabels...), n.labels...))
-				visit(path, n, k, eff)
+				visit(path, n, k, eff, dynamic)
 			}
 			children := n.kind.childDefs()
 			if len(children) > 0 {
@@ -119,19 +119,19 @@ func walkDefAgentStates(def *Def, visit func(statePath string, n *node, k *agent
 					if len(children) > 1 && ch.name != "" {
 						chPrefix = path + "/" + ch.name
 					}
-					walk(ch, chPrefix, chInherited)
+					walk(ch, chPrefix, chInherited, dynamic || n.kind.dynamicChildDispatch())
 				}
 			}
 		}
 	}
-	walk(def, "", nil)
+	walk(def, "", nil, false)
 }
 
 // collectAgentLabels returns the sorted unique labels across all reachable
 // agent states in def.
 func collectAgentLabels(def *Def) []string {
 	var all []string
-	walkDefAgentStates(def, func(_ string, _ *node, _ *agentKind, effectiveLabels []string) {
+	walkDefAgentStates(def, func(_ string, _ *node, _ *agentKind, effectiveLabels []string, _ bool) {
 		all = append(all, effectiveLabels...)
 	})
 	return canonicalLabels(all)
@@ -304,10 +304,11 @@ func checkLabelTargetValues(def *Def, coord string, cfg *HeadlessConfig, rules [
 }
 
 func checkLabelTargetValuesWith(def *Def, coord string, cfg *HeadlessConfig, rules []LabelRule, opts modelCheckOpts) error {
-	opts.cfg = cfg
 	if len(rules) == 0 {
 		return nil
 	}
+	opts = opts.withTierCatalogs()
+	opts.cfg = cfg
 	normCoord := normalizeHarness(coord)
 	all := headlessAll(cfg)
 	if normCoord == "" && all == "" {
@@ -362,7 +363,7 @@ func checkLabelTargetValuesWith(def *Def, coord string, cfg *HeadlessConfig, rul
 	labelReachesPrimary := map[string]bool{}
 	var firstErr error
 	if def != nil {
-		walkDefAgentStates(def, func(_ string, _ *node, k *agentKind, effLabels []string) {
+		walkDefAgentStates(def, func(_ string, _ *node, k *agentKind, effLabels []string, _ bool) {
 			if firstErr != nil {
 				return
 			}
