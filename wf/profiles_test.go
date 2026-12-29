@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alepar/super/form"
 	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
 )
@@ -1008,7 +1010,8 @@ func TestTriHarnessProfileDrivenHeadlessRun(t *testing.T) {
 	hn.ResetCodexAppServerProbeCache()
 
 	// Write user profiles.toml configuring the 3-harness run.
-	writeProfileTOML(t, filepath.Join(xdgDir, "super", "profiles.toml"), fmt.Sprintf(`
+	profilePath := filepath.Join(xdgDir, "super", "profiles.toml")
+	writeProfileTOML(t, profilePath, fmt.Sprintf(`
 default = "tri-harness"
 
 [profiles.tri-harness]
@@ -1032,6 +1035,10 @@ harness = "codex"
 sandbox = "off"
 subscription_only = true
 family_homes = { claude = %q, codex = %q }
+env_set = { WF_TEST_BASE_ONLY = "base", WF_TEST_WORKFLOW_LAYER = "base", HERDR_THREADS_CHILD = "profile" }
+
+[profiles.tri-harness.workflows.tri-feature.headless]
+env_set = { WF_TEST_WORKFLOW_LAYER = "workflow" }
 
 [profiles.tri-harness.headless.roles.code]
 mcp = "none"
@@ -1053,8 +1060,21 @@ sandbox = "read-only"
 		"HOME":              root,
 	}
 
-	// 1. Start the run with zero --model-map, --param, or --headless CLI flags — all come from profiles.toml!
-	runCode, runOut, runErr := runProfileCLI(cfg, env, "run", "tri-feature", "--workspace", ws, "--state-dir", state)
+	t.Setenv("HERDR_PANE_ID", "fixture-pane")
+	t.Setenv("HERDR_THREADS_CHILD", "ambient")
+	t.Setenv("HERDR_THREADS_CHILD_LABEL", "coordinator-label")
+	t.Setenv("HERDR_THREADS_CONTINUITY_KEY", "fixture-key")
+	t.Setenv("WF_TEST_EMPTY", "ambient")
+
+	// The profile selects all three harnesses. Use the wrapper's placement
+	// flags to override the profile and retain the pane locator.
+	runCode, runOut, runErr := runProfileCLI(cfg, env, "run", "tri-feature", "--workspace", ws, "--state-dir", state,
+		"--child-env-drop", "HERDR_THREADS_CONTINUITY_KEY",
+		"--child-env-drop", "HERDR_THREADS_CHILD_LABEL",
+		"--child-env-set", "HERDR_THREADS_CHILD=1",
+		"--child-env-set", "WF_TEST_EMPTY=",
+		"--child-env-set", "WF_TEST_LITERAL=x=y",
+		"--child-handle-env", "HERDR_THREADS_CHILD_LABEL")
 	if runCode != 0 {
 		t.Fatalf("run tri-feature failed (%d):\n%s", runCode, runErr)
 	}
@@ -1062,6 +1082,15 @@ sandbox = "read-only"
 		t.Errorf("expected profile note on stderr, got:\n%s", runErr)
 	}
 	runID := strings.TrimSpace(runOut)
+
+	// Resume and drive using just the stored configuration.
+	if err := os.Remove(profilePath); err != nil {
+		t.Fatal(err)
+	}
+	resumeCode, resumeOut, resumeErr := runProfileCLI(cfg, env, "run", "tri-feature", "--workspace", ws, "--state-dir", state, "--run-id", runID, "--param", "goal=ship-profiles")
+	if resumeCode != 0 || strings.TrimSpace(resumeOut) != runID {
+		t.Fatalf("reopen tri-feature failed (%d): %s\n%s", resumeCode, resumeOut, resumeErr)
+	}
 
 	// 2. Drive the 5-stage 3-harness run to completion via `drive`.
 	driveCode, driveOut, driveErr := runProfileCLI(cfg, env, "drive", runID, "--workspace", ws, "--state-dir", state, "--poll", "50ms")
@@ -1082,6 +1111,11 @@ sandbox = "read-only"
 		argv    string
 	}
 	var launches []unitLaunch
+	wantExplicit := map[string]string{
+		"WF_TEST_BASE_ONLY": "base", "WF_TEST_WORKFLOW_LAYER": "workflow",
+		"HERDR_THREADS_CHILD": "1", "WF_TEST_EMPTY": "", "WF_TEST_LITERAL": "x=y",
+	}
+	handles := map[string]bool{}
 	var degraded []wf.DegradedData
 
 	for _, line := range strings.Split(strings.TrimSpace(jText), "\n") {
@@ -1097,6 +1131,14 @@ sandbox = "read-only"
 			t.Fatalf("unmarshal journal line: %v", err)
 		}
 		switch rec.KindName {
+		case "run_started":
+			var started wf.RunStartedData
+			if err := json.Unmarshal(rec.Data, &started); err != nil {
+				t.Fatal(err)
+			}
+			if started.Headless == nil || !maps.Equal(started.Headless.EnvSet, wantExplicit) {
+				t.Fatalf("stored headless settings = %+v, want env_set %v", started.Headless, wantExplicit)
+			}
 		case "harness_checked":
 			var hc wf.HarnessCheckedData
 			if err := json.Unmarshal(rec.Data, &hc); err != nil {
@@ -1111,6 +1153,7 @@ sandbox = "read-only"
 			if err := json.Unmarshal(rec.Data, &hs); err != nil {
 				t.Fatal(err)
 			}
+			handles[hs.Handle] = true
 			if hs.Pid == 0 {
 				continue // skip pre-launch single-shot reservation record
 			}
@@ -1181,6 +1224,52 @@ sandbox = "read-only"
 	}
 	if !sawAgyNoMCP {
 		t.Errorf("expected agy no-mcp DegradedHarnessCapability on @code, got: %+v", degraded)
+	}
+
+	// Each actual launch received the stored overrides and its own minted label.
+	entries, err := os.ReadDir(recDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	handlePattern := regexp.MustCompile(`^wf-[0-9a-f]{16}$`)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(recDir, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var launch triChildLaunchRecord
+		if err := json.Unmarshal(data, &launch); err != nil {
+			t.Fatal(err)
+		}
+		launchEnv := map[string]string{}
+		for _, entry := range launch.Env {
+			if key, value, ok := form.ParseParamKV(entry); ok {
+				launchEnv[key] = value
+			}
+		}
+		label := launchEnv["HERDR_THREADS_CHILD_LABEL"]
+		if label == "" {
+			continue // resource discovery can also start the fixture
+		}
+		if !handlePattern.MatchString(label) || !handles[label] || seen[label] {
+			t.Fatalf("unexpected %s launch label %q, recorded handles %v", launch.Harness, label, handles)
+		}
+		seen[label] = true
+		for name, value := range wantExplicit {
+			if got, ok := launchEnv[name]; !ok || got != value {
+				t.Errorf("%s launch %s missing stored setting %s", launch.Harness, label, name)
+			}
+		}
+		if _, leaked := launchEnv["HERDR_THREADS_CONTINUITY_KEY"]; launchEnv["HERDR_PANE_ID"] != "fixture-pane" || leaked {
+			t.Errorf("%s launch %s has incorrect Herdr locator or continuity key", launch.Harness, label)
+		}
+	}
+	if len(seen) != len(launches) {
+		t.Errorf("observed %d labeled launches, want %d", len(seen), len(launches))
 	}
 
 	// 4. Verify `usage --json` aggregates tokens across all 3 harnesses.

@@ -725,7 +725,7 @@ func (e *Engine) DoneEscalated(run RunID, name string, s Submission, escalated [
 				return err
 			}
 			c.signalHeadlessSettled(u)
-			if c.e.opts.deferPostSubmit {
+			if c.e.opts.deferChildContinuation {
 				return nil
 			}
 			return c.drainCleanups()
@@ -835,8 +835,8 @@ func (e *Engine) refuseMissingOutput(run RunID, name, path string, escalated []D
 			if res, err = c.refuse(in, in.node(), reasons, missingOutputFP); err != nil {
 				return err
 			}
-			if c.e.opts.deferPostSubmit {
-				c.advanceSubmitted(in)
+			if c.e.opts.deferChildContinuation {
+				c.driveAfterDecision(in)
 				return nil
 			}
 			return c.drive()
@@ -909,6 +909,9 @@ func (e *Engine) FailedEscalated(run RunID, name, reason string, class FailureCl
 				UnitUsage: c.captureUnitUsage(in, u, 0, captureRetired),
 			}); err != nil {
 				return err
+			}
+			if c.e.opts.deferChildContinuation {
+				return nil
 			}
 			return c.drainCleanups()
 		}

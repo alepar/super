@@ -142,15 +142,19 @@ func TestFanoutProcessStripsSourceRoutingEnvironment(t *testing.T) {
 	t.Setenv("BEADS_DIR", "source/.beads")
 	t.Setenv("DOLT_ROOT_PATH", "source")
 	t.Setenv("HERDR_PANE_ID", "parent-seat")
+	t.Setenv("HC_TERMINAL_ID", "parent-terminal")
+	t.Setenv("HERDR_THREADS_CHILD", "1")
+	t.Setenv("HERDR_THREADS_CHILD_LABEL", "parent-label")
+	t.Setenv("HERDR_THREADS_CONTINUITY_KEY", "parent-key")
 	t.Setenv("CODEX_THREAD_ID", "parent-session")
 	t.Setenv("CODEX_HOME", "profile")
-	job.Command = []string{"sh", "-c", `printf '%s/%s/%s/%s/%s/%s/%s' "${GIT_DIR-unset}" "${GIT_WORK_TREE-unset}" "${BEADS_DIR-unset}" "${DOLT_ROOT_PATH-unset}" "${HERDR_PANE_ID-unset}" "${CODEX_THREAD_ID-unset}" "$CODEX_HOME"`}
+	job.Command = []string{"sh", "-c", `printf '%s/%s/%s/%s/%s/%s/%s/%s/%s/%s/%s' "${GIT_DIR-unset}" "${GIT_WORK_TREE-unset}" "${BEADS_DIR-unset}" "${DOLT_ROOT_PATH-unset}" "${HERDR_PANE_ID-unset}" "${HC_TERMINAL_ID-unset}" "${HERDR_THREADS_CHILD-unset}" "${HERDR_THREADS_CHILD_LABEL-unset}" "${HERDR_THREADS_CONTINUITY_KEY-unset}" "${CODEX_THREAD_ID-unset}" "$CODEX_HOME"`}
 	result := runFanoutJob(job, time.Second, startFanoutProcess)
 	if result.Error != "" {
 		t.Fatal(result.Error)
 	}
 	data, err := os.ReadFile(filepath.Join(job.Directory, "coordinator.log"))
-	if err != nil || string(data) != "unset/unset/unset/unset/unset/unset/profile" {
+	if err != nil || string(data) != "unset/unset/unset/unset/unset/unset/unset/unset/unset/unset/profile" {
 		t.Fatalf("environment %s %v", data, err)
 	}
 	if os.Getenv("GIT_DIR") != "source/.git" {

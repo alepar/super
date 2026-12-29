@@ -703,12 +703,24 @@ script on `run --family-bin agy=<wrapper>` or `family_bins.agy` in
 `PATH` or an absolute wrapper/binary path for a child harness while keeping
 built-in stream reading, seed/fork and subscription proof;
 `run --child-env-drop NAME` (a trailing `*` matches a prefix) scrubs more of
-the environment; `run --child-handle-env NAME` starts each child with that
-variable set to a handle of its own, new at every start and shown as
-`Handle` in `status --json`, for a tool that seats or addresses a process
-by a name in its environment (herdr-threads reads `HERDR_THREADS_SEAT_NAME`;
-drop the coordinator's own pane identity with `--child-env-drop` when you
-use it); `run --headless-mcp <default|none|only:/abs|add:/abs>`,
+the environment. Repeatable `run --child-env-set NAME=VALUE` overrides variables
+after scrubbing, including for one-turn bridge seeds. Use distinct keys.
+Engine-owned names and keys that match a drop rule or the configured handle
+variable are refused. Values are saved in the run journal.
+
+`run --child-handle-env NAME` gives each headless child a new `wf-<16hex>`
+handle at every start, visible as `Handle` in `status --json`. The engine
+scrubs the inherited handle variable before writing the new handle, so this
+flag can name a variable also listed in `--child-env-drop`. With Herdr
+pane-child placement, `HERDR_THREADS_CHILD=1` marks the child and
+`HERDR_THREADS_CHILD_LABEL` carries the handle as an advisory label. Run
+`herdr-threads seat sessions` in the coordinator's seat, or pass its seat ID
+as an argument. Match the connected `subagent` row by `label=wf-…` and use its
+`b<tag><8>` binding ID to address that child. For named-seat placement, use
+`HERDR_THREADS_SEAT_NAME` as the handle variable and drop the coordinator's
+pane locator.
+
+`run --headless-mcp <default|none|only:/abs|add:/abs>`,
 `run --headless-skills <default|none|disable:/abs>` (repeatable for `disable:`),
 `run --headless-builtin-tools <tools>`,
 `run --headless-allow-tool <rule>`, `run --headless-disallow-tool <rule>` and
@@ -1269,6 +1281,11 @@ Explicit operator repair is available under
 environments. Normal child verbs require `--claim <token>` from the task text;
 a supplied name must agree with that token. All printed finishing commands
 carry the same claim.
+
+In a named CLI, a worker's `done`, `failed`, or `prompt` refusal that
+spends the attempt records the unit's decision before returning. Pending
+effects, snapshots, and downstream commands run when the coordinator advances
+the run.
 
 The first tokened prompt fetch also records the caller under the journal lock.
 Hermes supplies its own child session, Codex its thread and session, pi its

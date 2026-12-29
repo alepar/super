@@ -607,7 +607,7 @@ func TestSpawnSetsChildTmpDirAndRefusesSymlink(t *testing.T) {
 	}
 }
 
-func TestSupervisedHeadlessChildExecutesHeredocWithStateTmpDir(t *testing.T) {
+func TestSupervisedHeadlessChildEnvAndStateTmpDir(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("real osProcess supervisor liveness reads /proc on linux")
 	}
@@ -627,6 +627,18 @@ if [ "${TMPDIR:-}" != "$want_tmp" ]; then
 	echo "unexpected TMPDIR=${TMPDIR:-}" >&2
 	exit 11
 fi
+if [ "${HERDR_THREADS_CHILD:-}" != 1 ] || [ "${HERDR_PANE_ID:-}" != fixture-pane ]; then
+	echo 'missing explicit child marker or inherited pane locator' >&2
+	exit 13
+fi
+if [ "${HERDR_THREADS_CONTINUITY_KEY+x}${CODEX_THREAD_ID+x}" ]; then
+	echo 'inherited continuity or native harness identity reached the child' >&2
+	exit 14
+fi
+case "${HERDR_THREADS_CHILD_LABEL:-}" in
+	wf-????????????????) ;;
+	*) echo 'missing minted child label' >&2; exit 15 ;;
+esac
 probe="$(mktemp)"
 case "$probe" in
 	"$want_tmp"/*) rm -f "$probe" ;;
@@ -649,6 +661,9 @@ EOF
 		Binary:    exe,
 		Harness:   "claude",
 		Headless: &wf.HeadlessConfig{
+			EnvSet:    map[string]string{"HERDR_THREADS_CHILD": "1"},
+			EnvDrop:   []string{"HERDR_THREADS_CONTINUITY_KEY", "HERDR_THREADS_CHILD_LABEL"},
+			HandleEnv: "HERDR_THREADS_CHILD_LABEL",
 			Cmd: map[string][]string{
 				"codex": {"/bin/sh", scriptFile, filepath.Join(state, "tmp"), markerFile},
 			},
@@ -669,7 +684,15 @@ EOF
 		t.Fatalf("HandOutAs: %v", err)
 	}
 	// Pass an unwritable/nonexistent inherited TMPDIR to verify SpawnWith + supervisor override it cleanly.
-	environ := append(os.Environ(), "TMPDIR=/nonexistent/read-only-tmp")
+	environ := []string{
+		"PATH=/usr/bin:/bin",
+		"TMPDIR=/nonexistent/read-only-tmp",
+		"HERDR_PANE_ID=fixture-pane",
+		"HERDR_THREADS_CHILD=0",
+		"HERDR_THREADS_CHILD_LABEL=stale-label",
+		"HERDR_THREADS_CONTINUITY_KEY=fixture-key",
+		"CODEX_THREAD_ID=fixture-thread",
+	}
 	sr, err := e.SpawnWith(run, ins[0].Claim, co, environ, wf.SpawnOptions{})
 	if err != nil {
 		t.Fatalf("SpawnWith supervised: %v", err)

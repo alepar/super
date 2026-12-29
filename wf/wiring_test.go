@@ -426,6 +426,7 @@ var wiProbes = map[string]wiProbe{
 	"run --family-home":                     {"none", "run family-codex --run-id w1 --family-home codex=/h", "run family-codex --run-id w1"},
 	"run --family-bin":                      {"none", "run family-codex --run-id w1 --family-bin codex=/opt/bin/codex", "run family-codex --run-id w1"},
 	"run --child-env-drop":                  {"none", "run family-codex --run-id w1 --child-env-drop HERDR_*", "run family-codex --run-id w1"},
+	"run --child-env-set":                   {"none", "run family-codex --run-id w1 --child-env-set HERDR_THREADS_CHILD=1", "run family-codex --run-id w1"},
 	"run --child-handle-env":                {"none", "run family-codex --run-id w1 --child-handle-env SEAT_NAME", "run family-codex --run-id w1"},
 	"run --subscription-only":               {"none", "run family-claude --run-id w1 --subscription-only", "run family-claude --run-id w1"},
 	"run --headless":                        {"none", "run family-none --run-id w1 --headless claude", "run family-none --run-id w1"},

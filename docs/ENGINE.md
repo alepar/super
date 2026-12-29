@@ -129,6 +129,14 @@ automatically through `wf.Main` / `wf.MainWith` (`wf.LoadProfileCatalog`,
   profiles for a run, `resume --profile <name>` opts into a profile's
   `model_map` at a segment boundary, and `workflow profiles [--json]` inspects
   the resolved catalog.
+- **Headless child environment:** Set `env_set = { NAME = "value" }` in a
+  profile's headless table or pass repeatable `run --child-env-set NAME=VALUE`.
+  Definition-scoped profiles override the base profile per key and CLI flags
+  override both. The engine journals the resulting values in
+  `HeadlessConfig.EnvSet` and uses them when the run is reopened or driven.
+  Values also reach one-turn bridge seeds. Keys must be distinct on the CLI
+  and cannot name a variable the launch owns, the handle variable, or a
+  variable matched by `env_drop` or `--child-env-drop`.
 - **Test isolation:** Downstream CLI test suites should isolate
   `XDG_CONFIG_HOME` to a temporary directory in `TestMain` (or pass
   `--no-profile` in `wf.CLI` / `wf.CLIWithEnv` invocations) so a developer's
@@ -551,7 +559,9 @@ optional `Registration.RequireGateway`; `cmd/workflow` ships a ready-to-run
   (`wf.ErrIsolatedPaused` when nil), decoding terminal yields via
   `wf.DecodeRunValue`, and populating best-effort `Usage` (`ParentLink`, `Tags`,
   token/cost and MCP metrics) on every exit path (completion, budget stop, pause,
-  cancellation, or driver error).
+  cancellation, or driver error). An isolated run preserves the inherited
+  Herdr child marker `HERDR_THREADS_CHILD` and clears
+  `HERDR_THREADS_CONTINUITY_KEY`.
   When an isolated `Def` dispatches headless agent children (which invoke
   `cfg.Binary` / `os.Executable()` for `prompt`, `done`, or `failed`), that
   `Def` must be registered in the compiled binary's `wf.MainConfig.Defs` at the
@@ -1358,6 +1368,11 @@ Only parent directories are created, and replacement units get fresh paths.
 Programmatic `Submit` and `Done(Submission)` retain their raw submission
 behavior. Exit codes, instruction fields and flags are documented in
 [COORDINATOR.md](../COORDINATOR.md) and the CLI's `--help`.
+
+Named worker CLI `done`, `failed`, and first-fetch prompt refusals settle the
+unit's decision and can take pure transitions. Pending effects, snapshots,
+and downstream commands wait for coordinator advancement. Direct Executor
+calls continue driving after these decisions.
 
 ### Typed prompt templates
 

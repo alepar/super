@@ -173,9 +173,10 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 	a.Dispatch(OnFamily(FamilyNamed("claude")), ModelTier(TierLight), ForkFrom(scout))
 	d.Assets(assets)
 
-	var startedArgvs [][]string
-	proc := &seedOKProcess{onStart: func(argv []string, stdout string) {
+	var startedArgvs, startedEnvs [][]string
+	proc := &seedOKProcess{onStartEnv: func(argv, env []string, stdout string) {
 		startedArgvs = append(startedArgvs, slices.Clone(argv))
+		startedEnvs = append(startedEnvs, slices.Clone(env))
 		if len(startedArgvs) == 1 {
 			_ = os.WriteFile(stdout, []byte(`{"type":"system","subtype":"init","session_id":"scout-s"}`+"\n"+`{"type":"result","subtype":"success","is_error":false}`+"\n"), 0o600)
 			return
@@ -192,7 +193,10 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 	runDir := func(id RunID) string { return filepath.Join(root, "runs", string(id)) }
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	cfg := &HeadlessConfig{
-		Bins: map[string]string{"claude": pinnedBin},
+		Bins:      map[string]string{"claude": pinnedBin},
+		EnvSet:    map[string]string{"HERDR_THREADS_CHILD": "1"},
+		EnvDrop:   []string{"HERDR_THREADS_CONTINUITY_KEY", "HERDR_THREADS_CHILD_LABEL"},
+		HandleEnv: "HERDR_THREADS_CHILD_LABEL",
 		Tools: ToolPolicy{
 			MCP:             MCPPolicy{Mode: MCPModeOnly, Config: "/etc/mcp.json"},
 			AllowedTools:    []string{"WebSearch"},
@@ -209,7 +213,14 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 		t.Fatal(err)
 	}
 	co := Coordinator{Harness: "codex", Session: "s1"}
-	env := []string{"PATH=" + t.TempDir()}
+	env := []string{
+		"PATH=" + t.TempDir(),
+		"HERDR_PANE_ID=fixture-pane",
+		"HERDR_THREADS_CHILD=0",
+		"HERDR_THREADS_CHILD_LABEL=stale-label",
+		"HERDR_THREADS_CONTINUITY_KEY=fixture-key",
+		"CODEX_THREAD_ID=fixture-thread",
+	}
 
 	// Complete scout first so its session is recorded for ForkFrom bridge seeding.
 	scoutIns, err := e.HandOutAs(id, 1, co)
@@ -236,6 +247,20 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 	}
 	if len(startedArgvs) != 2 {
 		t.Fatalf("want 2 launches (scout + bridge), got %d", len(startedArgvs))
+	}
+	seedEnv := startedEnvs[1]
+	for _, want := range []string{"HERDR_THREADS_CHILD=1", "HERDR_PANE_ID=fixture-pane"} {
+		if !slices.Contains(seedEnv, want) {
+			t.Errorf("bridge seed env lacks %s: %v", want, seedEnv)
+		}
+	}
+	for _, drop := range []string{"HERDR_THREADS_CHILD_LABEL", "HERDR_THREADS_CONTINUITY_KEY", "CODEX_THREAD_ID"} {
+		if len(harness.ScrubbedEnv(seedEnv, []string{drop})) != len(seedEnv) {
+			t.Errorf("bridge seed env includes scrubbed variable %s: %v", drop, seedEnv)
+		}
+	}
+	if slices.Contains(seedEnv, "HERDR_THREADS_CHILD=0") {
+		t.Errorf("bridge seed env retains inherited child marker: %v", seedEnv)
 	}
 	seedJoined := strings.Join(startedArgvs[1], " ")
 	for _, want := range []string{pinnedBin, "--resume " + scoutRes.Session + " --fork-session", "--strict-mcp-config", "--mcp-config /etc/mcp.json", "--disallowedTools WebFetch"} {

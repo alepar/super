@@ -122,7 +122,7 @@ func canonicalPathForContainment(p string) (string, error) {
 }
 
 func scrubbedIsolatedEnviron(base []string, extraDrop ...string) []string {
-	drop := append(harness.HeadlessScrub(), MCPGatewayControlVar, MCPGatewayLaunchTokenVar, MCPGatewayReceiptsDirVar, "SUPER_WF_STATE_DIR")
+	drop := append(harness.HeadlessScrub(), MCPGatewayControlVar, MCPGatewayLaunchTokenVar, MCPGatewayReceiptsDirVar, "SUPER_WF_STATE_DIR", "HERDR_THREADS_CONTINUITY_KEY")
 	for _, k := range extraDrop {
 		if k != "" {
 			drop = append(drop, k)

@@ -356,7 +356,7 @@ var Subcommands = []Subcommand{
 	{Name: "version", Flags: []string{"--json"}, Summary: "print this binary's build stamp: engine and workflow source, Go toolchain, journal format (--json: the BuildStamp)", handle: version},
 	{
 		Name:    "run",
-		Flags:   []string{"--param k=v", "--options file", "--profile name", "--profile-file file", "--no-profile", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--escalate-retries", "--fork-retries", "--halt-before STATE[,STATE]", "--halt-before-launch", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--family-bin harness=path", "--child-env-drop NAME[*]", "--child-handle-env NAME", "--headless harness", "--subscription-only", "--headless-mcp policy", "--headless-skills policy", "--headless-allow-tool rule", "--headless-disallow-tool rule", "--headless-min-mcp-tools server=N", "--headless-builtin-tools tools", "--headless-role-mcp role=policy", "--headless-role-skills role=policy", "--headless-role-allow-tool role=rule", "--headless-role-disallow-tool role=rule", "--headless-role-min-mcp-tools role=server=N", "--headless-role-builtin-tools role=tools", "--headless-skip-mcp-check", "--headless-sandbox mode", "--headless-role-sandbox role=mode", "--headless-seed-sandbox mode", "--headless-tmp-dir dir|inherit", "--headless-profile name", "--headless-persist-leaf-forks", "--headless-max-concurrent-forks N", "--headless-fork-shard-size N", "--headless-cmd harness=JSON-argv", "--mcp-gateway mode", "--mcp-gateway-binding json|@file", "--mcp-gateway-redact-binding", "--mcp-gateway-control file", "--mcp-gateway-receipts-dir dir", "--mcp-gateway-tool-timeout d", "--mcp-gateway-startup-timeout d"},
+		Flags:   []string{"--param k=v", "--options file", "--profile name", "--profile-file file", "--no-profile", "--workspace dir", "--state-dir dir", "--assets dir", "--run-id id", "--snapshots", "--paged-prompts", "--escalate-retries", "--fork-retries", "--halt-before STATE[,STATE]", "--halt-before-launch", "--model-map key=model[,key=model]", "--budget turns=N,tokens=N,wall=D", "--delegate gate=value", "--harness h", "--continue run", "--family coord=harness", "--family-home harness=dir", "--family-bin harness=path", "--child-env-drop NAME[*]", "--child-env-set NAME=VALUE", "--child-handle-env NAME", "--headless harness", "--subscription-only", "--headless-mcp policy", "--headless-skills policy", "--headless-allow-tool rule", "--headless-disallow-tool rule", "--headless-min-mcp-tools server=N", "--headless-builtin-tools tools", "--headless-role-mcp role=policy", "--headless-role-skills role=policy", "--headless-role-allow-tool role=rule", "--headless-role-disallow-tool role=rule", "--headless-role-min-mcp-tools role=server=N", "--headless-role-builtin-tools role=tools", "--headless-skip-mcp-check", "--headless-sandbox mode", "--headless-role-sandbox role=mode", "--headless-seed-sandbox mode", "--headless-tmp-dir dir|inherit", "--headless-profile name", "--headless-persist-leaf-forks", "--headless-max-concurrent-forks N", "--headless-fork-shard-size N", "--headless-cmd harness=JSON-argv", "--mcp-gateway mode", "--mcp-gateway-binding json|@file", "--mcp-gateway-redact-binding", "--mcp-gateway-control file", "--mcp-gateway-receipts-dir dir", "--mcp-gateway-tool-timeout d", "--mcp-gateway-startup-timeout d"},
 		Summary: "start or resume a run of <def>; prints the RunID on stdout and the coordinator bootstrap on stderr",
 		handle:  (*cli).drive,
 		subject: "definition name",
@@ -601,6 +601,7 @@ var Subcommands = []Subcommand{
 			}
 			return c.withEngine(row, stateDir, func(x Executor) int {
 				x.(*Engine).opts.operatorChild = c.operatorChild
+				x.(*Engine).opts.deferChildContinuation = c.cfg.named() && !c.operatorChild
 				if err := x.(*Engine).prepareChild(run, "prompt", f); err != nil {
 					return c.fromError(row.Name, err)
 				}
@@ -659,7 +660,7 @@ var Subcommands = []Subcommand{
 			}
 			return c.withEngine(row, stateDir, func(x Executor) int {
 				x.(*Engine).opts.operatorChild = c.operatorChild
-				x.(*Engine).opts.deferPostSubmit = c.cfg.named()
+				x.(*Engine).opts.deferChildContinuation = c.cfg.named()
 				if err := x.(*Engine).prepareChild(run, "done", f); err != nil {
 					return c.fromError(row.Name, err)
 				}
@@ -801,6 +802,7 @@ var Subcommands = []Subcommand{
 			}
 			return c.withEngine(row, stateDir, func(x Executor) int {
 				x.(*Engine).opts.operatorChild = c.operatorChild
+				x.(*Engine).opts.deferChildContinuation = c.cfg.named() && !c.operatorChild
 				if err := x.(*Engine).prepareChild(run, "failed", f); err != nil {
 					return c.fromError(row.Name, err)
 				}
@@ -1641,7 +1643,8 @@ type flags struct {
 	// runID (--run-id) and cont (--continue) are run ids, parsed when the
 	// flag is read (ParseRunID).
 	runID, cont                                        RunID
-	headless                                           HeadlessConfig  // run's --family, --family-home, --child-env-drop, --headless-cmd
+	childEnvSet                                        multiFlag
+	headless                                           HeadlessConfig  // run's headless child settings
 	optionsJSON                                        json.RawMessage // the options themselves, as a manufacture script gives them
 	effect                                             int64
 	children                                           int
@@ -1714,6 +1717,9 @@ func (c *cli) drive(row Subcommand, args []string) int {
 			return exitOK
 		}
 		return exitUsage
+	}
+	if err := f.parseChildEnvSet(); err != nil {
+		return c.failf(exitUsage, "%s: --child-env-set: %v", cmd, err)
 	}
 	if fs.NArg() > 0 {
 		return c.failf(exitUsage, "%s: unexpected argument %q", cmd, fs.Arg(0))

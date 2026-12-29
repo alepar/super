@@ -105,6 +105,8 @@ func TestRunIsolatedValidationDisjointStateRootEnvScrubbingAndNoGatewayInheritan
 		"CLAUDECODE=1",
 		"CLAUDE_CODE_SESSION_ID=sess-1",
 		"CODEX_THREAD_ID=thread-1",
+		"HERDR_THREADS_CHILD=1",
+		"HERDR_THREADS_CONTINUITY_KEY=parent-key",
 		"KEEP_ME= intact",
 	}
 	clean := scrubbedIsolatedEnviron(dirtyEnv)
@@ -117,10 +119,14 @@ func TestRunIsolatedValidationDisjointStateRootEnvScrubbingAndNoGatewayInheritan
 		"CLAUDECODE",
 		"CLAUDE_CODE_SESSION_ID",
 		"CODEX_THREAD_ID",
+		"HERDR_THREADS_CONTINUITY_KEY",
 	} {
 		if got := envValue(clean, stripped); got != "" {
 			t.Fatalf("scrubbedIsolatedEnviron failed to strip %s=%q", stripped, got)
 		}
+	}
+	if got := envValue(clean, "HERDR_THREADS_CHILD"); got != "1" {
+		t.Fatalf("scrubbedIsolatedEnviron lost HERDR_THREADS_CHILD: %q", got)
 	}
 	if got := envValue(clean, "KEEP_ME"); got != " intact" {
 		t.Fatalf("scrubbedIsolatedEnviron lost KEEP_ME: %q", got)

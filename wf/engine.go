@@ -234,11 +234,10 @@ type EngineOptions struct {
 	// MaxSubmissionRefusals overrides the default per-attempt open refusal cap
 	// for states that do not explicitly configure RetryPolicy.MaxRefusals.
 	MaxSubmissionRefusals int
-	// deferPostSubmit keeps child CLI `wf done` from running post-submission
-	// external effects, world snapshots, or downstream states (Compute, Command,
-	// Map joins); those run in the coordinator's next cycle.
-	deferPostSubmit bool
-	env             harness.Env
+	// deferChildContinuation leaves effectful continuation after a named CLI
+	// child decision to the coordinator's next cycle.
+	deferChildContinuation bool
+	env                    harness.Env
 }
 
 // Engine is the event-sourced Executor.
@@ -2369,47 +2368,19 @@ func (c *cycle) submit(s Submission) (SubmitResult, error) {
 	if res.AttemptOpen {
 		return res, nil
 	}
-	if c.e.opts.deferPostSubmit {
-		c.advanceSubmitted(in)
-	} else {
-		c.driveAfterDecision(in)
-	}
+	c.driveAfterDecision(in)
 	in = c.current(in)
 	res.Next = in.Cur
 	return res, nil
 }
 
-// advanceSubmitted advances a child CLI done submission only through pure,
-// non-snapshot, non-effectful transitions into a Terminal (or up to a
-// non-Terminal target state without executing it). Cleanups, world snapshots,
-// edge external effects, downstream states (Compute, Command, Agent, Gate,
-// Wait, Map, Sub, SpawnGraph), and parent joins are deferred to next.
-func (c *cycle) advanceSubmitted(in *instance) {
-	if in == nil || in.Settled {
-		return
-	}
-	err := c.advanceSubmittedStep(in)
-	if err == nil {
-		return
-	}
-	unit := c.st.unitName(c.current(in))
-	if unit == "" {
-		unit = in.ID
-	}
-	text := fmt.Sprintf("run %s, unit %s: your result was recorded; the run hit an error afterwards that the coordinator must see: %v", c.run, unit, err)
-	if w := c.e.opts.Progress; w != nil {
-		fmt.Fprintln(w, text)
-	}
-	_ = c.emitAs("", "", 0, JournalNote, 0, NoteData{Text: text})
-}
-
-// advanceSubmittedStep advances only the submitted instance in (and settled
+// advanceChildDecision advances only the deciding instance in (and settled
 // child -> parent propagation along its own ancestor chain) through pure,
 // non-snapshot, non-effectful transitions and pure states. Ready siblings and
 // any state with observations, commands, external effects, or snapshots stay
 // untouched until the coordinator's next cycle.
-func (c *cycle) advanceSubmittedStep(in *instance) error {
-	if c.st.untilUnit != nil || in == nil {
+func (c *cycle) advanceChildDecision(in *instance) error {
+	if c.st.untilUnit != nil || in == nil || in.Settled {
 		return nil
 	}
 	if err := c.haltAtBreakpoint(c.st.order...); err != nil {
@@ -2492,14 +2463,18 @@ func planHasExternalEffects(p EdgePlan) bool {
 }
 
 // driveAfterDecision drives after a verb journaled its own decision for in
-// (a child's result accepted or refused, a failure recorded). An error from
-// that drive (a definition another call adopted meanwhile, the lock lost on
-// a yield, a failed append) does not fail the verb: its decision is in the
-// journal and stands. It is not hidden either: it is
-// printed with the run and the unit, and noted in the journal for the
-// coordinator, as far as the journal can still be written.
+// (a child's result accepted or refused, a failure recorded). Named child
+// verbs advance through pure steps only when deferChildContinuation is set.
+// A later error leaves the recorded decision in force. The engine prints the
+// error with the run and unit and records a note for the coordinator if the
+// journal is still writable.
 func (c *cycle) driveAfterDecision(in *instance) {
-	err := c.drive()
+	var err error
+	if c.e.opts.deferChildContinuation {
+		err = c.advanceChildDecision(in)
+	} else {
+		err = c.drive()
+	}
 	if err == nil {
 		return
 	}
@@ -2608,6 +2583,12 @@ func (c *cycle) failToken(token, reason string, class FailureClass) (SubmitResul
 	c.driveAfterDecision(in)
 	in = c.current(in)
 	res.Next = in.Cur
+	if c.e.opts.deferChildContinuation && in.Phase == phaseTransition && in.Pending != nil {
+		// The route is journaled even when its transition waits for the coordinator.
+		if steps := in.Pending.Plan.Steps; len(steps) > 0 {
+			res.Next = steps[len(steps)-1].To
+		}
+	}
 	switch {
 	case in.Phase == phaseHalted && in.Recovery:
 		msg := "offered for recovery: " + in.Reason
@@ -2618,11 +2599,11 @@ func (c *cycle) failToken(token, reason string, class FailureClass) (SubmitResul
 	case in.Phase == phaseHalted:
 		res.Failure = &FailureOutcome{Disposition: DispositionHalted, Message: "halted: " + in.Reason}
 	case oc == Blocked:
-		res.Failure = &FailureOutcome{Disposition: DispositionRouted, Message: "attempt " + strconv.Itoa(before) + " blocked: " + reason + "; next: " + in.Cur}
+		res.Failure = &FailureOutcome{Disposition: DispositionRouted, Message: "attempt " + strconv.Itoa(before) + " blocked: " + reason + "; next: " + res.Next}
 	case in.Attempt > before && !in.Settled && in.Cur == n.name:
 		res.Failure = &FailureOutcome{Disposition: DispositionQueued, Message: fmt.Sprintf("attempt %d queued", in.Attempt)}
 	default:
-		res.Failure = &FailureOutcome{Disposition: DispositionRouted, Message: "attempt " + strconv.Itoa(before) + " abandoned; next: " + in.Cur}
+		res.Failure = &FailureOutcome{Disposition: DispositionRouted, Message: "attempt " + strconv.Itoa(before) + " abandoned; next: " + res.Next}
 	}
 	return res, nil
 }

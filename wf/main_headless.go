@@ -74,6 +74,7 @@ func defineHeadlessFlags(fs *flag.FlagSet, f *flags) {
 		f.headless.EnvDrop = append(f.headless.EnvDrop, v)
 		return nil
 	})
+	fs.Var(&f.childEnvSet, "child-env-set", "NAME=VALUE: override an environment variable for every headless child; repeatable for distinct names")
 	fs.Func("child-handle-env", "NAME: start every headless child with this environment variable set to a name of its own, minted by the engine and shown in status, for a tool that seats or addresses processes by such a name", func(v string) error {
 		if err := (&HeadlessConfig{HandleEnv: v}).problem(); err != nil {
 			return err
@@ -405,9 +406,29 @@ func applySkillsFlagValue(cur SkillPolicy, v string) (SkillPolicy, error) {
 	return applySkillsParsed(cur, mode, path)
 }
 
+// parseChildEnvSet runs after flag parsing because flag errors echo the raw
+// argument. Environment values should stay out of these diagnostics.
+func (f *flags) parseChildEnvSet() error {
+	if len(f.childEnvSet) == 0 {
+		return nil
+	}
+	f.headless.EnvSet = make(map[string]string, len(f.childEnvSet))
+	for _, arg := range f.childEnvSet {
+		name, value, ok := form.ParseParamKV(arg)
+		if !ok || !validEnvName(name) {
+			return errors.New("want NAME=VALUE with a valid environment variable name")
+		}
+		if _, duplicate := f.headless.EnvSet[name]; duplicate {
+			return fmt.Errorf("duplicate environment variable %s", name)
+		}
+		f.headless.EnvSet[name] = value
+	}
+	return f.headless.envSetProblem()
+}
+
 // orNil is cfg, or nil when it sets nothing.
 func (cfg HeadlessConfig) orNil() *HeadlessConfig {
-	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.Bins) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.Cmd) == 0 &&
+	if len(cfg.Other) == 0 && len(cfg.Homes) == 0 && len(cfg.Bins) == 0 && len(cfg.EnvDrop) == 0 && len(cfg.EnvSet) == 0 && len(cfg.Cmd) == 0 &&
 		!cfg.SubscriptionOnly && cfg.All == "" && cfg.HandleEnv == "" &&
 		cfg.Tools.IsZero() && len(cfg.RoleTools) == 0 && len(cfg.RoleSandbox) == 0 &&
 		!cfg.SkipMCPCheck && !cfg.PersistLeafForks &&

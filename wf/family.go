@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alepar/super/childenv"
 	"github.com/alepar/super/form"
@@ -45,6 +46,9 @@ type HeadlessConfig struct {
 	// EnvDrop are more environment names (a trailing * matches a prefix)
 	// scrubbed from every child, for tools the engine does not know by name.
 	EnvDrop []string `json:",omitempty"`
+	// EnvSet holds explicit environment overrides for every headless child,
+	// including bridge seeds. These values are persisted in the run journal.
+	EnvSet map[string]string `json:",omitempty"`
 	// Tools holds the run-wide default MCP, skill, built-in tool, and
 	// tool-permission policy for headless children.
 	Tools ToolPolicy `json:",omitzero"`
@@ -266,6 +270,9 @@ func (cfg *HeadlessConfig) problem() error {
 			return fmt.Errorf("%w: %s", ErrRejected, noLoginHomeMessage(norm))
 		}
 	}
+	if err := cfg.envSetProblem(); err != nil {
+		return err
+	}
 	if cfg.HandleEnv == "" {
 		return nil
 	}
@@ -277,6 +284,35 @@ func (cfg *HeadlessConfig) problem() error {
 	}
 	if len(harness.ScrubbedEnv([]string{cfg.HandleEnv + "=x"}, harness.HeadlessReserved())) == 0 {
 		return fmt.Errorf("%w: the child handle variable %s is one the launch of a headless child owns (its unit binding, harness identity, login home or billing): name another", ErrRejected, cfg.HandleEnv)
+	}
+	return nil
+}
+
+// envSetProblem checks explicit values against the merged run configuration.
+func (cfg *HeadlessConfig) envSetProblem() error {
+	if len(cfg.EnvSet) == 0 {
+		return nil
+	}
+	reserved := append(harness.HeadlessReserved(), handleEnvLaunchNames...)
+	reserved = append(reserved, MCPGatewayControlVar, MCPGatewayLaunchTokenVar, MCPGatewayReceiptsDirVar, "TMPDIR")
+	for _, name := range slices.Sorted(maps.Keys(cfg.EnvSet)) {
+		if !validEnvName(name) {
+			return fmt.Errorf("%w: child environment set requires a valid variable name", ErrRejected)
+		}
+		value := cfg.EnvSet[name]
+		if strings.ContainsRune(value, 0) || !utf8.ValidString(value) {
+			return fmt.Errorf("%w: child environment value for %s must be valid UTF-8 without NUL bytes", ErrRejected, name)
+		}
+		entry := []string{form.FormatParamKV(name, "")}
+		if childenv.Drops(childenv.Command, name) || len(harness.ScrubbedEnv(entry, reserved)) == 0 {
+			return fmt.Errorf("%w: the launch of a headless child owns environment variable %s", ErrRejected, name)
+		}
+		if name == cfg.HandleEnv {
+			return fmt.Errorf("%w: child environment set conflicts with the child handle variable %s", ErrRejected, name)
+		}
+		if len(harness.ScrubbedEnv(entry, cfg.EnvDrop)) == 0 {
+			return fmt.Errorf("%w: child environment set conflicts with a drop rule for %s", ErrRejected, name)
+		}
 	}
 	return nil
 }

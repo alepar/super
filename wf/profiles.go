@@ -120,6 +120,7 @@ type ProfileHeadless struct {
 	MCPStartupTimeouts map[string]string `toml:"mcp_startup_timeouts"`
 	HandleEnv          string            `toml:"handle_env"`
 	EnvDrop            []string          `toml:"env_drop"`
+	EnvSet             map[string]string `toml:"env_set"`
 	Family             map[string]string `toml:"family"`
 	FamilyHomes        map[string]string `toml:"family_homes"`
 	FamilyBins         map[string]string `toml:"family_bins"`
@@ -230,6 +231,7 @@ func cloneHeadlessConfig(in HeadlessConfig) HeadlessConfig {
 		Homes:                     maps.Clone(in.Homes),
 		Bins:                      maps.Clone(in.Bins),
 		EnvDrop:                   slices.Clone(in.EnvDrop),
+		EnvSet:                    maps.Clone(in.EnvSet),
 		Tools:                     in.Tools.Clone(),
 		Sandbox:                   in.Sandbox,
 		RoleSandbox:               maps.Clone(in.RoleSandbox),
@@ -432,6 +434,12 @@ func validateAndBuildProfileHeadless(base *HeadlessConfig, ph *ProfileHeadless) 
 			out.EnvDrop = append(out.EnvDrop, v)
 		}
 	}
+	for k, v := range ph.EnvSet {
+		if out.EnvSet == nil {
+			out.EnvSet = map[string]string{}
+		}
+		out.EnvSet[k] = v
+	}
 	for _, rawK := range slices.Sorted(maps.Keys(ph.Family)) {
 		rawH := ph.Family[rawK]
 		k, h := normalizeHarness(rawK), normalizeHarness(rawH)
@@ -518,6 +526,7 @@ var headlessFlagNames = []string{
 	"family-home",
 	"family-bin",
 	"child-env-drop",
+	"child-env-set",
 	"child-handle-env",
 	"headless",
 	"subscription-only",
@@ -601,6 +610,12 @@ func overlayCLIHeadless(profileCfg *HeadlessConfig, cliCfg HeadlessConfig, set m
 		if !slices.Contains(out.EnvDrop, v) {
 			out.EnvDrop = append(out.EnvDrop, v)
 		}
+	}
+	for k, v := range cliCfg.EnvSet {
+		if out.EnvSet == nil {
+			out.EnvSet = map[string]string{}
+		}
+		out.EnvSet[k] = v
 	}
 	if !cliCfg.Tools.IsZero() {
 		out.Tools = out.Tools.Merge(cliCfg.Tools)

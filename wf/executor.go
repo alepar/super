@@ -568,8 +568,10 @@ type UnitStatus struct {
 	// Stream is the file a headless child's CLI writes its event stream
 	// to (its stdout), once the child was started: what tail reads.
 	Stream string `json:",omitempty"`
-	// Handle is the name its headless child carries in the run's
-	// HandleEnv variable (HeadlessStartedData.Handle).
+	// Handle is the minted wf-<16hex> value the headless child carries in
+	// the run's HandleEnv variable (HeadlessStartedData.Handle). With
+	// HERDR_THREADS_CHILD_LABEL it is an advisory label. Use
+	// herdr-threads seat sessions to resolve it to a child binding ID.
 	Handle string `json:",omitempty"`
 }
 

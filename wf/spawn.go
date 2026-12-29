@@ -1832,7 +1832,8 @@ func executableOn(path, name string) string {
 
 // childEnv is the environment a child of harness target starts with, and
 // the one its preflight checks: environ with every harness's identity and
-// the run's EnvDrop names scrubbed, and its configured login home set.
+// the run's EnvDrop names scrubbed, and its configured login home and
+// EnvSet overrides applied.
 func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.Headless, handle string, extraDrop ...string) []string {
 	drop := append(harness.HeadlessScrub(), MCPGatewayControlVar, MCPGatewayLaunchTokenVar, MCPGatewayReceiptsDirVar)
 	for _, k := range extraDrop {
@@ -1850,6 +1851,14 @@ func childEnv(environ []string, cfg *HeadlessConfig, target string, hl harness.H
 		}
 	}
 	env := harness.ScrubbedEnv(environ, drop)
+	if cfg != nil && len(cfg.EnvSet) > 0 {
+		set := make([]string, 0, len(cfg.EnvSet))
+		for _, name := range slices.Sorted(maps.Keys(cfg.EnvSet)) {
+			set = append(set, form.FormatParamKV(name, cfg.EnvSet[name]))
+		}
+		// A run-specific gateway token name is reserved at launch time.
+		env = mergeLaunchEnv(env, harness.ScrubbedEnv(set, extraDrop))
+	}
 	if cfg != nil && cfg.Homes[target] != "" {
 		if home := hl.Spec().Env.LoginHomeVar; home != "" {
 			env = append(harness.ScrubbedEnv(env, []string{home}), home+"="+cfg.Homes[target])
