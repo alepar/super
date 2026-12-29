@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.51.0
+
+The Go module is `github.com/alepar/super` at tag `v0.51.0`. GitHub plugin installs use `plugin-v0.51.0`.
+
+### What changed
+
+- Use tag combinations such as `@design+roast.harness=claude` in a model map. A selector matches when the agent has every listed tag. The most specific matching rule wins, and list order breaks ties. Tag order within a selector is ignored.
+- Use the same combinations in `headless.roles` to apply tool or sandbox settings to agents with all the listed tags. Exact state-path settings are applied last.
+
+### Upgrading
+
+- Existing single-tag rules and journals remain supported. Use v0.51.0 or later for engine processes that load or drive a run recorded with combination selectors.
+
 ## v0.50.0
 
 The Go module is `github.com/alepar/super` at tag `v0.50.0`. GitHub plugin installs use `plugin-v0.50.0`.
