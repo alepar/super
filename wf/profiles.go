@@ -4,14 +4,11 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -20,18 +17,10 @@ import (
 	"github.com/alepar/super/harness"
 )
 
-// DefaultRepoProfilePath is the default workspace-relative fallback path for
-// profiles.toml when MainConfig.RepoProfilePath is unset. When this default
-// path is used and does not exist, profile discovery falls back to the legacy
-// ".super-workflow/profiles.toml" path if present.
+// DefaultRepoProfilePath is the workspace-relative shared profile file.
 const DefaultRepoProfilePath = ".super/profiles.toml"
 
-const (
-	legacyRepoProfilePath   = ".super-workflow/profiles.toml"
-	userProfileSubdir       = "super"
-	legacyUserProfileSubdir = "super-workflow"
-	profileFileName         = "profiles.toml"
-)
+const sharedUserProfilePath = "super/profiles.toml"
 
 // ProfileFile is the top-level TOML schema for profiles.toml.
 type ProfileFile struct {
@@ -43,6 +32,7 @@ type ProfileFile struct {
 // headless child defaults under [profiles.<name>], with optional per-definition
 // overrides under [profiles.<name>.workflows.<def>].
 type Profile struct {
+	Base        string                     `toml:"base"`
 	Description string                     `toml:"description"`
 	ModelMap    []string                   `toml:"model_map"`
 	Params      map[string]string          `toml:"params"`
@@ -61,7 +51,7 @@ type ProfileWorkflow struct {
 }
 
 // ProfileSkills decodes a TOML `skills` field accepting either a single
-// string ("default", "none", "disable:/abs/path") or a non-empty array of
+// string ("default", "none", "disable:/abs/path") or an array of
 // strings (["disable:/abs/a", "disable:/abs/b"]).
 type ProfileSkills []string
 
@@ -72,9 +62,6 @@ func (s *ProfileSkills) UnmarshalTOML(v any) error {
 		*s = ProfileSkills{x}
 		return nil
 	case []any:
-		if len(x) == 0 {
-			return errors.New("skills: array must not be empty")
-		}
 		out := make([]string, 0, len(x))
 		for i, elem := range x {
 			str, ok := elem.(string)
@@ -126,87 +113,6 @@ type ProfileHeadless struct {
 	FamilyBins         map[string]string `toml:"family_bins"`
 	ProfileRoleHeadless
 	Roles map[string]ProfileRoleHeadless `toml:"roles"`
-}
-
-// ProfileLookupOptions configures where LoadProfileCatalog and ResolveProfile
-// search for profiles.toml.
-type ProfileLookupOptions struct {
-	ProfileFile     string      // explicit --profile-file (if non-empty, only this file is loaded)
-	UserProfilePath string      // optional path relative to the user config root, preferred over shared and legacy user files
-	Workspace       string      // absolute workspace root for repo-local fallback
-	RepoProfilePath string      // workspace-relative fallback (default DefaultRepoProfilePath)
-	Env             harness.Env // environment reader for XDG_CONFIG_HOME / HOME (nil -> os.Getenv)
-}
-
-// ProfileSource describes one candidate profiles.toml location searched during
-// profile discovery.
-type ProfileSource struct {
-	Kind   string `json:"kind"` // "flag", "user", "repo"
-	Path   string `json:"path"`
-	Exists bool   `json:"exists"`
-}
-
-// ProfileSummary describes one named profile in a ProfileCatalog.
-type ProfileSummary struct {
-	Name            string   `json:"name"`
-	Description     string   `json:"description,omitempty"`
-	Source          string   `json:"source"` // "flag", "user", "repo"
-	File            string   `json:"file"`
-	ActiveDefault   bool     `json:"activeDefault,omitempty"`
-	Shadows         string   `json:"shadows,omitempty"`
-	HeadlessHarness string   `json:"headlessHarness,omitempty"`
-	HeadlessSandbox string   `json:"headlessSandbox,omitempty"`
-	Workflows       []string `json:"workflows,omitempty"`
-	ModelMapCount   int      `json:"modelMapCount,omitempty"`
-	ParamCount      int      `json:"paramCount,omitempty"`
-}
-
-// ProfileCatalog summarizes the searched profile files, active default, and
-// resolved profile inventory.
-type ProfileCatalog struct {
-	Default         string           `json:"default,omitempty"`
-	DefaultSource   string           `json:"defaultSource,omitempty"`
-	DefaultDisabled bool             `json:"defaultDisabled,omitempty"`
-	Searched        []ProfileSource  `json:"searched"`
-	Profiles        []ProfileSummary `json:"profiles"`
-}
-
-// ResolvedProfile is the validated, merged configuration of one named profile
-// (including any [profiles.<name>.workflows.<defName>] overrides).
-type ResolvedProfile struct {
-	Name            string            `json:"name"`
-	Description     string            `json:"description,omitempty"`
-	Source          string            `json:"source"` // "flag", "user", "repo"
-	File            string            `json:"file"`
-	ModelMap        map[string]string `json:"modelMap,omitempty"`
-	LabelRules      []LabelRule       `json:"labelRules,omitempty"`
-	Params          map[string]string `json:"params,omitempty"`
-	BaseOptions     json.RawMessage   `json:"baseOptions,omitempty"`
-	WorkflowOptions json.RawMessage   `json:"workflowOptions,omitempty"`
-	Headless        *HeadlessConfig   `json:"headless,omitempty"`
-
-	baseParams     map[string]string
-	workflowParams map[string]string
-}
-
-func (rp *ResolvedProfile) paramsFor(d *Def) map[string]string {
-	if rp == nil {
-		return nil
-	}
-	base := d.normalizeAliases(rp.baseParams)
-	wfLayer := d.normalizeAliases(rp.workflowParams)
-	if len(base) == 0 && len(wfLayer) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(base)+len(wfLayer))
-	maps.Copy(out, base)
-	maps.Copy(out, wfLayer)
-	return out
-}
-
-type loadedProfileSource struct {
-	source ProfileSource
-	file   ProfileFile
 }
 
 func noLoginHomeMessage(norm string) string {
@@ -335,7 +241,9 @@ func validateAndBuildProfileHeadless(base *HeadlessConfig, ph *ProfileHeadless) 
 	if ph == nil {
 		return out.orNil(), nil
 	}
-	if ph.Harness != "" {
+	if ph.Harness == form.ProfileNone {
+		out.All = ""
+	} else if ph.Harness != "" {
 		h := normalizeHarness(ph.Harness)
 		if harness.HeadlessFor(h) == nil {
 			return nil, fmt.Errorf("harness %q has no headless launch (have: %s)", ph.Harness, joinComma(headlessNames()))
@@ -723,596 +631,100 @@ func decodeAndValidateProfileFile(path string, raw []byte) (ProfileFile, error) 
 		sort.Strings(keys)
 		return ProfileFile{}, fmt.Errorf("profile file %s: unrecognized key(s): %s", path, joinComma(keys))
 	}
-	if pf.Default != "" && pf.Default != form.ProfileNone {
-		if err := form.CheckProfileName(pf.Default); err != nil {
-			return ProfileFile{}, fmt.Errorf("profile file %s: invalid default %q: %w", path, pf.Default, err)
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(pf.Profiles)) {
-		if err := form.CheckProfileName(name); err != nil {
-			return ProfileFile{}, fmt.Errorf("profile file %s: [profiles.%s]: %w", path, name, err)
-		}
-		p := pf.Profiles[name]
-		if _, _, err := ParseModelMapSpec(p.ModelMap...); err != nil {
-			return ProfileFile{}, fmt.Errorf("profile file %s: [profiles.%s].model_map: %w", path, name, err)
-		}
-		for k := range p.Params {
-			if k == "" {
-				return ProfileFile{}, fmt.Errorf("profile file %s: [profiles.%s.params]: empty parameter name", path, name)
-			}
-		}
-		if len(p.Options) > 0 {
-			if _, err := json.Marshal(p.Options); err != nil {
-				return ProfileFile{}, fmt.Errorf("profile file %s: [profiles.%s.options]: %w", path, name, err)
-			}
-		}
-		baseHC, err := validateAndBuildProfileHeadless(nil, p.Headless)
-		if err != nil {
-			return ProfileFile{}, fmt.Errorf("profile file %s: [profiles.%s.headless]: %w", path, name, err)
-		}
-		for _, wfName := range slices.Sorted(maps.Keys(p.Workflows)) {
-			if wfName == "" {
-				return ProfileFile{}, fmt.Errorf("profile file %s: [profiles.%s.workflows]: empty workflow name", path, name)
-			}
-			pw := p.Workflows[wfName]
-			if _, _, err := ParseModelMapSpec(pw.ModelMap...); err != nil {
-				return ProfileFile{}, fmt.Errorf("profile file %s: [profiles.%s.workflows.%s].model_map: %w", path, name, wfName, err)
-			}
-			for k := range pw.Params {
-				if k == "" {
-					return ProfileFile{}, fmt.Errorf("profile file %s: [profiles.%s.workflows.%s.params]: empty parameter name", path, name, wfName)
-				}
-			}
-			if len(pw.Options) > 0 {
-				if _, err := json.Marshal(pw.Options); err != nil {
-					return ProfileFile{}, fmt.Errorf("profile file %s: [profiles.%s.workflows.%s.options]: %w", path, name, wfName, err)
-				}
-			}
-			if pw.Headless != nil {
-				if _, err := validateAndBuildProfileHeadless(baseHC, pw.Headless); err != nil {
-					return ProfileFile{}, fmt.Errorf("profile file %s: [profiles.%s.workflows.%s.headless]: %w", path, name, wfName, err)
-				}
-			}
-		}
+	if err := validateProfileFile(path, pf); err != nil {
+		return ProfileFile{}, err
 	}
 	return pf, nil
 }
 
-func pickPreferredFile(preferred string, fallbacks ...string) string {
-	// A stat error other than absence is surfaced when the selected file is loaded.
-	if _, err := os.Stat(preferred); !errors.Is(err, os.ErrNotExist) {
-		return preferred
+// ParseProfileFile decodes and validates embedded profile TOML. origin labels diagnostics.
+func ParseProfileFile(origin string, raw []byte) (*ProfileFile, error) {
+	file, err := decodeAndValidateProfileFile(origin, raw)
+	if err != nil {
+		return nil, err
 	}
-	for _, fallback := range fallbacks {
-		if _, err := os.Stat(fallback); !errors.Is(err, os.ErrNotExist) {
-			return fallback
+	return &file, nil
+}
+
+// MustParseProfileFile is ParseProfileFile for static, embedded configuration.
+func MustParseProfileFile(origin string, raw []byte) *ProfileFile {
+	file, err := ParseProfileFile(origin, raw)
+	if err != nil {
+		panic(err)
+	}
+	return file
+}
+
+func validateProfileFile(path string, pf ProfileFile) error {
+	if pf.Default != "" && pf.Default != form.ProfileNone {
+		if err := form.CheckProfileName(pf.Default); err != nil {
+			return fmt.Errorf("profile file %s: invalid default %q: %w", path, pf.Default, err)
 		}
 	}
-	return preferred
-}
-
-func userProfilePath(opts ProfileLookupOptions) string {
-	env := opts.Env
-	if env == nil {
-		env = os.Getenv
-	}
-	var base string
-	if xdg := env("XDG_CONFIG_HOME"); xdg != "" {
-		base = xdg
-	} else if home := env("HOME"); home != "" {
-		base = filepath.Join(home, ".config")
-	} else {
-		return ""
-	}
-	shared := filepath.Join(base, userProfileSubdir, profileFileName)
-	legacy := filepath.Join(base, legacyUserProfileSubdir, profileFileName)
-	if opts.UserProfilePath != "" {
-		return pickPreferredFile(filepath.Join(base, filepath.FromSlash(opts.UserProfilePath)), shared, legacy)
-	}
-	return pickPreferredFile(shared, legacy)
-}
-
-func repoProfilePath(opts ProfileLookupOptions) string {
-	if opts.Workspace == "" {
-		return ""
-	}
-	if opts.RepoProfilePath != "" && opts.RepoProfilePath != DefaultRepoProfilePath {
-		return filepath.Join(opts.Workspace, filepath.FromSlash(opts.RepoProfilePath))
-	}
-	return pickPreferredFile(
-		filepath.Join(opts.Workspace, filepath.FromSlash(DefaultRepoProfilePath)),
-		filepath.Join(opts.Workspace, filepath.FromSlash(legacyRepoProfilePath)),
-	)
-}
-
-func loadOptionalProfileSource(kind, path string) (loadedProfileSource, error) {
-	raw, err := os.ReadFile(path)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return loadedProfileSource{
-			source: ProfileSource{Kind: kind, Path: path, Exists: false},
-		}, nil
-	case err != nil:
-		return loadedProfileSource{}, fmt.Errorf("profile file %s: %w", path, err)
-	default:
-		pf, derr := decodeAndValidateProfileFile(path, raw)
-		if derr != nil {
-			return loadedProfileSource{}, derr
+	for _, name := range slices.Sorted(maps.Keys(pf.Profiles)) {
+		if err := form.CheckProfileName(name); err != nil {
+			return fmt.Errorf("profile file %s: [profiles.%s]: %w", path, name, err)
 		}
-		return loadedProfileSource{
-			source: ProfileSource{Kind: kind, Path: path, Exists: true},
-			file:   pf,
-		}, nil
-	}
-}
-
-func loadFlagProfileSource(profileFile string) (loadedProfileSource, error) {
-	abs, err := filepath.Abs(profileFile)
-	if err != nil {
-		return loadedProfileSource{}, fmt.Errorf("--profile-file %s: %w", profileFile, err)
-	}
-	raw, err := os.ReadFile(abs)
-	if err != nil {
-		return loadedProfileSource{}, fmt.Errorf("--profile-file %s: %w", abs, err)
-	}
-	pf, err := decodeAndValidateProfileFile(abs, raw)
-	if err != nil {
-		return loadedProfileSource{}, err
-	}
-	return loadedProfileSource{
-		source: ProfileSource{Kind: "flag", Path: abs, Exists: true},
-		file:   pf,
-	}, nil
-}
-
-func loadProfileSources(opts ProfileLookupOptions) ([]loadedProfileSource, error) {
-	if opts.ProfileFile != "" {
-		s, err := loadFlagProfileSource(opts.ProfileFile)
+		p := pf.Profiles[name]
+		if p.Base != "" && p.Base != form.ProfileNone {
+			if err := form.CheckProfileName(p.Base); err != nil {
+				return fmt.Errorf("profile file %s: [profiles.%s].base: %w", path, name, err)
+			}
+		}
+		if _, _, err := ParseModelMapSpec(p.ModelMap...); err != nil {
+			return fmt.Errorf("profile file %s: [profiles.%s].model_map: %w", path, name, err)
+		}
+		for k := range p.Params {
+			if k == "" {
+				return fmt.Errorf("profile file %s: [profiles.%s.params]: empty parameter name", path, name)
+			}
+		}
+		if len(p.Options) > 0 {
+			if _, err := json.Marshal(p.Options); err != nil {
+				return fmt.Errorf("profile file %s: [profiles.%s.options]: %w", path, name, err)
+			}
+		}
+		baseHC, err := validateAndBuildProfileHeadless(nil, p.Headless)
 		if err != nil {
-			return nil, err
+			return fmt.Errorf("profile file %s: [profiles.%s.headless]: %w", path, name, err)
 		}
-		return []loadedProfileSource{s}, nil
-	}
-
-	var out []loadedProfileSource
-	if userPath := userProfilePath(opts); userPath != "" {
-		s, err := loadOptionalProfileSource("user", userPath)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	if repoPath := repoProfilePath(opts); repoPath != "" {
-		s, err := loadOptionalProfileSource("repo", repoPath)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, nil
-}
-
-// LoadProfileCatalog loads and validates candidate profiles.toml files in
-// user-first lookup order and summarizes the resulting profile catalog.
-func LoadProfileCatalog(opts ProfileLookupOptions) (ProfileCatalog, error) {
-	sources, err := loadProfileSources(opts)
-	if err != nil {
-		return ProfileCatalog{}, err
-	}
-	cat := ProfileCatalog{
-		Searched: make([]ProfileSource, len(sources)),
-		Profiles: []ProfileSummary{},
-	}
-	for i, s := range sources {
-		cat.Searched[i] = s.source
-		if cat.DefaultSource == "" && s.source.Exists && s.file.Default != "" {
-			cat.DefaultSource = s.source.Kind
-			if s.file.Default == form.ProfileNone {
-				cat.DefaultDisabled = true
-			} else {
-				cat.Default = s.file.Default
+		for _, wfName := range slices.Sorted(maps.Keys(p.Workflows)) {
+			if wfName == "" {
+				return fmt.Errorf("profile file %s: [profiles.%s.workflows]: empty workflow name", path, name)
 			}
-		}
-	}
-
-	allNames := map[string]bool{}
-	for _, s := range sources {
-		if !s.source.Exists {
-			continue
-		}
-		for name := range s.file.Profiles {
-			allNames[name] = true
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(allNames)) {
-		var winner *loadedProfileSource
-		var shadowedPath string
-		for i := range sources {
-			s := &sources[i]
-			if !s.source.Exists {
-				continue
+			pw := p.Workflows[wfName]
+			if _, _, err := ParseModelMapSpec(pw.ModelMap...); err != nil {
+				return fmt.Errorf("profile file %s: [profiles.%s.workflows.%s].model_map: %w", path, name, wfName, err)
 			}
-			if _, ok := s.file.Profiles[name]; !ok {
-				continue
-			}
-			if winner == nil {
-				winner = s
-			} else if shadowedPath == "" {
-				shadowedPath = s.source.Path
-			}
-		}
-		if winner == nil {
-			continue
-		}
-		p := winner.file.Profiles[name]
-		mm, rules, _ := ParseModelMapSpec(p.ModelMap...)
-		var wfs []string
-		if len(p.Workflows) > 0 {
-			wfs = slices.Sorted(maps.Keys(p.Workflows))
-		}
-		var hlHarness, hlSandbox string
-		if p.Headless != nil {
-			if p.Headless.Harness != "" {
-				hlHarness = normalizeHarness(p.Headless.Harness)
-			}
-			hlSandbox = p.Headless.Sandbox
-		}
-		cat.Profiles = append(cat.Profiles, ProfileSummary{
-			Name:            name,
-			Description:     p.Description,
-			Source:          winner.source.Kind,
-			File:            winner.source.Path,
-			ActiveDefault:   !cat.DefaultDisabled && cat.Default != "" && cat.Default == name,
-			Shadows:         shadowedPath,
-			HeadlessHarness: hlHarness,
-			HeadlessSandbox: hlSandbox,
-			Workflows:       wfs,
-			ModelMapCount:   len(mm) + len(rules),
-			ParamCount:      len(p.Params),
-		})
-	}
-	return cat, nil
-}
-
-func unknownProfileError(target string, sources []loadedProfileSource) error {
-	availableSet := map[string]bool{}
-	searchedPaths := make([]string, 0, len(sources))
-	for i := range sources {
-		s := &sources[i]
-		searchedPaths = append(searchedPaths, fmt.Sprintf("%s (%s)", s.source.Path, s.source.Kind))
-		if !s.source.Exists {
-			continue
-		}
-		for k := range s.file.Profiles {
-			availableSet[k] = true
-		}
-	}
-	avail := "(none)"
-	if len(availableSet) > 0 {
-		avail = joinComma(slices.Sorted(maps.Keys(availableSet)))
-	}
-	searched := "(none)"
-	if len(searchedPaths) > 0 {
-		searched = joinComma(searchedPaths)
-	}
-	return fmt.Errorf("unknown profile %q (searched: %s; available: %s)", target, searched, avail)
-}
-
-func buildResolvedProfile(target, defName string, winner *loadedProfileSource) (*ResolvedProfile, error) {
-	p := winner.file.Profiles[target]
-	baseMap, baseRules, err := ParseModelMapSpec(p.ModelMap...)
-	if err != nil {
-		return nil, fmt.Errorf("profile %q (%s): model_map: %w", target, winner.source.Path, err)
-	}
-	outMap, outRules := baseMap, baseRules
-
-	var baseParams, wfParams, outParams map[string]string
-	if len(p.Params) > 0 {
-		baseParams = maps.Clone(p.Params)
-		outParams = maps.Clone(p.Params)
-	}
-	var baseOpts json.RawMessage
-	if len(p.Options) > 0 {
-		b, merr := json.Marshal(p.Options)
-		if merr != nil {
-			return nil, fmt.Errorf("profile %q (%s): options: %w", target, winner.source.Path, merr)
-		}
-		baseOpts = b
-	}
-	hc, err := validateAndBuildProfileHeadless(nil, p.Headless)
-	if err != nil {
-		return nil, fmt.Errorf("profile %q (%s): headless: %w", target, winner.source.Path, err)
-	}
-
-	var wfOpts json.RawMessage
-	if defName != "" {
-		if pw, ok := p.Workflows[defName]; ok {
-			if len(pw.ModelMap) > 0 {
-				wfMap, wfRules, werr := ParseModelMapSpec(pw.ModelMap...)
-				if werr != nil {
-					return nil, fmt.Errorf("profile %q (%s) workflow %s: model_map: %w", target, winner.source.Path, defName, werr)
-				}
-				outMap, outRules = mergeModelMapLayers(wfMap, wfRules, outMap, outRules)
-			}
-			if len(pw.Params) > 0 {
-				wfParams = maps.Clone(pw.Params)
-				if outParams == nil {
-					outParams = make(map[string]string, len(pw.Params))
-				}
-				for k, v := range pw.Params {
-					outParams[k] = v
+			for k := range pw.Params {
+				if k == "" {
+					return fmt.Errorf("profile file %s: [profiles.%s.workflows.%s.params]: empty parameter name", path, name, wfName)
 				}
 			}
 			if len(pw.Options) > 0 {
-				b, merr := json.Marshal(pw.Options)
-				if merr != nil {
-					return nil, fmt.Errorf("profile %q (%s) workflow %s: options: %w", target, winner.source.Path, defName, merr)
+				if _, err := json.Marshal(pw.Options); err != nil {
+					return fmt.Errorf("profile file %s: [profiles.%s.workflows.%s.options]: %w", path, name, wfName, err)
 				}
-				wfOpts = b
 			}
 			if pw.Headless != nil {
-				hc, err = validateAndBuildProfileHeadless(hc, pw.Headless)
-				if err != nil {
-					return nil, fmt.Errorf("profile %q (%s) workflow %s: headless: %w", target, winner.source.Path, defName, err)
+				if _, err := validateAndBuildProfileHeadless(baseHC, pw.Headless); err != nil {
+					return fmt.Errorf("profile file %s: [profiles.%s.workflows.%s.headless]: %w", path, name, wfName, err)
 				}
 			}
 		}
 	}
-
-	return &ResolvedProfile{
-		Name:            target,
-		Description:     p.Description,
-		Source:          winner.source.Kind,
-		File:            winner.source.Path,
-		ModelMap:        outMap,
-		LabelRules:      outRules,
-		Params:          outParams,
-		BaseOptions:     baseOpts,
-		WorkflowOptions: wfOpts,
-		Headless:        hc,
-		baseParams:      baseParams,
-		workflowParams:  wfParams,
-	}, nil
-}
-
-// ResolveProfile resolves the named profile (or the active default when name is
-// empty) for workflow definition defName across candidate profiles.toml files.
-// Candidate files are consulted lazily in user-first order so a satisfied user
-// profile or user default = "none" never reads the workspace fallback file.
-// It returns (nil, nil) when no profile applies (no default configured,
-// name == "none", or default == "none").
-func ResolveProfile(name, defName string, opts ProfileLookupOptions) (*ResolvedProfile, error) {
-	if name == form.ProfileNone {
-		return nil, nil
-	}
-	if name != "" {
-		if err := form.CheckProfileName(name); err != nil {
-			return nil, err
-		}
-	}
-	if opts.ProfileFile != "" {
-		s, err := loadFlagProfileSource(opts.ProfileFile)
-		if err != nil {
-			return nil, err
-		}
-		target := name
-		if target == "" {
-			if s.file.Default == "" {
-				return nil, fmt.Errorf("--profile-file %s sets no default profile; pass --profile <name>", s.source.Path)
-			}
-			if s.file.Default == form.ProfileNone {
-				return nil, nil
-			}
-			target = s.file.Default
-		}
-		if _, ok := s.file.Profiles[target]; !ok {
-			return nil, unknownProfileError(target, []loadedProfileSource{s})
-		}
-		return buildResolvedProfile(target, defName, &s)
-	}
-
-	var sources []loadedProfileSource
-	if userPath := userProfilePath(opts); userPath != "" {
-		uSrc, err := loadOptionalProfileSource("user", userPath)
-		if err != nil {
-			return nil, err
-		}
-		sources = append(sources, uSrc)
-		if uSrc.source.Exists {
-			if name != "" {
-				if _, ok := uSrc.file.Profiles[name]; ok {
-					return buildResolvedProfile(name, defName, &sources[0])
-				}
-			} else if uSrc.file.Default != "" {
-				if uSrc.file.Default == form.ProfileNone {
-					return nil, nil
-				}
-				if _, ok := uSrc.file.Profiles[uSrc.file.Default]; ok {
-					return buildResolvedProfile(uSrc.file.Default, defName, &sources[0])
-				}
-			}
-		}
-	}
-
-	if repoPath := repoProfilePath(opts); repoPath != "" {
-		rSrc, err := loadOptionalProfileSource("repo", repoPath)
-		if err != nil {
-			return nil, err
-		}
-		sources = append(sources, rSrc)
-	}
-
-	target := name
-	if target == "" {
-		for _, s := range sources {
-			if !s.source.Exists || s.file.Default == "" {
-				continue
-			}
-			if s.file.Default == form.ProfileNone {
-				return nil, nil
-			}
-			target = s.file.Default
-			break
-		}
-		if target == "" {
-			return nil, nil
-		}
-	}
-
-	for i := range sources {
-		s := &sources[i]
-		if !s.source.Exists {
-			continue
-		}
-		if _, ok := s.file.Profiles[target]; ok {
-			return buildResolvedProfile(target, defName, s)
-		}
-	}
-	return nil, unknownProfileError(target, sources)
-}
-
-// RenderProfilesCatalog formats a ProfileCatalog for human CLI output.
-func RenderProfilesCatalog(cat ProfileCatalog) string {
-	var b strings.Builder
-	b.WriteString("profile sources (first match wins):\n")
-	if len(cat.Searched) == 0 {
-		b.WriteString("  (none)\n")
-	} else {
-		for _, src := range cat.Searched {
-			state := "not found"
-			if src.Exists {
-				state = "loaded"
-			}
-			fmt.Fprintf(&b, "  %-5s %s (%s)\n", src.Kind+":", src.Path, state)
-		}
-	}
-
-	switch {
-	case cat.DefaultDisabled:
-		fmt.Fprintf(&b, "\ndefault profile: none (disabled by %s)\n", cat.DefaultSource)
-	case cat.Default != "":
-		found := false
-		for _, p := range cat.Profiles {
-			if p.Name == cat.Default {
-				found = true
-				break
-			}
-		}
-		if found {
-			fmt.Fprintf(&b, "\ndefault profile: %s (%s)\n", cat.Default, cat.DefaultSource)
-		} else {
-			fmt.Fprintf(&b, "\ndefault profile: %s (%s, missing)\n", cat.Default, cat.DefaultSource)
-		}
-	default:
-		b.WriteString("\ndefault profile: (none)\n")
-	}
-
-	b.WriteString("\nprofiles:\n")
-	if len(cat.Profiles) == 0 {
-		b.WriteString("  (none)\n")
-		return b.String()
-	}
-	nameW := 8
-	for _, p := range cat.Profiles {
-		if len(p.Name) > nameW {
-			nameW = len(p.Name)
-		}
-	}
-	for _, p := range cat.Profiles {
-		mark := " "
-		if p.ActiveDefault {
-			mark = "*"
-		}
-		fmt.Fprintf(&b, " %s %-*s [%s]", mark, nameW, p.Name, p.Source)
-		if p.HeadlessHarness != "" || p.HeadlessSandbox != "" {
-			b.WriteString(" headless=")
-			if p.HeadlessHarness != "" {
-				b.WriteString(p.HeadlessHarness)
-			} else {
-				b.WriteString("-")
-			}
-			if p.HeadlessSandbox != "" {
-				b.WriteString("(sandbox=")
-				b.WriteString(p.HeadlessSandbox)
-				b.WriteString(")")
-			}
-		}
-		if p.ModelMapCount > 0 {
-			fmt.Fprintf(&b, " models=%d", p.ModelMapCount)
-		}
-		if p.ParamCount > 0 {
-			fmt.Fprintf(&b, " params=%d", p.ParamCount)
-		}
-		if len(p.Workflows) > 0 {
-			fmt.Fprintf(&b, " workflows=[%s]", joinComma(p.Workflows))
-		}
-		if p.Shadows != "" {
-			fmt.Fprintf(&b, " (shadows %s)", p.Shadows)
-		}
-		if p.Description != "" {
-			fmt.Fprintf(&b, " — %s", p.Description)
-		}
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func init() {
-	Subcommands = append(Subcommands, Subcommand{
-		Name:    "profiles",
-		Flags:   []string{"--profile-file file", "--workspace dir", "--json"},
-		Summary: "list available run profiles from user and workspace profiles.toml files (--json: ProfileCatalog)",
-		handle:  profilesCommand,
-	})
-}
-
-func profilesCommand(c *cli, row Subcommand, args []string) int {
-	fs := flag.NewFlagSet(row.Name, flag.ContinueOnError)
-	fs.SetOutput(c.stderr)
-	profileFile := fs.String("profile-file", "", "load only this profiles.toml file")
-	workspace := fs.String("workspace", c.workspace, "workspace directory for repo-local profiles.toml fallback")
-	asJSON := fs.Bool("json", false, "print ProfileCatalog as JSON")
-	fs.Usage = func() {
-		fmt.Fprintln(c.stderr, "Usage of profiles:")
-		fs.PrintDefaults()
-		fmt.Fprintln(c.stderr, "User profiles come from the first present file under XDG_CONFIG_HOME or $HOME/.config.")
-		if c.cfg.UserProfilePath != "" {
-			fmt.Fprintf(c.stderr, "  %s\n", c.cfg.UserProfilePath)
-		}
-		fmt.Fprintf(c.stderr, "  %s/%s\n  %s/%s\n", userProfileSubdir, profileFileName, legacyUserProfileSubdir, profileFileName)
-	}
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return exitOK
-		}
-		return exitUsage
-	}
-	if fs.NArg() != 0 {
-		return c.failf(exitUsage, "profiles: usage: profiles [--profile-file file] [--workspace dir] [--json]")
-	}
-	ws := cmp.Or(*workspace, ".")
-	absWS, err := realPath(ws)
-	if err != nil {
-		return c.failf(exitUsage, "profiles: --workspace %s: %v", ws, err)
-	}
-	cat, err := LoadProfileCatalog(c.profileLookupOptions(*profileFile, absWS))
-	if err != nil {
-		return c.failf(exitUsage, "profiles: %v", err)
-	}
-	if *asJSON {
-		return c.printJSON(cat)
-	}
-	fmt.Fprint(c.stdout, RenderProfilesCatalog(cat))
-	return exitOK
+	return nil
 }
 
 func (c *cli) profileLookupOptions(profileFile, workspace string) ProfileLookupOptions {
 	return ProfileLookupOptions{
-		ProfileFile:     profileFile,
-		UserProfilePath: c.cfg.UserProfilePath,
-		Workspace:       workspace,
-		RepoProfilePath: c.cfg.RepoProfilePath,
-		Env:             c.env,
+		ProfileFile:           profileFile,
+		UserProfilePath:       c.cfg.UserProfilePath,
+		Workspace:             workspace,
+		RepoProfilePath:       c.cfg.RepoProfilePath,
+		Env:                   c.env,
+		BuiltinProfiles:       c.cfg.BuiltinProfiles,
+		BuiltinProfilesOrigin: cmp.Or(c.cfg.BuiltinProfilesOrigin, c.cfg.Binary, "workflow"),
 	}
 }
 
@@ -1329,76 +741,4 @@ func validateRunProfileFlags(f *flags) error {
 		}
 	}
 	return nil
-}
-
-func validateResolvedProfileOptions(d *Def, rp *ResolvedProfile) error {
-	if rp == nil {
-		return nil
-	}
-	if len(rp.BaseOptions) > 0 {
-		if _, err := decodeOptions(d, nil, rp.BaseOptions); err != nil {
-			return fmt.Errorf("profile %q (%s) options: %w", rp.Name, rp.File, err)
-		}
-	}
-	if len(rp.WorkflowOptions) > 0 {
-		if _, err := decodeOptions(d, nil, rp.WorkflowOptions); err != nil {
-			return fmt.Errorf("profile %q (%s) workflow %s options: %w", rp.Name, rp.File, d.name, err)
-		}
-	}
-	return nil
-}
-
-func (c *cli) takeResumeBoundaryModelMap(verb, stateDir string, run RunID, f *flags) int {
-	if f.profile == "" && f.profileFile == "" {
-		return c.takeBoundaryModelMap(verb, f)
-	}
-	if f.profile == "" && f.profileFile != "" {
-		return c.failf(exitUsage, "%s: --profile-file requires --profile <name>", verb)
-	}
-	if f.profile == form.ProfileNone {
-		return c.failf(exitUsage, "%s: --profile none is not valid on %s; omit --profile to keep the run's current model map", verb, verb)
-	}
-	if err := form.CheckProfileName(f.profile); err != nil {
-		return c.failf(exitUsage, "%s: --profile: %v", verb, err)
-	}
-	j := c.budgeted(rootedFileJournal(stateDir, ""))
-	unlock, err := j.Lock(run)
-	if err != nil {
-		return c.fromError(verb, err)
-	}
-	recs, err := j.Records(run)
-	unlock()
-	if err != nil {
-		return c.fromError(verb, err)
-	}
-	var defName, startedWS string
-	if len(recs) > 0 {
-		data, derr := decodeData(recs[0])
-		if derr != nil {
-			return c.fromError(verb, derr)
-		}
-		if started, ok := data.(*RunStartedData); ok && started != nil {
-			defName = started.Def
-			startedWS = started.Workspace
-		}
-	}
-	ws := cmp.Or(f.workspace, startedWS, ".")
-	absWS, err := realPath(ws)
-	if err != nil {
-		return c.failf(exitInfra, "%s: %v", verb, err)
-	}
-	resolved, err := ResolveProfile(f.profile, defName, c.profileLookupOptions(f.profileFile, absWS))
-	if err != nil {
-		return c.failf(exitUsage, "%s: %v", verb, err)
-	}
-	cliMap, cliRules, err := ParseModelMapSpec(f.modelMap...)
-	if err != nil {
-		return c.failf(exitUsage, "%s: %v", verb, err)
-	}
-	if resolved != nil {
-		c.boundaryModelMap, c.boundaryLabelRules = mergeModelMapLayers(cliMap, cliRules, resolved.ModelMap, resolved.LabelRules)
-	} else {
-		c.boundaryModelMap, c.boundaryLabelRules = cliMap, cliRules
-	}
-	return exitOK
 }

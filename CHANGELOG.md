@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- Run profiles resolve in two stacks. Shared profiles and workflow-specific profiles each use built-in, user, and project layers in increasing order of precedence. Workflow values override shared values, and CLI flags take precedence over both. `--profile <name>` selects a profile in one stack while normally keeping the other stack's default.
+- Profiles can inherit with `base = "<name>"`. A same-name base patches a lower layer, and `base = "none"` provides a standalone opt-out from cross-stack merging. The engine supplies minimal harness presets. Workflow binaries can ship profiles with `wf.MainConfig.BuiltinProfiles` and test them with `wf.ValidateBuiltinProfiles`.
+- A model pinned alongside a same-label harness in one `model_map` can be inherited only if that harness wins after the profiles are merged. A higher profile layer can supply its own model for a new harness.
+- `profiles` reports sources and inheritance. `profiles --show <name> --workflow <def>` displays effective values and their sources with environment values from `headless.env_set` redacted. New runs record the profile chain with their effective settings.
+
+### Upgrading
+
+- Move profiles from `${XDG_CONFIG_HOME:-$HOME/.config}/super-workflow/profiles.toml` to `${XDG_CONFIG_HOME:-$HOME/.config}/super/profiles.toml`, and from `<workspace>/.super-workflow/profiles.toml` to `<workspace>/.super/profiles.toml`. The engine no longer searches the legacy paths.
+- Review same-name profiles and `default` settings in shared and workflow files. Project layers now take precedence over user layers within each stack. A distinct `MainConfig.RepoProfilePath` adds a workflow project layer alongside `.super/profiles.toml`. Use `profiles --show` to check the effective settings before starting new runs.
+
 ## v0.49.0
 
 The Go module is `github.com/alepar/super` at tag `v0.49.0`. GitHub plugin installs use `plugin-v0.49.0`.

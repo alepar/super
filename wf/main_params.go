@@ -16,7 +16,7 @@ import (
 // explicit values for host facts their environment does not provide.
 func (r *Registration) ResolveRunParams(params map[string]string, rc RunContext) error {
 	rc.Params = params
-	if err := r.resolveParams(params, rc); err != nil {
+	if err := r.resolveParams(params, rc, nil); err != nil {
 		return err
 	}
 	return r.deriveAtCreation(params, rc)
@@ -25,8 +25,9 @@ func (r *Registration) ResolveRunParams(params map[string]string, rc RunContext)
 // resolveParams completes the --param values of a run of r in place: @<path>
 // values of file params become the file's text, the required params are
 // checked, and every param still absent takes its default, in spec order. A
-// param given under an old alias counts as given.
-func (r *Registration) resolveParams(params map[string]string, rc RunContext) error {
+// param given under an old alias counts as given. Recorded inputs fill
+// omissions before defaults. Recorded file params already contain their text.
+func (r *Registration) resolveParams(params map[string]string, rc RunContext, recorded map[string]string) error {
 	if r.Def != nil && len(r.Def.aliases) > 0 && len(params) > 0 {
 		norm := r.Def.normalizeAliases(params)
 		clear(params)
@@ -47,6 +48,11 @@ func (r *Registration) resolveParams(params map[string]string, rc RunContext) er
 			return fmt.Errorf("--param %s=%s: %w", p.Name, v, err)
 		}
 		params[p.Name] = string(raw)
+	}
+	for name, value := range recorded {
+		if _, given := params[name]; !given {
+			params[name] = value
+		}
 	}
 	var missing []string
 	required := append([]string(nil), r.Required...)

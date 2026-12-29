@@ -893,13 +893,16 @@ type RunStartedData struct {
 
 	Def        string
 	Version    int
-	Profile    string              `json:",omitempty"` // named run profile from profiles.toml applied at creation
+	Profile    string              `json:",omitempty"` // named run profile applied at creation
 	Params     map[string]string   `json:",omitempty"`
 	ParamPaths map[string]PathBase `json:",omitempty"`
 	Options    json.RawMessage     `json:",omitempty"`
 	Workspace  string              `json:",omitempty"`
 	ModelMap   map[string]string   `json:",omitempty"`
 	LabelRules []LabelRule         `json:",omitempty"`
+	// ProfileChain is the provenance of the flattened profile values recorded
+	// here, in merge order. Older journals carry only Profile.
+	ProfileChain []ProfileLayerRef `json:",omitempty"`
 	// Models is the tier -> concrete model map resolved at creation (already
 	// post --model-map). It governs the whole run, resume included; a journal
 	// without it predates tiers.
@@ -1601,9 +1604,10 @@ type BreakpointStatus struct {
 // ResumedData is the payload of resumed (wf resume).
 type ResumedData struct {
 	// ModelMap and LabelRules are the --model-map the person gave at this
-	// resume: the segment it opens resolves them for its harness. Both empty
-	// carries the previous segment's map and label rules on.
-	ModelMap   map[string]string `json:",omitempty"`
+	// resume: the segment it opens resolves them for its harness. A nil map
+	// and no rules carries the previous segment's map and rules on. An empty
+	// non-nil map records a reset to the harness defaults.
+	ModelMap   map[string]string `json:",omitzero"`
 	LabelRules []LabelRule       `json:",omitempty"`
 	// Budget is the run budget from this resume on (resume --budget), nil
 	// when the resume left it as it was. A resume that clears a budget stop

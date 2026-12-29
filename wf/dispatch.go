@@ -803,11 +803,5 @@ func familyProblem(f Family) string {
 
 // headlessNames are the harnesses with a headless launch.
 func headlessNames() []string {
-	var out []string
-	for _, n := range harness.Names() {
-		if harness.HeadlessFor(n) != nil {
-			out = append(out, n)
-		}
-	}
-	return out
+	return harness.HeadlessNames()
 }

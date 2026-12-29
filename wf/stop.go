@@ -197,6 +197,8 @@ func coordinatorIdentities(recs []JournalRecord) []operatorIdentity {
 func (e *Engine) ResumeAs(run RunID, op Operator) error { return e.resume(run, &op) }
 
 func (e *Engine) resume(run RunID, op *Operator) error {
+	modelMap, labelRules := e.opts.BoundaryModelMap, e.opts.BoundaryLabelRules
+	hasBoundaryMap := modelMap != nil || len(labelRules) > 0
 	// The refusals read the raw records before the fold migrates or adopts
 	// anything: a refused resume --adopt must leave the stopped run's
 	// journal as it was, readable by the binary that stopped it.
@@ -228,7 +230,6 @@ func (e *Engine) resume(run RunID, op *Operator) error {
 		if ended && e.opts.Adopt {
 			return fmt.Errorf("%w: resume: run %s has ended: an ended run is never resumed; rewind it (wf dev rewind --to died) and adopt the fork", ErrRejected, run)
 		}
-		hasBoundaryMap := len(e.opts.BoundaryModelMap) > 0 || len(e.opts.BoundaryLabelRules) > 0
 		if hasBoundaryMap && !paused && !unbound {
 			// an earlier revision: no change mid-segment, and nothing adopted first. A
 			// segment a boundary opened and no coordinator has bound yet is
@@ -255,9 +256,6 @@ func (e *Engine) resume(run RunID, op *Operator) error {
 		if c.st.ended {
 			return fmt.Errorf("%w: resume: run %s has ended: an ended run is never resumed", ErrRejected, run)
 		}
-		modelMap := e.opts.BoundaryModelMap
-		labelRules := e.opts.BoundaryLabelRules
-		hasBoundaryMap := len(modelMap) > 0 || len(labelRules) > 0
 		if err := checkModelMap(c.st.def, modelMap, labelRules); err != nil {
 			return fmt.Errorf("resume: %w", err)
 		}

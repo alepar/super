@@ -122,11 +122,14 @@ type EngineOptions struct {
 	// (harness.WeakHints), journaled at the run's start.
 	HarnessHints []string
 
-	Defs       []*Def            // name to Def lookup for a fresh process
-	Workspace  string            // journaled in run_started
-	Profile    string            // named run profile from profiles.toml applied at creation (journaled in run_started)
-	ModelMap   map[string]string // journaled in run_started; the CLI's PreflightContext map
-	LabelRules []LabelRule       // ordered @<label> rules from --model-map, journaled in run_started
+	Defs         []*Def            // name to Def lookup for a fresh process
+	Workspace    string            // journaled in run_started
+	Profile      string            // named run profile applied at creation (journaled in run_started)
+	ProfileChain []ProfileLayerRef // profile layers applied at creation, in merge order
+	ModelMap     map[string]string // journaled in run_started; the CLI's PreflightContext map
+	LabelRules   []LabelRule       // ordered @<label> rules from --model-map, journaled in run_started
+	// An explicit profile may replace the predecessor's map with an empty one.
+	replaceStartModelMap bool
 	// ModelClass, when non-empty, pins the resolved wf.ModelClass() value
 	// ("compact", "standard", "frontier", or "unknown") for every unit issued
 	// or offered by this engine. Intended for deterministic tests and
@@ -1412,7 +1415,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	// caller says otherwise: its options, delegations, model map and
 	// workspace. The harness is the current coordinator's.
 	modelMap, delegations, workspace := e.opts.ModelMap, e.opts.Delegations, e.opts.Workspace
-	profile := e.opts.Profile
+	profile, profileChain := e.opts.Profile, e.opts.ProfileChain
 	labelRules := slices.Clone(e.opts.LabelRules)
 	snapshots := e.opts.Snapshots
 	pagedPrompts := e.opts.PagedPrompts
@@ -1425,7 +1428,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		haltBeforeLaunch = e.replayStarted.HaltBeforeLaunch
 		noEscalateRetries = e.replayStarted.NoEscalateRetries
 		noForkRetries = e.replayStarted.NoForkRetries
-		profile = e.replayStarted.Profile
+		profile, profileChain = e.replayStarted.Profile, e.replayStarted.ProfileChain
 	} else {
 		haltBefore, err = resolveBreakpoints(d, e.opts.HaltBefore)
 		if err != nil {
@@ -1443,7 +1446,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 		if len(delegations) == 0 {
 			delegations = pred.Delegations
 		}
-		if len(modelMap) == 0 && len(labelRules) == 0 {
+		if !e.opts.replaceStartModelMap && len(modelMap) == 0 && len(labelRules) == 0 {
 			modelMap = pred.ModelMap
 			labelRules = slices.Clone(pred.LabelRules)
 		}
@@ -1712,7 +1715,7 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	}
 	build := currentBuild()
 	err = c.emitAs("", "", 0, JournalRunStarted, 0, RunStartedData{
-		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, HaltBeforeLaunch: haltBeforeLaunch, Snapshots: snapshots, NoEscalateRetries: noEscalateRetries, NoForkRetries: noForkRetries, Def: d.name, Version: d.version, Profile: profile, Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
+		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, HaltBeforeLaunch: haltBeforeLaunch, Snapshots: snapshots, NoEscalateRetries: noEscalateRetries, NoForkRetries: noForkRetries, Def: d.name, Version: d.version, Profile: profile, ProfileChain: slices.Clone(profileChain), Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
 		Assets: assets, AssetRoots: roots, Worktrees: successorWorktrees(pred),
 		Harness: harness, HarnessFromEnv: e.opts.HarnessFromEnv && harness == e.opts.Harness,
 		Workspace: workspace, ModelMap: modelMap, LabelRules: slices.Clone(labelRules), Models: nilIfEmpty(models), Efforts: nilIfEmpty(efforts), ChildModels: childModels, Headless: headlessCfg, Budget: e.opts.RunBudget,

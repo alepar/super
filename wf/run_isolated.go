@@ -222,7 +222,7 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 			Workspace: absWS,
 			Now:       time.Now().UTC(),
 		}
-		if err := cfg.Registration.resolveParams(params, rc); err != nil {
+		if err := cfg.Registration.resolveParams(params, rc, nil); err != nil {
 			return res, fmt.Errorf("RunIsolated: definition %s %w", def.name, err)
 		}
 		if err := cfg.Registration.deriveAtCreation(params, rc); err != nil {

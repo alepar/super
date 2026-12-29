@@ -375,6 +375,17 @@ func Names() []string {
 	return out
 }
 
+// HeadlessNames lists the registered adapters that provide headless launches.
+func HeadlessNames() []string {
+	var names []string
+	for _, name := range Names() {
+		if HeadlessFor(name) != nil {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // Detect names the harness whose environment env is: the first registered
 // adapter, in detection order, with a marker set that is not weak; else the
 // first with a weak marker set; otherwise generic.

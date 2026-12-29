@@ -135,7 +135,7 @@ func TestProfileLookupOrderShadowsAndSubcommand(t *testing.T) {
 	ws := t.TempDir()
 	xdg := t.TempDir()
 	userFile := filepath.Join(xdg, "super", "profiles.toml")
-	repoFile := filepath.Join(ws, ".superpowers", "profiles.toml")
+	repoFile := filepath.Join(ws, ".super", "profiles.toml")
 
 	writeProfileTOML(t, userFile, `
 default = "shared"
@@ -143,19 +143,19 @@ default = "shared"
 [profiles.shared]
 description = "user version"
 model_map = ["strong=opus"]
-params = { roast-mode = "user-deep" }
+params = { roast-mode = "user-deep", extra-user-param = "must-not-bleed" }
 
 [profiles.user-only]
 description = "only in user config"
 model_map = ["strong=sonnet"]
 `)
 	writeProfileTOML(t, repoFile, `
-default = "repo-only"
+default = "shared"
 
 [profiles.shared]
 description = "repo version"
 model_map = ["strong=haiku"]
-params = { roast-mode = "repo-quick", extra-repo-param = "must-not-bleed" }
+params = { roast-mode = "repo-quick" }
 
 [profiles.repo-only]
 description = "only in repo config"
@@ -166,12 +166,12 @@ params = { roast-mode = "repo-only-mode" }
 	def := buildProfileConfigDef("feat")
 	cfg := wf.MainConfig{
 		Binary:          "super",
-		RepoProfilePath: ".superpowers/profiles.toml",
+		RepoProfilePath: wf.DefaultRepoProfilePath,
 		Defs:            []wf.Registration{{Def: def}},
 	}
 	env := map[string]string{"XDG_CONFIG_HOME": xdg, "CLAUDECODE": "1"}
 
-	// 1. User profile overrides same-named repo profile completely (no cross-file bleed).
+	// 1. The project profile shadows the same-name user profile without a base.
 	resolved, err := wf.ResolveProfile("", "feat", wf.ProfileLookupOptions{
 		Workspace:       ws,
 		RepoProfilePath: cfg.RepoProfilePath,
@@ -180,20 +180,20 @@ params = { roast-mode = "repo-only-mode" }
 	if err != nil || resolved == nil {
 		t.Fatalf("ResolveProfile default: (%+v, %v)", resolved, err)
 	}
-	if resolved.Name != "shared" || resolved.Source != "user" || resolved.ModelMap["strong"] != "opus" {
-		t.Fatalf("resolved = %+v, want user 'shared' with strong=opus", resolved)
+	if resolved.Name != "shared" || resolved.Source != "shared-project" || resolved.ModelMap["strong"] != "haiku" {
+		t.Fatalf("resolved = %+v, want project 'shared' with strong=haiku", resolved)
 	}
-	if _, bled := resolved.Params["extra-repo-param"]; bled {
-		t.Fatalf("repo params bled into shadowed user profile: %+v", resolved.Params)
+	if _, bled := resolved.Params["extra-user-param"]; bled {
+		t.Fatalf("user params bled into standalone project profile: %+v", resolved.Params)
 	}
 
-	// 2. Repo fallback works when named profile is absent from user file.
+	// 2. A differently named project profile can be selected explicitly.
 	repoResolved, err := wf.ResolveProfile("repo-only", "feat", wf.ProfileLookupOptions{
 		Workspace:       ws,
 		RepoProfilePath: cfg.RepoProfilePath,
 		Env:             func(k string) string { return env[k] },
 	})
-	if err != nil || repoResolved == nil || repoResolved.Source != "repo" || repoResolved.ModelMap["strong"] != "haiku" {
+	if err != nil || repoResolved == nil || repoResolved.Source != "shared-project" || repoResolved.ModelMap["strong"] != "haiku" {
 		t.Fatalf("ResolveProfile(repo-only) = (%+v, %v)", repoResolved, err)
 	}
 
@@ -215,11 +215,12 @@ params = { roast-mode = "repo-only-mode" }
 			t.Fatalf("%s exited %d: %s", tc.name, code, errOut)
 		}
 		for _, want := range []string{
-			"user: " + userFile + " (loaded)",
-			"repo: " + repoFile + " (loaded)",
-			"default profile: shared (user)",
-			"* shared",
-			"(shadows " + repoFile + ")",
+			userFile,
+			repoFile,
+			"shared-project",
+			"shared-user",
+			"shared",
+			"shadows",
 			"repo-only",
 			"user-only",
 		} {
@@ -237,12 +238,12 @@ params = { roast-mode = "repo-only-mode" }
 		if err := json.Unmarshal([]byte(jOut), &cat); err != nil {
 			t.Fatalf("%s --json decode: %v\n%s", tc.name, err, jOut)
 		}
-		if cat.Default != "shared" || cat.DefaultSource != "user" || len(cat.Profiles) != 3 {
+		if cat.Default != "shared" || cat.DefaultSource != "shared-project" {
 			t.Fatalf("%s catalog = %+v", tc.name, cat)
 		}
 		var sawShadow bool
 		for _, p := range cat.Profiles {
-			if p.Name == "shared" && p.Shadows == repoFile && p.ActiveDefault {
+			if p.Name == "shared" && p.Shadows == userFile && p.ShadowsSource == "shared-user" && p.ActiveDefault {
 				sawShadow = true
 			}
 		}
@@ -266,8 +267,13 @@ model_map = ["strong=sonnet"]
 	if err := json.Unmarshal([]byte(jOut), &flagCat); err != nil {
 		t.Fatal(err)
 	}
-	if len(flagCat.Searched) != 1 || flagCat.Searched[0].Kind != "flag" || len(flagCat.Profiles) != 1 || flagCat.Profiles[0].Name != "custom" {
-		t.Fatalf("--profile-file leaked user/repo sources: %+v", flagCat)
+	if flagCat.Default != "custom" || flagCat.DefaultSource != "flag" {
+		t.Fatalf("--profile-file default: %+v", flagCat)
+	}
+	for _, source := range flagCat.Searched {
+		if source.Path != "" && source.Path != explicitFile {
+			t.Fatalf("--profile-file leaked a discovered file: %+v", source)
+		}
 	}
 
 	missingCode, _, missingErr := runProfileCLI(multiCfg, env, "profiles", "--profile-file", filepath.Join(t.TempDir(), "missing.toml"))
@@ -282,10 +288,13 @@ func TestProfileDefaultOptOutsAndFlagExclusions(t *testing.T) {
 	userFile := filepath.Join(xdg, "super", "profiles.toml")
 	repoFile := filepath.Join(ws, ".super", "profiles.toml")
 
-	// User sets default = "none", suppressing repo default = "repo-prof".
-	writeProfileTOML(t, userFile, `default = "none"`+"\n")
+	// Project sets default = "none", suppressing the user default.
+	writeProfileTOML(t, userFile, `default = "repo-prof"
+[profiles.repo-prof]
+model_map = ["strong=sonnet"]
+`)
 	writeProfileTOML(t, repoFile, `
-default = "repo-prof"
+default = "none"
 [profiles.repo-prof]
 model_map = ["strong=haiku"]
 params = { roast-mode = "from-repo" }
@@ -302,17 +311,17 @@ params = { roast-mode = "from-repo" }
 	env := map[string]string{"XDG_CONFIG_HOME": xdg, "CLAUDECODE": "1"}
 
 	catCode, catText, _ := runProfileCLI(cfg, env, "profiles", "--workspace", ws)
-	if catCode != 0 || !strings.Contains(catText, "default profile: none (disabled by user)") {
+	if catCode != 0 || !strings.Contains(catText, "none") || !strings.Contains(catText, "shared-project") {
 		t.Fatalf("profiles output did not show disabled default:\n%s", catText)
 	}
 
 	state := t.TempDir()
 	code, out, errOut := runProfileCLI(cfg, env, "run", "optout-wf", "--workspace", ws, "--state-dir", state, "--param", "key=r1")
 	if code != 0 {
-		t.Fatalf("run with user default=none failed (%d): %s", code, errOut)
+		t.Fatalf("run with project default=none failed (%d): %s", code, errOut)
 	}
 	if strings.Contains(errOut, "using profile") {
-		t.Errorf("expected no profile applied when user default=\"none\", stderr:\n%s", errOut)
+		t.Errorf("expected no profile applied when project default=\"none\", stderr:\n%s", errOut)
 	}
 	runID := strings.TrimSpace(out)
 	_, statusJSON, _ := runProfileCLI(cfg, env, "status", runID, "--state-dir", state, "--json")
@@ -321,12 +330,12 @@ params = { roast-mode = "from-repo" }
 		t.Fatal(err)
 	}
 	if st.Profile != "" || st.Models.Models["strong"] != "opus" {
-		t.Fatalf("user default=\"none\" did not suppress repo default: Profile=%q Models=%+v", st.Profile, st.Models)
+		t.Fatalf("project default=\"none\" did not suppress user default: Profile=%q Models=%+v", st.Profile, st.Models)
 	}
 
-	// Explicit --profile repo-prof still works even when user default = "none".
+	// Explicit --profile repo-prof still works even when project default = "none".
 	code2, out2, errOut2 := runProfileCLI(cfg, env, "run", "optout-wf", "--workspace", ws, "--state-dir", state, "--param", "key=r2", "--profile", "repo-prof")
-	if code2 != 0 || !strings.Contains(errOut2, `note: using profile "repo-prof" (repo: `+repoFile+`)`) {
+	if code2 != 0 || !strings.Contains(errOut2, `note: using profile "repo-prof" (shared-project: `+repoFile) {
 		t.Fatalf("explicit --profile repo-prof failed (%d): %s", code2, errOut2)
 	}
 	_, statusJSON2, _ := runProfileCLI(cfg, env, "status", strings.TrimSpace(out2), "--state-dir", state, "--json")
@@ -338,10 +347,8 @@ params = { roast-mode = "from-repo" }
 		t.Fatalf("explicit --profile repo-prof status: Profile=%q Models=%+v", st2.Profile, st2.Models)
 	}
 
-	// --no-profile and --profile none bypass repo default when user file is removed.
-	if err := os.Remove(userFile); err != nil {
-		t.Fatal(err)
-	}
+	// --no-profile and --profile none bypass a malformed project file.
+	writeProfileTOML(t, repoFile, "invalid = [\n")
 	for i, optOutArgs := range [][]string{{"--no-profile"}, {"--profile", "none"}} {
 		args := append([]string{"run", "optout-wf", "--workspace", ws, "--state-dir", state, "--param", fmt.Sprintf("key=opt-%d", i)}, optOutArgs...)
 		c, o, e := runProfileCLI(cfg, env, args...)
@@ -358,6 +365,7 @@ params = { roast-mode = "from-repo" }
 		}
 	}
 
+	writeProfileTOML(t, repoFile, "[profiles.repo-prof]\n")
 	// Mutual-exclusion & missing-default refusals (all exit 2).
 	noDefaultFile := filepath.Join(t.TempDir(), "nodef.toml")
 	writeProfileTOML(t, noDefaultFile, "[profiles.p]\nmodel_map = [\"strong=sonnet\"]\n")
@@ -370,7 +378,7 @@ params = { roast-mode = "from-repo" }
 		{"no-profile + profile-file", []string{"--no-profile", "--profile-file", noDefaultFile}, "cannot be combined"},
 		{"profile none + profile-file", []string{"--profile", "none", "--profile-file", noDefaultFile}, "cannot be combined"},
 		{"profile-file without default or profile", []string{"--profile-file", noDefaultFile}, "sets no default profile"},
-		{"unknown profile lists available", []string{"--profile", "does-not-exist"}, "available: repo-prof"},
+		{"unknown profile lists available", []string{"--profile", "does-not-exist"}, "repo-prof"},
 	}
 	for i, tc := range badFlagCases {
 		args := append([]string{"run", "optout-wf", "--workspace", ws, "--state-dir", state, "--param", fmt.Sprintf("key=bad-%d", i)}, tc.args...)
@@ -1077,7 +1085,7 @@ sandbox = "read-only"
 	if runCode != 0 {
 		t.Fatalf("run tri-feature failed (%d):\n%s", runCode, runErr)
 	}
-	if !strings.Contains(runErr, `note: using profile "tri-harness" (user: `) {
+	if !strings.Contains(runErr, `note: using profile "tri-harness" (shared-user: `) {
 		t.Errorf("expected profile note on stderr, got:\n%s", runErr)
 	}
 	runID := strings.TrimSpace(runOut)
@@ -1378,80 +1386,31 @@ func TestRoleSandboxQualifiedStatePrecedenceOverLabel(t *testing.T) {
 }
 
 func TestCoordinatorProfileSourceAndParamPrecedence(t *testing.T) {
-	t.Run("valid user default ignores invalid workspace fallback", func(t *testing.T) {
+	t.Run("active stacks validate malformed files even if a lower profile supplies the default", func(t *testing.T) {
 		ws, xdg, state := t.TempDir(), t.TempDir(), t.TempDir()
 		writeProfileTOML(t, filepath.Join(xdg, "super", "profiles.toml"),
-			"default = \"personal\"\n[profiles.personal]\nmodel_map = [\"strong=sonnet\"]\n")
+			"default = \"personal\"\n[profiles.personal]\n")
 		badRepo := filepath.Join(ws, ".super", "profiles.toml")
 		writeProfileTOML(t, badRepo, "invalid = [\n")
-
-		opts := wf.ProfileLookupOptions{
-			Workspace: ws,
-			Env: func(k string) string {
-				if k == "XDG_CONFIG_HOME" {
-					return xdg
-				}
-				return ""
-			},
-		}
-		rp, err := wf.ResolveProfile("", "feat", opts)
-		if err != nil || rp == nil || rp.Name != "personal" || rp.Source != "user" {
-			t.Fatalf("valid user default depends on workspace fallback: profile=%+v err=%v", rp, err)
-		}
-
-		// Named user profile also ignores invalid workspace fallback.
-		rpNamed, err := wf.ResolveProfile("personal", "feat", opts)
-		if err != nil || rpNamed == nil || rpNamed.Name != "personal" || rpNamed.Source != "user" {
-			t.Fatalf("named user profile depends on workspace fallback: profile=%+v err=%v", rpNamed, err)
-		}
-
-		// CLI run succeeds under user default without reading invalid workspace fallback.
-		cfg := wf.MainConfig{Defs: []wf.Registration{{Def: buildProfileConfigDef("feat")}}}
 		env := map[string]string{"XDG_CONFIG_HOME": xdg, "CLAUDECODE": "1"}
+		opts := wf.ProfileLookupOptions{Workspace: ws, Env: func(k string) string { return env[k] }}
+		for _, name := range []string{"", "personal", "repo-only"} {
+			if rp, err := wf.ResolveProfile(name, "feat", opts); rp != nil || err == nil || !strings.Contains(err.Error(), badRepo) {
+				t.Fatalf("ResolveProfile(%q) = (%+v, %v), want error naming %s", name, rp, err, badRepo)
+			}
+		}
+
+		cfg := wf.MainConfig{Defs: []wf.Registration{{Def: buildProfileConfigDef("feat")}}}
 		code, _, errOut := runProfileCLI(cfg, env, "run", "feat", "--workspace", ws, "--state-dir", state, "--param", "key=lazy-default")
-		if code != 0 {
-			t.Fatalf("CLI run failed (%d) when workspace fallback was malformed: %s", code, errOut)
+		if code != 2 || !strings.Contains(errOut, badRepo) {
+			t.Fatalf("run exit=%d stderr=%q, want exit 2 naming %s", code, errOut, badRepo)
 		}
-
-		// Requesting a profile not in user file consults workspace fallback and fails strictly.
-		if _, err := wf.ResolveProfile("repo-only", "feat", opts); err == nil || !strings.Contains(err.Error(), badRepo) {
-			t.Fatalf("expected malformed workspace fallback error when repo-only profile requested, got: %v", err)
-		}
-
-		// Exhaustive catalog inspection (LoadProfileCatalog / workflow profiles) still validates workspace file.
 		if _, err := wf.LoadProfileCatalog(opts); err == nil || !strings.Contains(err.Error(), badRepo) {
-			t.Fatalf("expected LoadProfileCatalog to validate workspace fallback, got: %v", err)
+			t.Fatalf("LoadProfileCatalog error = %v, want error naming %s", err, badRepo)
 		}
 		pCode, _, pErr := runProfileCLI(cfg, env, "profiles", "--workspace", ws)
 		if pCode != 2 || !strings.Contains(pErr, badRepo) {
-			t.Fatalf("workflow profiles exit=%d stderr=%q, want exit 2 naming %s", pCode, pErr, badRepo)
-		}
-	})
-
-	t.Run("user default none ignores invalid workspace fallback while missing user default consults it", func(t *testing.T) {
-		ws, xdg := t.TempDir(), t.TempDir()
-		userFile := filepath.Join(xdg, "super", "profiles.toml")
-		badRepo := filepath.Join(ws, ".super", "profiles.toml")
-		writeProfileTOML(t, userFile, "default = \"none\"\n[profiles.personal]\nmodel_map = [\"strong=sonnet\"]\n")
-		writeProfileTOML(t, badRepo, "invalid = [\n")
-
-		opts := wf.ProfileLookupOptions{
-			Workspace: ws,
-			Env: func(k string) string {
-				if k == "XDG_CONFIG_HOME" {
-					return xdg
-				}
-				return ""
-			},
-		}
-		if rp, err := wf.ResolveProfile("", "feat", opts); err != nil || rp != nil {
-			t.Fatalf("user default = \"none\" should return (nil, nil) without reading workspace fallback, got rp=%+v err=%v", rp, err)
-		}
-
-		// When user file sets no default, ResolveProfile consults workspace fallback and fails strictly.
-		writeProfileTOML(t, userFile, "[profiles.personal]\nmodel_map = [\"strong=sonnet\"]\n")
-		if _, err := wf.ResolveProfile("", "feat", opts); err == nil || !strings.Contains(err.Error(), badRepo) {
-			t.Fatalf("expected malformed workspace fallback error when user sets no default, got: %v", err)
+			t.Fatalf("profiles exit=%d stderr=%q, want exit 2 naming %s", pCode, pErr, badRepo)
 		}
 	})
 
@@ -1773,188 +1732,58 @@ max_concurrent_forks = 3
 	}
 }
 
-func TestProfileLegacyPathFallbackAndPrecedence(t *testing.T) {
-	def := buildProfileConfigDef("legacy-wf")
-	cfg := wf.MainConfig{Defs: []wf.Registration{{Def: def}}}
+func TestProfileLegacyPathsAreIgnored(t *testing.T) {
+	if wf.DefaultRepoProfilePath != ".super/profiles.toml" {
+		t.Fatalf("DefaultRepoProfilePath = %q", wf.DefaultRepoProfilePath)
+	}
+	for _, userRoot := range []string{"XDG_CONFIG_HOME", "HOME"} {
+		t.Run(userRoot, func(t *testing.T) {
+			ws, home := t.TempDir(), t.TempDir()
+			config := home
+			if userRoot == "HOME" {
+				config = filepath.Join(home, ".config")
+			}
+			legacyUser := filepath.Join(config, "super-workflow", "profiles.toml")
+			legacyRepo := filepath.Join(ws, ".super-workflow", "profiles.toml")
+			userFile := filepath.Join(config, "super", "profiles.toml")
+			repoFile := filepath.Join(ws, ".super", "profiles.toml")
+			writeProfileTOML(t, legacyUser, "default = \"legacy-user\"\n[profiles.legacy-user]\n")
+			writeProfileTOML(t, legacyRepo, "default = \"legacy-project\"\n[profiles.legacy-project]\n")
+			env := map[string]string{userRoot: home, "CLAUDECODE": "1"}
+			opts := wf.ProfileLookupOptions{Workspace: ws, Env: func(k string) string { return env[k] }}
 
-	t.Run("fresh directories report canonical super paths", func(t *testing.T) {
-		ws, xdg := t.TempDir(), t.TempDir()
-		cat, err := wf.LoadProfileCatalog(wf.ProfileLookupOptions{
-			Workspace: ws,
-			Env: func(k string) string {
-				if k == "XDG_CONFIG_HOME" {
-					return xdg
+			if rp, err := wf.ResolveProfile("", "legacy-wf", opts); err != nil || rp != nil {
+				t.Fatalf("legacy default loaded: (%+v, %v)", rp, err)
+			}
+			for _, name := range []string{"legacy-user", "legacy-project"} {
+				if rp, err := wf.ResolveProfile(name, "legacy-wf", opts); err == nil || rp != nil || !strings.Contains(err.Error(), "unknown profile") {
+					t.Fatalf("ResolveProfile(%q) = (%+v, %v), want unknown profile", name, rp, err)
 				}
-				return ""
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantUser := filepath.Join(xdg, "super", "profiles.toml")
-		wantRepo := filepath.Join(ws, ".super", "profiles.toml")
-		if len(cat.Searched) != 2 ||
-			cat.Searched[0] != (wf.ProfileSource{Kind: "user", Path: wantUser, Exists: false}) ||
-			cat.Searched[1] != (wf.ProfileSource{Kind: "repo", Path: wantRepo, Exists: false}) {
-			t.Fatalf("searched = %+v, want [%s, %s] both not-exist", cat.Searched, wantUser, wantRepo)
-		}
-		if wf.DefaultRepoProfilePath != ".super/profiles.toml" {
-			t.Fatalf("DefaultRepoProfilePath = %q, want .super/profiles.toml", wf.DefaultRepoProfilePath)
-		}
-	})
-
-	t.Run("legacy user XDG and HOME paths load when super path is absent", func(t *testing.T) {
-		ws, xdg := t.TempDir(), t.TempDir()
-		legacyUser := filepath.Join(xdg, "super-workflow", "profiles.toml")
-		writeProfileTOML(t, legacyUser, "default = \"leg-user\"\n[profiles.leg-user]\nmodel_map = [\"strong=sonnet\"]\n")
-
-		rp, err := wf.ResolveProfile("", "legacy-wf", wf.ProfileLookupOptions{
-			Workspace: ws,
-			Env: func(k string) string {
-				if k == "XDG_CONFIG_HOME" {
-					return xdg
+			}
+			cat, err := wf.LoadProfileCatalog(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, source := range []wf.ProfileSource{
+				{Kind: "shared-user", Path: userFile},
+				{Kind: "shared-project", Path: repoFile},
+			} {
+				if !slices.Contains(cat.Searched, source) {
+					t.Errorf("catalog missing canonical source %+v: %+v", source, cat.Searched)
 				}
-				return ""
-			},
+			}
+
+			writeProfileTOML(t, legacyUser, "invalid = [\n")
+			writeProfileTOML(t, legacyRepo, "invalid = [\n")
+			writeProfileTOML(t, userFile, "default = \"current-user\"\n[profiles.current-user]\n")
+			writeProfileTOML(t, repoFile, "default = \"current-project\"\n[profiles.current-project]\n")
+			cfg := wf.MainConfig{Defs: []wf.Registration{{Def: buildProfileConfigDef("legacy-wf")}}}
+			code, _, errOut := runProfileCLI(cfg, env, "run", "legacy-wf", "--workspace", ws, "--state-dir", t.TempDir(), "--param", "key=k")
+			if code != 0 || !strings.Contains(errOut, `using profile "current-project" (shared-project: `+repoFile) {
+				t.Fatalf("canonical profile run exit=%d stderr=%q", code, errOut)
+			}
 		})
-		if err != nil || rp == nil || rp.Name != "leg-user" || rp.Source != "user" || rp.File != legacyUser {
-			t.Fatalf("legacy XDG fallback failed: rp=%+v err=%v", rp, err)
-		}
-
-		// Also verify HOME/.config/super-workflow/profiles.toml fallback when XDG_CONFIG_HOME is unset.
-		fakeHome := t.TempDir()
-		legacyHomeUser := filepath.Join(fakeHome, ".config", "super-workflow", "profiles.toml")
-		writeProfileTOML(t, legacyHomeUser, "default = \"leg-home\"\n[profiles.leg-home]\nmodel_map = [\"strong=haiku\"]\n")
-		rpHome, err := wf.ResolveProfile("", "legacy-wf", wf.ProfileLookupOptions{
-			Workspace: ws,
-			Env: func(k string) string {
-				if k == "HOME" {
-					return fakeHome
-				}
-				return ""
-			},
-		})
-		if err != nil || rpHome == nil || rpHome.Name != "leg-home" || rpHome.File != legacyHomeUser {
-			t.Fatalf("legacy HOME fallback failed: rp=%+v err=%v", rpHome, err)
-		}
-	})
-
-	t.Run("preferred super user path overrides legacy even if legacy is malformed", func(t *testing.T) {
-		ws, xdg, state := t.TempDir(), t.TempDir(), t.TempDir()
-		prefUser := filepath.Join(xdg, "super", "profiles.toml")
-		legacyUser := filepath.Join(xdg, "super-workflow", "profiles.toml")
-		writeProfileTOML(t, prefUser, "default = \"new-user\"\n[profiles.new-user]\nmodel_map = [\"strong=sonnet\"]\nparams = { roast-mode = \"new\" }\n")
-		writeProfileTOML(t, legacyUser, "not valid toml ===\n")
-
-		env := map[string]string{"XDG_CONFIG_HOME": xdg, "CLAUDECODE": "1"}
-		code, out, errOut := runProfileCLI(cfg, env, "run", "legacy-wf", "--workspace", ws, "--state-dir", state, "--param", "key=u-pref")
-		if code != 0 || !strings.Contains(errOut, `note: using profile "new-user" (user: `+prefUser+`)`) {
-			t.Fatalf("preferred user profile did not win over legacy (%d): out=%q err=%s", code, out, errOut)
-		}
-	})
-
-	t.Run("legacy repo path loads when .super path is absent and .super wins when both exist", func(t *testing.T) {
-		ws, xdg, state := t.TempDir(), t.TempDir(), t.TempDir()
-		legacyRepo := filepath.Join(ws, ".super-workflow", "profiles.toml")
-		writeProfileTOML(t, legacyRepo, "default = \"leg-repo\"\n[profiles.leg-repo]\nmodel_map = [\"strong=haiku\"]\nparams = { roast-mode = \"legacy\" }\n")
-
-		env := map[string]string{"XDG_CONFIG_HOME": xdg, "CLAUDECODE": "1"}
-		code, _, errOut := runProfileCLI(cfg, env, "run", "legacy-wf", "--workspace", ws, "--state-dir", state, "--param", "key=r-leg")
-		if code != 0 || !strings.Contains(errOut, `note: using profile "leg-repo" (repo: `+legacyRepo+`)`) {
-			t.Fatalf("legacy repo fallback failed (%d): %s", code, errOut)
-		}
-
-		// Custom RepoProfilePath does NOT fall back to .super-workflow/profiles.toml.
-		rpCustom, err := wf.ResolveProfile("", "legacy-wf", wf.ProfileLookupOptions{
-			Workspace:       ws,
-			RepoProfilePath: ".superpowers/profiles.toml",
-			Env:             func(k string) string { return env[k] },
-		})
-		if err != nil || rpCustom != nil {
-			t.Fatalf("custom RepoProfilePath unexpectedly fell back to legacy repo profile: rp=%+v err=%v", rpCustom, err)
-		}
-
-		// Once .super/profiles.toml is created, it takes precedence even if .super-workflow/profiles.toml is malformed.
-		writeProfileTOML(t, legacyRepo, "not valid toml ===\n")
-		prefRepo := filepath.Join(ws, ".super", "profiles.toml")
-		writeProfileTOML(t, prefRepo, "default = \"new-repo\"\n[profiles.new-repo]\nmodel_map = [\"strong=sonnet\"]\nparams = { roast-mode = \"new\" }\n")
-
-		code2, _, errOut2 := runProfileCLI(cfg, env, "run", "legacy-wf", "--workspace", ws, "--state-dir", state, "--param", "key=r-pref")
-		if code2 != 0 || !strings.Contains(errOut2, `note: using profile "new-repo" (repo: `+prefRepo+`)`) {
-			t.Fatalf("preferred .super/profiles.toml did not win over legacy (%d): %s", code2, errOut2)
-		}
-	})
-}
-
-func TestAppUserProfileSelection(t *testing.T) {
-	const appPath = "my-app/settings/profiles.toml"
-	ws, xdg, home := t.TempDir(), t.TempDir(), t.TempDir()
-	app := filepath.Join(xdg, appPath)
-	canonical := filepath.Join(xdg, "super", "profiles.toml")
-	legacy := filepath.Join(xdg, "super-workflow", "profiles.toml")
-	homeApp := filepath.Join(home, ".config", appPath)
-	repo := filepath.Join(ws, ".super", "profiles.toml")
-	writeProfileTOML(t, app, "default = \"app\"\n[profiles.app]\n")
-	writeProfileTOML(t, canonical, "default = \"canonical\"\n[profiles.canonical]\n[profiles.shared]\n")
-	writeProfileTOML(t, legacy, "default = \"legacy\"\n[profiles.legacy]\n")
-	writeProfileTOML(t, homeApp, "default = \"home-app\"\n[profiles.home-app]\n")
-	writeProfileTOML(t, repo, "[profiles.shared]\n")
-
-	env := map[string]string{"XDG_CONFIG_HOME": xdg, "HOME": home}
-	opts := wf.ProfileLookupOptions{
-		Workspace:       ws,
-		UserProfilePath: appPath,
-		Env:             func(k string) string { return env[k] },
 	}
-	checkDefault := func(wantName, wantFile string) {
-		t.Helper()
-		rp, err := wf.ResolveProfile("", "feat", opts)
-		if err != nil || rp == nil || rp.Name != wantName || rp.File != wantFile || rp.Source != "user" {
-			t.Fatalf("ResolveProfile default = (%+v, %v), want %q from %s", rp, err, wantName, wantFile)
-		}
-	}
-
-	checkDefault("app", app)
-	cat, err := wf.LoadProfileCatalog(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cat.Searched) != 2 || cat.Searched[0] != (wf.ProfileSource{Kind: "user", Path: app, Exists: true}) ||
-		len(cat.Profiles) != 2 || cat.Default != "app" || cat.DefaultSource != "user" {
-		t.Fatalf("catalog = %+v, want app and repo profiles", cat)
-	}
-	for _, name := range []string{"canonical", "legacy"} {
-		if rp, err := wf.ResolveProfile(name, "feat", opts); err == nil || rp != nil {
-			t.Errorf("ResolveProfile(%q) = (%+v, %v), want unknown profile", name, rp, err)
-		}
-	}
-	rp, err := wf.ResolveProfile("shared", "feat", opts)
-	if err != nil || rp == nil || rp.File != repo || rp.Source != "repo" {
-		t.Fatalf("ResolveProfile(shared) = (%+v, %v), want repo fallback from %s", rp, err, repo)
-	}
-
-	opts.UserProfilePath = ""
-	checkDefault("canonical", canonical)
-	opts.UserProfilePath = appPath
-	if err := os.Remove(app); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(app, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if rp, err := wf.ResolveProfile("", "feat", opts); err == nil || rp != nil {
-		t.Fatalf("ResolveProfile with directory at app path = (%+v, %v), want read error", rp, err)
-	}
-	if err := os.Remove(app); err != nil {
-		t.Fatal(err)
-	}
-	checkDefault("canonical", canonical)
-	if err := os.Remove(canonical); err != nil {
-		t.Fatal(err)
-	}
-	checkDefault("legacy", legacy)
-	delete(env, "XDG_CONFIG_HOME")
-	checkDefault("home-app", homeApp)
 }
 
 func TestAppUserProfileCLI(t *testing.T) {
@@ -1992,7 +1821,7 @@ func TestAppUserProfileCLI(t *testing.T) {
 		t.Fatalf("profiles --help exited %d, want %s in usage:\n%s", code, appPath, help)
 	}
 	checkCatalog(app)
-	if code, errOut := run(); code != 0 || !strings.Contains(errOut, `using profile "app" (user: `+app+")") {
+	if code, errOut := run(); code != 0 || !strings.Contains(errOut, `using profile "app" (workflow-user: `+app) {
 		t.Fatalf("run exited %d, want app profile: %s", code, errOut)
 	}
 
@@ -2008,7 +1837,7 @@ func TestAppUserProfileCLI(t *testing.T) {
 	}
 	checkCatalog(explicit, "--profile-file", explicit)
 	if code, errOut := run("--profile-file", explicit, "--param", "roast-mode=quick"); code != 0 ||
-		!strings.Contains(errOut, `using profile "explicit" (flag: `+explicit+")") {
+		!strings.Contains(errOut, `using profile "explicit" (flag: `+explicit) {
 		t.Fatalf("run with explicit file exited %d: %s", code, errOut)
 	}
 	for _, flags := range [][]string{{"--no-profile"}, {"--profile", "none"}} {

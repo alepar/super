@@ -142,31 +142,48 @@ effective options on stderr as `run <id> options: <json>`.
 Reusable TOML run profiles (`profiles.toml`) bundle `model_map`, `params`,
 typed `options`, `[profiles.<name>.headless]` settings, and per-definition
 `[profiles.<name>.workflows.<def>]` overrides so multi-harness setups need not
-repeat long flag lists. `workflow run <def>` and `workflow profiles` use the
-same user-first discovery order.
+repeat long flag lists. The shared stack combines engine harness presets,
+`${XDG_CONFIG_HOME:-$HOME/.config}/super/profiles.toml`, and
+`<workspace>/.super/profiles.toml`. A named application can also ship built-in profiles
+and configure its own user and project files. Within each stack, project
+settings take precedence over user settings and user settings take precedence
+over built-ins. The workflow-specific stack overrides the shared stack, and
+explicit flags such as `--param`, `--options`, `--model-map`, and headless flags win
+over both. Migrate any old `super-workflow/profiles.toml` and
+`.super-workflow/profiles.toml` files to the shared paths above. The engine
+no longer searches the legacy paths.
 
-1. `--profile-file <file>` (loads only that file; requires `--profile <name>` unless the file sets `default`),
-2. The first present user file under `${XDG_CONFIG_HOME:-$HOME/.config}` (`user`). The candidates are the binary's optional `MainConfig.UserProfilePath` (for example `super/super-code/profiles.toml`), then `super/profiles.toml`, then `super-workflow/profiles.toml`.
-3. `<workspace>/.super/profiles.toml` (`repo`, falling back to `<workspace>/.super-workflow/profiles.toml` when absent, or `MainConfig.RepoProfilePath` on a named binary).
+Each stack gets its `default` from the highest layer that sets one. A shared
+`default = "none"` clears the shared default. A workflow `default = "none"`
+skips both stacks for a run with no `--profile`. `--profile <name>` searches
+workflow-specific profiles before shared ones, selects the name in its stack,
+and normally retains the other stack's default. A profile can inherit with
+`base = "<name>"`, patch a lower same-name profile by naming itself as its
+base, or use `base = "none"` to opt out of automatic cross-stack merging on
+explicit selection. If the workflow's default ends its base chain in `none`,
+it also opts out of the shared default. See the [engine profile guide](docs/ENGINE.md#run-profiles-profilestoml).
 
-The selected user file supplies all user profiles and the user default.
-If a name is missing from that file, lookup can still find it in the repo.
-An unreadable or malformed selected file stops lookup.
-A user profile shadows a repo profile of the same name (`user` `default` also
-takes precedence over `repo` `default`; `default = "none"` disables any
-repo-level default). Select a profile explicitly with
-`workflow run <def> --profile <name>` (or `--profile-file <file> --profile <name>`),
-or opt out for a run with `workflow run <def> --no-profile` (or `--profile none`).
-Every TOML key is strictly validated (unknown keys, typos, or invalid typed
-`options` fields fail fast with exit 2 naming the file). Within a resolved
-profile, `[profiles.<name>.workflows.<def>]` layers over `[profiles.<name>]`,
-and explicit CLI flags (`--param`, `--options`, `--model-map`, and any
-headless flag) always override the profile; when a profile is active, `run`
-prints `note: using profile "<name>" (<source>: <path>)` on stderr and records
-`profile` on `run_started` and `status --json`. Inspect searched files,
-shadowed names, and the active default with
-`workflow profiles --workspace <dir> --profile-file <file> --json` (all three
-flags optional). By default, a run
+When one `model_map` pairs `@code.harness=claude` with `@code=opus`, that
+model can be inherited only if Claude wins for `code` after the profiles
+are merged. A higher profile layer can keep the harness and inherit the
+model, or set a new harness and its own model. A model rule without a
+same-label harness in its own layer follows ordinary label routing.
+`--model-map` applies over the merged profiles. Bare tier keys apply to the
+coordinator's own models or the run's default headless harness. Qualify a
+tier key with the target harness to scope it directly.
+
+Use `--no-profile` or `--profile none` to opt out of both stacks. With
+`--profile-file <file>`, names and defaults come from that file, with explicit
+inheritance of compiled-in profiles available through `base`. Invalid TOML,
+unknown `@label` targets, and invalid typed `options` produce a usage error
+(exit 2). `run` prints the active profile and its source chain to stderr and
+records `Profile` and `ProfileChain` on `run_started`. `status --json` shows
+the profile name. Use `workflow profiles` to inspect defaults and sources, or
+`workflow profiles --show <name> --workflow <def>` to inspect the effective
+profile for a definition. `drive`, implicit live reattachment, and implicit
+successors use the recorded settings.
+
+By default, a run
 escalates reasoning effort along the target harness's effort ladder and forks
 the prior settled single-shot headless session on submitted validation refusals
 and `SendBack`/`Reject` returns (never on transient aborts, lost leases, or
@@ -1699,10 +1716,10 @@ coordinator continues from the bootstrap. Pass
 `workflow resume <run> --operator <name> --reason <why> --profile <name>` (with
 optional `--profile-file <file>`, and `--model-map` overriding matching keys or
 `@<label>` rules) to switch the new segment's model map and label routing to a
-named profile from `profiles.toml` (`resume` without `--profile` never loads
-`profiles.toml`'s `default`, so a resume without flags preserves the run's
-existing model map; `params`, `options`, and `headless` remain immutable after
-`run_started`). The resumed record keeps the
+named profile resolved through both stacks. Resume without `--profile` skips
+profile discovery and carries the stored routing forward unless overridden by
+`--model-map`. The run keeps the `params`, `options`, and `headless` settings
+recorded on `run_started`. The resumed record keeps the
 operator's name, its session and the reason. `resume` on a stopped run is
 refused (exit 4) without `--operator` and `--reason`, and from a session that
 has coordinated the run. Nothing asks whether a person is at the terminal. The
@@ -2143,9 +2160,13 @@ routing keys `<definition>` uses (`--json` prints `DefModels`). Like
 `dead-ends`, it reads no run and exits 0 on a known definition.
 
 `workflow profiles [--profile-file <file>] [--workspace <dir>] [--json]` lists
-searched user and workspace `profiles.toml` files, the active default profile,
-each profile's source, headless summary, model/param counts, per-definition overrides,
-and any shadowed lower-priority file (`--json` prints `ProfileCatalog`).
+candidate layers, selected defaults, and each profile's source, base chain,
+headless summary, model and parameter counts, and per-definition overrides.
+It reads all candidate files and reports shadowed definitions and resolution
+errors. `--json` prints `ProfileCatalog`. Add `--show <name>` to see that
+profile's merged values and which layers supplied or overrode them. Add
+`--workflow <def>` to apply and validate definition-specific settings.
+The display replaces `headless.env_set` values with `<redacted>`.
 
 `workflow dev harvest <run> --into <corpus dir>` extracts accepted agent
 results from a kept run for use as calibration and simulation corpus entries.

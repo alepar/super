@@ -161,17 +161,20 @@ type MainConfig struct {
 	// .superpowers/install-manifest.json), which only the checkpoint can
 	// supply, unlike InstalledBinary, which the running build can.
 	SnapshotFiles []string
-	// UserProfilePath is the optional application-specific profiles.toml path
-	// relative to XDG_CONFIG_HOME or, when unset, $HOME/.config. The first
-	// present path wins: UserProfilePath, super/profiles.toml, then
-	// super-workflow/profiles.toml. For example, "super/super-code/profiles.toml".
+	// UserProfilePath is the optional workflow-user profiles.toml path
+	// relative to XDG_CONFIG_HOME or, when unset, $HOME/.config.
+	// For example, "super/super-code/profiles.toml".
 	UserProfilePath string
-	// RepoProfilePath is the workspace-relative fallback path for profiles.toml
-	// when a profile is not found in the selected user config file.
-	// Empty defaults to ".super/profiles.toml" (falling back to
-	// ".super-workflow/profiles.toml" when absent).
-	// For example, a named binary may set ".superpowers/profiles.toml".
+	// RepoProfilePath is the optional workspace-relative workflow-project
+	// profiles.toml path, for example ".super/super-code/profiles.toml".
+	// Empty or DefaultRepoProfilePath selects only the shared project file.
 	RepoProfilePath string
+	// BuiltinProfiles supplies profiles and an optional default shipped by
+	// the workflow binary.
+	BuiltinProfiles *ProfileFile
+	// BuiltinProfilesOrigin labels the built-ins in diagnostics. Empty uses
+	// Binary, or "workflow" if Binary is empty.
+	BuiltinProfilesOrigin string
 }
 
 // endedNote prints the client's EndedNote after a text next that handed out
@@ -2555,13 +2558,7 @@ func (c *cli) engine(stateDir string, opts EngineOptions) (Executor, error) {
 		if started.Workspace != "" {
 			parts = append(parts, "--workspace", sink.Quote(started.Workspace))
 		}
-		names := started.Given
-		if names == nil {
-			// A journal written before run_started named the given params:
-			// repeat them all, so the line still runs.
-			names = slices.Sorted(maps.Keys(started.Params))
-		}
-		for _, k := range names {
+		for _, k := range suppliedParamNames(&started) {
 			parts = append(parts, "--param", sink.Quote(k+"="+started.Params[k]))
 		}
 		return strings.Join(parts, " ")
@@ -2765,22 +2762,6 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 	if implicitWorkspace {
 		fmt.Fprintf(c.stderr, "note: --workspace omitted; using current directory %s\n", workspace)
 	}
-	explicitProfile := f.profile != "" && f.profile != form.ProfileNone
-	var resolvedProf *ResolvedProfile
-	if !f.noProfile && f.profile != form.ProfileNone {
-		resolvedProf, err = ResolveProfile(f.profile, d.name, c.profileLookupOptions(f.profileFile, workspace))
-		if err != nil {
-			return c.failf(exitUsage, "run: %v", err)
-		}
-	}
-	if err := validateResolvedProfileOptions(d, resolvedProf); err != nil {
-		return c.failf(exitUsage, "run: %v", err)
-	}
-	profParams := resolvedProf.paramsFor(d)
-	cliNorm := d.normalizeAliases(cliParams)
-	params := map[string]string{}
-	maps.Copy(params, profParams)
-	maps.Copy(params, cliNorm)
 	// --continue binds the call to an ended run's chain (the resume command
 	// status prints names it): its recorded asset selection is resolved
 	// before anything is derived, so nothing depends on this call's default
@@ -2814,10 +2795,6 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 	if cont != nil && c.assets == "" && cont.Assets != "" {
 		deriveAssets = cont.Assets
 	}
-	given := maps.Clone(params)
-	if err := reg.resolveParams(params, RunContext{Assets: deriveAssets, Params: params, Workspace: workspace, Now: time.Now().UTC()}); err != nil {
-		return c.failf(exitUsage, "run: definition %s %v", d.name, err)
-	}
 	if f.runID == "" && len(d.runKey) == 0 {
 		return c.failf(exitUsage, "run: definition %s has no run key: pass --run-id so the run can be resumed", d.name)
 	}
@@ -2825,6 +2802,89 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		if p.AtCreation && slices.ContainsFunc(d.runKey, func(k Param) bool { return k.name == p.Name }) {
 			return c.failf(exitInfra, "run: definition %s: param %s is AtCreation and in the run key: the run key is resolved before a run exists", d.name, p.Name)
 		}
+	}
+	explicitProfile := f.profile != "" && f.profile != form.ProfileNone
+	selectProfile := explicitProfile || f.profileFile != ""
+	allowProfile := !f.noProfile && f.profile != form.ProfileNone
+	cliNorm := d.normalizeAliases(cliParams)
+	now := time.Now().UTC()
+	var recordedParams map[string]string
+	if !selectProfile && cont != nil {
+		recordedParams = successorInputs(d, cont)
+	}
+	resolveParams := func(profParams map[string]string) (map[string]string, error) {
+		params := make(map[string]string, len(profParams)+len(cliNorm)+len(recordedParams))
+		maps.Copy(params, profParams)
+		maps.Copy(params, cliNorm)
+		err := reg.resolveParams(params, RunContext{Assets: deriveAssets, Params: params, Workspace: workspace, Now: now}, recordedParams)
+		return params, err
+	}
+	var (
+		live         RunID
+		pred         *RunStartedData
+		resolvedProf *ResolvedProfile
+		profParams   map[string]string
+		params       map[string]string
+		paramsErr    error
+	)
+	if !selectProfile {
+		params, paramsErr = resolveParams(nil)
+		live, pred, err = c.runChain(d, params, stateDir, f, cont)
+		if err != nil {
+			return c.fromError("run", err)
+		}
+		if live != "" && paramsErr != nil {
+			started, _, err := c.chainEntry(stateDir, live)
+			if err != nil {
+				return c.fromError("run", err)
+			}
+			if started != nil {
+				recordedParams = successorInputs(d, started)
+				params, paramsErr = resolveParams(nil)
+			}
+		}
+	}
+	// Find an existing chain before reading implicit defaults. A profile can
+	// still supply a missing run key when the caller could not identify one.
+	if allowProfile && (selectProfile || live == "" && pred == nil && cont == nil) {
+		resolvedProf, err = ResolveProfile(f.profile, d.name, c.profileLookupOptions(f.profileFile, workspace))
+		if err != nil {
+			return c.failf(exitUsage, "run: %v", err)
+		}
+		profParams = resolvedProf.paramsFor(d)
+		if selectProfile || len(profParams) > 0 {
+			params, paramsErr = resolveParams(profParams)
+			if paramsErr == nil {
+				live, pred, err = c.runChain(d, params, stateDir, f, cont)
+				if err != nil {
+					return c.fromError("run", err)
+				}
+			}
+		}
+	}
+	if !selectProfile && (live != "" || pred != nil) {
+		resolvedProf = nil
+	}
+	if !selectProfile && pred != nil && (paramsErr != nil || len(profParams) > 0 || pred.Profile != "" || cont != nil) {
+		recordedParams = successorInputs(d, pred)
+		// Keep the key that identified this chain, even when a default
+		// supplied it. The successor's other inputs come from its predecessor.
+		for _, key := range d.runKey {
+			if _, given := recordedParams[key.name]; given || len(profParams) > 0 {
+				recordedParams[key.name] = params[key.name]
+			}
+		}
+		profParams = nil
+		params, paramsErr = resolveParams(nil)
+	}
+	if paramsErr != nil {
+		return c.failf(exitUsage, "run: definition %s %v", d.name, paramsErr)
+	}
+	if err := validateResolvedProfileOptions(d, resolvedProf); err != nil {
+		return c.failf(exitUsage, "run: %v", err)
+	}
+	if err := validateResolvedProfileRouting(d, resolvedProf); err != nil {
+		return c.failf(exitUsage, "run: %v", err)
 	}
 	if f.runID == "" {
 		for _, p := range d.runKey {
@@ -2878,10 +2938,6 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 			return c.failf(exitUsage, "run: --continue %s: these params give run key %s, another chain than %s's (%s); nothing was started. Run the resume command status prints for %s unchanged, or drop --continue to start run %s", f.cont, key, f.cont, recorded, f.cont, key)
 		}
 	}
-	live, pred, err := c.runChain(d, params, stateDir, f, cont)
-	if err != nil {
-		return c.fromError("run", err)
-	}
 	// A successor keeps its predecessor's asset selection when the call
 	// names no --assets (an explicit one wins), so the resume command status
 	// prints runs as printed: its per-definition roots for lint,
@@ -2897,11 +2953,9 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 			// chain recorded: derive them again from the recorded one. A key
 			// that changes with it is refused: this call cannot tell which
 			// chain it meant, and --continue says.
-			again := maps.Clone(given)
-			if again == nil {
-				again = map[string]string{}
-			}
-			if err := reg.resolveParams(again, RunContext{Assets: pred.Assets, Params: again, Workspace: workspace, Now: time.Now().UTC()}); err != nil {
+			deriveAssets = pred.Assets
+			again, err := resolveParams(profParams)
+			if err != nil {
 				return c.failf(exitUsage, "run: definition %s %v", d.name, err)
 			}
 			before, _ := deriveRunID(d, params, "", nil)
@@ -2939,7 +2993,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		if st.started.Workspace != "" && !sameRealPath(st.started.Workspace, workspace) {
 			return c.failf(exitUsage, "run: run %s uses workspace %s; use next or resume with --workspace to relocate it", live, st.started.Workspace)
 		}
-		if len(f.modelMap) > 0 || explicitProfile {
+		if len(f.modelMap) > 0 || selectProfile {
 			// an earlier revision: an attach never changes the map, and never ignores one.
 			if err := checkModelMap(d, modelMap, labelRules); err != nil {
 				return c.failf(exitUsage, "run: %s", strings.TrimPrefix(err.Error(), errBadModelMap.Error()+": "))
@@ -2986,16 +3040,17 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		}
 	}
 	activeProfile := ""
-	profileApplied := false
-	if resolvedProf != nil && live == "" && (pred == nil || explicitProfile || f.profileFile != "") {
+	var profileChain []ProfileLayerRef
+	profileApplied := resolvedProf != nil && live == ""
+	if profileApplied {
 		activeProfile = resolvedProf.Name
-		profileApplied = true
+		profileChain = resolvedProf.Chain
 	}
 	if pred != nil && live == "" {
 		if pred.Workspace != "" && pred.Workspace != workspace {
 			return c.failf(exitUsage, "run: run %s ended in workspace %s; its successor runs there: run from it or pass --workspace %s", pred.self, pred.Workspace, pred.Workspace)
 		}
-		if !explicitProfile && f.profileFile == "" {
+		if !selectProfile {
 			if len(f.modelMap) == 0 {
 				modelMap = pred.ModelMap
 				labelRules = slices.Clone(pred.LabelRules)
@@ -3005,11 +3060,11 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 			}
 			if !f.noProfile && f.profile != form.ProfileNone {
 				activeProfile = pred.Profile
+				profileChain = pred.ProfileChain
 			}
 		}
 	}
-	applyProfOpts := resolvedProf != nil && (len(resolvedProf.BaseOptions) > 0 || len(resolvedProf.WorkflowOptions) > 0) &&
-		((live == "" && pred == nil) || explicitProfile || f.profileFile != "")
+	applyProfOpts := resolvedProf.hasOptions()
 	switch {
 	case applyProfOpts || rawOptions != nil:
 		var cur any = reg.DefaultOptions
@@ -3019,15 +3074,8 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 			cur = pred.Options
 		}
 		if applyProfOpts {
-			if len(resolvedProf.BaseOptions) > 0 {
-				if cur, err = decodeOptions(d, cur, resolvedProf.BaseOptions); err != nil {
-					return c.failf(exitUsage, "run: profile %q options: %v", resolvedProf.Name, err)
-				}
-			}
-			if len(resolvedProf.WorkflowOptions) > 0 {
-				if cur, err = decodeOptions(d, cur, resolvedProf.WorkflowOptions); err != nil {
-					return c.failf(exitUsage, "run: profile %q workflow %s options: %v", resolvedProf.Name, d.name, err)
-				}
+			if cur, err = resolvedProf.overlayOptions(d, cur); err != nil {
+				return c.failf(exitUsage, "run: %v", err)
 			}
 		}
 		if rawOptions != nil {
@@ -3073,15 +3121,16 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		if code := runPreflight(reg, PreflightContext{Workspace: workspace, WorkspaceImplicit: implicitWorkspace, Harness: runHarness, ModelMap: modelMap, LabelRules: labelRules, Headless: effHeadless, Params: maps.Clone(params), Env: c.env}, c.stderr); code != exitOK {
 			return code
 		}
-		if profileApplied && resolvedProf != nil {
-			fmt.Fprintf(c.stderr, "note: using profile %q (%s: %s)\n", resolvedProf.Name, resolvedProf.Source, resolvedProf.File)
+		if profileApplied {
+			fmt.Fprintf(c.stderr, "note: using profile %q (%s)\n", resolvedProf.Name, resolvedProf.provenance())
 		}
 	}
 	var givenNames []string
-	if profileApplied {
-		for _, k := range slices.Sorted(maps.Keys(profParams)) {
-			givenNames = append(givenNames, k)
-		}
+	for _, k := range slices.Sorted(maps.Keys(profParams)) {
+		givenNames = append(givenNames, k)
+	}
+	for _, k := range slices.Sorted(maps.Keys(recordedParams)) {
+		givenNames = append(givenNames, k)
 	}
 	for _, kv := range f.params {
 		k, _, _ := strings.Cut(kv, "=")
@@ -3107,8 +3156,8 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 	if code := c.configureStartGateway(reg, stateDir, workspace, live != "", f); code != exitOK {
 		return code
 	}
-	x, err := c.engine(stateDir, EngineOptions{PagedPrompts: paged, HaltBefore: f.haltBefore, HaltBeforeLaunch: f.haltBeforeLaunch, Snapshots: f.snapshots, NoEscalateRetries: !f.escalateRetries, NoForkRetries: !f.forkRetries, Workspace: workspace, Profile: activeProfile, ModelMap: modelMap, LabelRules: labelRules, RunID: f.runID, RunBudget: budget, Delegations: delegations, Harness: runHarness, HarnessFromEnv: fromEnv, GivenParams: givenNames, HarnessHints: hints,
-		Headless: effHeadless})
+	x, err := c.engine(stateDir, EngineOptions{PagedPrompts: paged, HaltBefore: f.haltBefore, HaltBeforeLaunch: f.haltBeforeLaunch, Snapshots: f.snapshots, NoEscalateRetries: !f.escalateRetries, NoForkRetries: !f.forkRetries, Workspace: workspace, Profile: activeProfile, ProfileChain: profileChain, ModelMap: modelMap, LabelRules: labelRules, RunID: f.runID, RunBudget: budget, Delegations: delegations, Harness: runHarness, HarnessFromEnv: fromEnv, GivenParams: givenNames, HarnessHints: hints,
+		Headless: effHeadless, replaceStartModelMap: profileApplied && selectProfile})
 	if err != nil {
 		return c.failf(exitInfra, "run: %v", err)
 	}
@@ -3163,6 +3212,27 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 	fmt.Fprint(c.stderr, bootstrap(st, stateDir, nextLine))
 	fmt.Fprintln(c.stderr, "Drive this workflow run until it ends or asks for a person. Start sub-agents whenever it asks you to. Never answer a question meant for a person yourself.")
 	return exitOK
+}
+
+// successorInputs recovers supplied inputs from the run's own journal.
+// A successor derives the rest again.
+func successorInputs(d *Def, started *RunStartedData) map[string]string {
+	names := suppliedParamNames(started)
+	params := make(map[string]string, len(names))
+	for _, name := range names {
+		if value, ok := started.Params[name]; ok {
+			params[name] = value
+		}
+	}
+	return d.normalizeAliases(params)
+}
+
+func suppliedParamNames(started *RunStartedData) []string {
+	if started.Given == nil && len(started.ProfileChain) == 0 {
+		// Legacy journals without Given do not identify the derived inputs.
+		return slices.Sorted(maps.Keys(started.Params))
+	}
+	return started.Given
 }
 
 // budgetOptions is the options value a new run starts with, for its

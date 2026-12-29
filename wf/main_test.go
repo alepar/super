@@ -1050,7 +1050,7 @@ usage: workflow <subcommand> [args]
   dead-ends --variant name=JSON --json list every route of <definition> into a stopped or stalled terminal: its trigger and whether one answer takes it (--variant: per options value)
   check     check <definition> without a model: lint, calibration and simulation
   models   --json list the model tiers, agent labels, and --model-map routing keys <definition> uses (--json: DefModels)
-  profiles --profile-file file --workspace dir --json list available run profiles from user and workspace profiles.toml files (--json: ProfileCatalog)
+  profiles --profile-file file --workspace dir --show name --workflow def --json list or show effective run profiles (--json: ProfileCatalog or effective profile)
   gateway  serve <def> [flags] host an out-of-process loopback MCP gateway daemon
 Read this command's --help and correct its arguments, then run it again.
 `

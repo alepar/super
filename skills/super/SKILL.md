@@ -78,7 +78,7 @@ including retries, re-entry, and failed producers.
 | Delivered result with work outstanding | `PartialWhen` on a success terminal; a child ending `Partial` settles `Accepted`. Read readiness at parent via `wf.ChildOutcome` or yielded fields. |
 | Phase progress & ETA tracking | Call `.TrackProgress(name)` on `Map` or `SpawnGraph` so the engine times non-cancelled child executions automatically, or attach `wf.SetProgress(track, total, done, bounded)`, `wf.AmendProgress(track, deltaTotal, deltaDone, bounded)`, and `wf.ClearProgress(track)` on edges for workflow-managed phases (`form.UsageLabel`, checked by `wf.RuleLabel`). Set `bounded=true` only when the phase's remaining work is closed; open scopes (`bounded=false`, `Requery` maps, and `SpawnGraph`s with remaining expansion rounds) render `≥` total `(scope open)` so readers see the scope may still grow. Tracks show `(learning)` until two units finish, then a coarse phase ETA range computed from the currently known total using active run time (pausing and suppressing the ETA when the run pauses or blocks on a human gate). |
 | Usage attribution & label routing by phase or role | Call `.Labels(labels ...string)` on `Agent`, `Sub`, `Map`, `SpawnGraph`, or `Def` (`[a-z0-9][a-z0-9_-]*`; multiple calls accumulate). Tag every logical phase or step group (`design`, `roast-design`, `code`, `roast-code`, `critique`, `polish`, `verify`) and keep distinct responsibilities that operators may route to different model families, harnesses, MCP configs, or sandboxes (such as critic vs fixer) under distinct labels. Units inherit the sorted deduplicated union of their own, their `Def`'s, and every ancestor spawner/definition's labels; the driving coordinator session is labeled `"coordinator"`. Labels drive grouped usage totals (`wf usage`) and per-role operator overrides in `profiles.toml` / CLI flags (`@<label>=<model>`, `@<label>.effort=<effort>`, `@<label>.harness=<harness>`, and `[profiles.<name>.headless.roles.<role>]` with `mcp`, `skills`, `sandbox`, `builtin_tools`, `allow_tool`, `disallow_tool`, `min_mcp_tools`; inspected via `workflow models <def> [--json]`). |
-| Workflow settings & TOML run profiles (`profiles.toml`) | Expose user-tunable workflow settings (depth modes, round limits, feature toggles, structured knobs) via standard `d.Param(...)` and `wf.Options[T]` (`Registration.DefaultOptions`) rather than ad-hoc config files or custom env vars. Both participate automatically in `profiles.toml` (`[profiles.<name>.params]`, `[profiles.<name>.options]`, and `[profiles.<name>.workflows.<def>]`, with CLI `--param` and `--options` overriding profile defaults. Inspect resolved profiles with `workflow profiles [--json]`. |
+| Workflow settings & TOML run profiles (`profiles.toml`) | Expose user-tunable workflow settings (depth modes, round limits, feature toggles, structured knobs) via `d.Param(...)` and `wf.Options[T]` (`Registration.DefaultOptions`). Profiles feed `[profiles.<name>.params]`, `[profiles.<name>.options]`, and `[profiles.<name>.workflows.<def>]` into these settings. CLI `--param` and `--options` override profile defaults. Inspect merged settings with `workflow profiles --show <name> --workflow <def>`. |
 | Discovering & validating supported harness models | `--model-map` validates mapped tier, `all`, `<harness>.<tier>`, and `@<label>` models (and headless model+effort compatibility) immediately at `run` and `resume` (failing fast with exit 2 `refused:` and a `fix:` hint when a model is unsupported by the target harness's live catalog or validator, or when a headless `agy` effort-suffixed model slug conflicts with an explicit `.effort` override). Run `workflow models <def> [--json]` to inspect a definition's tiers, `@<label>` targets, and per-harness model discovery commands: **Antigravity (`agy`)** `agy models` (column 2 display names such as `Gemini Neon (High)` plus `inherit, flash_lite, flash, pro` for interactive `invoke_subagent`; column 1 canonical slugs, their unsuffixed base slugs such as `gemini-4-carbon` for dynamic `--effort`, plus `inherit` for `--headless agy`), **Codex (`codex`)** `codex debug models` in the target profile, **Claude (`claude`)** aliases (`opus`, `sonnet`, `haiku`, `opusplan`, `default`) or full `claude-*` model IDs, **pi (`pi`)** `pi --list-models`. |
 
 Read [Workflow recovery, contracts, and verification](workflow-checks.md) for `SpawnGraph`
@@ -116,16 +116,27 @@ and workflow knobs declaratively in `profiles.toml` without editing Go source:
   automatically feeds `[profiles.<name>.params]`, `[profiles.<name>.options]`, and
   per-definition `[profiles.<name>.workflows.<def>]` overrides into `d.Param` and
   `wf.Options[T]` with strict field validation and CLI `--param` / `--options` precedence.
-  Named binaries can set `wf.MainConfig.UserProfilePath` to a path such as
-  `super/super-code/profiles.toml` relative to `${XDG_CONFIG_HOME:-$HOME/.config}`.
-  Runs and `workflow profiles` use the first present user file, checking the
-  configured path, `super/profiles.toml`, then `super-workflow/profiles.toml`.
-  An unreadable or malformed selected file stops lookup. The selected user
-  file supplies all user profiles, with repository profiles still available.
-  An explicit `--profile-file` bypasses discovery.
-  Named binaries can customize the repository fallback path via
-  `wf.MainConfig.RepoProfilePath` (default `.super/profiles.toml`, with legacy
-  `.super-workflow/profiles.toml` fallback).
+- **Ship optional workflow presets with `wf.MainConfig.BuiltinProfiles`.**
+  Use `wf.ParseProfileFile` or `wf.MustParseProfileFile` with `//go:embed` and
+  call `wf.ValidateBuiltinProfiles(cfg)` in downstream tests. Put options and
+  `@label` rules under `[profiles.<name>.workflows.<def>]` when they apply to
+  particular definitions. Declare any field that must override a shared
+  default directly on the workflow built-in. A value inherited from an engine
+  harness preset has engine precedence. Pair a harness-specific model with
+  its same-label harness in one `model_map` array. The merged profiles can
+  inherit that pin only when its harness wins for the label. Set both rules
+  when a preset requires a different harness and a specific model.
+- **Configure workflow user and project layers on the named binary.** Set
+  `wf.MainConfig.UserProfilePath` to a path such as
+  `super/my-workflow/profiles.toml` relative to `${XDG_CONFIG_HOME:-$HOME/.config}`
+  and `wf.MainConfig.RepoProfilePath` to `.super/my-workflow/profiles.toml`
+  relative to the workspace. Each stack uses `built-in < user < project`.
+  Workflow values override shared values from `super/profiles.toml` in the
+  user config directory and `.super/profiles.toml` in the workspace. Use
+  `base = "<name>"` to inherit one profile, including a lower definition of
+  the same name. Move old `super-workflow/profiles.toml` and
+  `.super-workflow/profiles.toml` files to the shared paths. The engine no
+  longer searches the old paths.
 
 ## Design for token and KV-cache efficiency
 

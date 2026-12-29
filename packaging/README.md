@@ -145,7 +145,8 @@ codex plugin add super@super
 
 Open a fresh session afterward to load `/super:super`, `/super:super-eval`,
 `/super:super-optimize`, and `/super:super-feedback` (or `$super`,
-`$super-eval`, `$super-optimize`, and `$super-feedback` in Codex). Existing
-`~/.config/super-workflow/profiles.toml` and `.super-workflow/profiles.toml`
-files continue to work as a fallback until moved to
-`~/.config/super/profiles.toml` and `.super/profiles.toml`.
+`$super-eval`, `$super-optimize`, and `$super-feedback` in Codex). Move
+`${XDG_CONFIG_HOME:-$HOME/.config}/super-workflow/profiles.toml` to
+`${XDG_CONFIG_HOME:-$HOME/.config}/super/profiles.toml` and
+`.super-workflow/profiles.toml` to `.super/profiles.toml` when upgrading.
+Versions v0.46.0 through v0.49.0 still search the old paths as a fallback.

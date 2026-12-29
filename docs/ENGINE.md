@@ -101,55 +101,97 @@ commands, see the effect runner registration in [cmd/workflow](../cmd/workflow/m
 
 ### Run profiles (`profiles.toml`)
 
-Workflow definitions receive reusable user and repository TOML profile defaults
-automatically through `wf.Main` / `wf.MainWith` (`wf.LoadProfileCatalog`,
-`wf.ResolveProfile`, `wf.RenderProfilesCatalog`) without custom config parsers:
+`wf.Main` and `wf.MainWith` resolve run profiles from two stacks. Each stack
+has built-in, user, and project layers in increasing order of precedence.
+Values from the workflow stack override the shared stack. CLI flags take
+precedence over both. User paths are relative to
+`${XDG_CONFIG_HOME:-$HOME/.config}` and project paths to the workspace.
 
-- **Lookup order (user-first):** `--profile-file <path>` (exclusive when passed)
-  > the selected user file
-  > `<workspace>/<MainConfig.RepoProfilePath>` (`repo`, defaulting to
-  `wf.DefaultRepoProfilePath` = `.super/profiles.toml`, with fallback to
-  `.super-workflow/profiles.toml` when the default path is used and
-  `.super/profiles.toml` does not exist). Branded single-workflow binaries can
-  customize `MainConfig.RepoProfilePath` (for example `".superpowers/profiles.toml"`).
-- **User file selection:** For runs and `workflow profiles`, the engine uses
-  the first present file under `${XDG_CONFIG_HOME:-$HOME/.config}` in this order:
-  `wf.MainConfig.UserProfilePath` (optional, for example
-  `"super/super-code/profiles.toml"`), `super/profiles.toml`, then
-  `super-workflow/profiles.toml`. Set the same relative path through
-  `wf.ProfileLookupOptions.UserProfilePath` when calling the profile APIs
-  directly. One user file supplies all user profiles and the user default.
-  If a name is missing from that file, normal repository lookup still applies.
-  An unreadable or malformed user file stops lookup. An explicit
-  `--profile-file` bypasses discovery, and disabled profiles skip lookup.
-- **Automatic parameter, options, model, and headless feeding:** Standard
-  `d.Param(...)` declarations and typed `wf.Options[T]` (`Registration.DefaultOptions`)
-  participate automatically in `[profiles.<name>.params]`,
-  `[profiles.<name>.options]`, and definition-scoped
-  `[profiles.<name>.workflows.<def>]` overrides, alongside `model_map`
-  (`@<label>.harness`, `@<label>=<model>`, `@<label>.effort`, tier keys) and
-  `[profiles.<name>.headless]` (including unsandboxed headless default
-  `sandbox = "off"`, independent bridge-seed `seed_sandbox` (`"read-only"` or
-  `"inherit"`), child `tmp_dir` (`"/abs/path"` or `"inherit"`), per-parent fork
-  fan-out controls `max_concurrent_forks` and `fork_shard_size`, and per-role
-  `[profiles.<name>.headless.roles.<role>]` tables). Explicit CLI flags (`--param`,
-  `--options`, `--model-map`, and `--headless-*` / `--subscription-only`) always
-  win over profile defaults; `--no-profile` or `--profile none` disables
-  profiles for a run, `resume --profile <name>` opts into a profile's
-  `model_map` at a segment boundary, and `workflow profiles [--json]` inspects
-  the resolved catalog.
-- **Headless child environment:** Set `env_set = { NAME = "value" }` in a
-  profile's headless table or pass repeatable `run --child-env-set NAME=VALUE`.
-  Definition-scoped profiles override the base profile per key and CLI flags
-  override both. The engine journals the resulting values in
-  `HeadlessConfig.EnvSet` and uses them when the run is reopened or driven.
-  Values also reach one-turn bridge seeds. Keys must be distinct on the CLI
-  and cannot name a variable the launch owns, the handle variable, or a
-  variable matched by `env_drop` or `--child-env-drop`.
-- **Test isolation:** Downstream CLI test suites should isolate
-  `XDG_CONFIG_HOME` to a temporary directory in `TestMain` (or pass
-  `--no-profile` in `wf.CLI` / `wf.CLIWithEnv` invocations) so a developer's
-  personal profile files never alter test runs.
+| Stack | Built-in | User | Project |
+| --- | --- | --- | --- |
+| Shared | One preset per registered headless adapter, setting only `headless.harness`. | `super/profiles.toml` | `.super/profiles.toml` (`wf.DefaultRepoProfilePath`) |
+| Workflow | `MainConfig.BuiltinProfiles` | `MainConfig.UserProfilePath`, for example `super/my-workflow/profiles.toml` | `MainConfig.RepoProfilePath`, for example `.super/my-workflow/profiles.toml` |
+
+Leave either workflow path empty to omit that layer. Setting `RepoProfilePath`
+to `wf.DefaultRepoProfilePath` uses the shared project file only. Move legacy
+`super-workflow/profiles.toml` and `.super-workflow/profiles.toml` files to the
+shared paths in the table. The engine no longer searches the legacy paths.
+
+Each stack chooses its `default` from the highest layer that sets one and
+looks up that name within the stack. The shared stack has no built-in default.
+A shared `default = "none"` clears the shared default. A workflow
+`default = "none"` skips both stacks when the run has no explicit selection.
+`--profile <name>` searches the workflow stack first, then the shared stack.
+It replaces the selection in that stack and normally keeps the other stack's
+default. See the [coordinator reference](../COORDINATOR.md#1-start-and-bootstrap).
+
+#### Inheritance and field values
+
+`base = "<name>"` inherits a single profile. A base lookup starts in the
+declaring layer and proceeds down the stack. `base` equal to the profile's own
+name skips the declaring layer, so `[profiles.review]` with `base = "review"`
+in a workflow user file can patch a built-in `review`. Workflow user and
+project profiles can also name shared bases. A chain that reaches a shared
+user or project profile supplies the shared values in place of the shared
+default. A workflow built-in can extend another workflow built-in or an
+engine preset. Inherited values take precedence at their declaring layer.
+Declare values that a workflow built-in requires explicitly on that built-in.
+An omitted `base` shadows lower definitions of the same name. A workflow
+chain ending in `base = "none"` skips the automatic shared default, and a
+shared chain explicitly selected with `--profile` can opt out of the workflow
+default the same way.
+
+The engine applies `[profiles.<name>.workflows.<def>]` over its enclosing
+profile before applying the next profile in the chain. `model_map`, `params`,
+and headless maps merge by key. Typed `options` overlay in order and reject
+unknown fields. An empty array in typed options is an explicit value. Omitted
+settings inherit, while explicit `false`, `0`, and `"0s"` override inherited
+headless settings. `headless.harness = "none"` restores native subagents.
+`[profiles.<name>.headless.roles.<role>]` configures per-role policy.
+
+Pair a harness-specific model pin with its route in the same `model_map`
+array, for example `["@code.harness=claude", "@code=opus"]`. The merged
+profiles can inherit the pin only when Claude is their winning harness for
+that label. To change harness and pin a model, set both in the higher layer.
+A model entry declared without a same-label harness follows ordinary label
+matching and precedence. The CLI applies `--model-map` over the merged
+profile rules. Bare tier keys such as `strong` apply to the coordinator's
+own models or the run's default headless harness. Use a qualified key such
+as `claude.strong` to target a harness directly.
+
+Use `--no-profile` or `--profile none` to disable profiles. With
+`--profile-file <file>`, select a name or use that file's `default`. The file's
+profiles and any built-ins named in their base chains supply all profile values.
+`workflow profiles [--json]` lists sources, defaults, and inheritance.
+`workflow profiles --show <name> [--workflow <def>] [--json]` shows merged
+settings and their sources with `headless.env_set` values redacted.
+
+#### Shipping workflow presets
+
+Assign a `*wf.ProfileFile` to `wf.MainConfig.BuiltinProfiles`. For a TOML file
+loaded with `//go:embed`, use `wf.ParseProfileFile(origin, raw)` or
+`wf.MustParseProfileFile(origin, raw)` to check its syntax and local field
+constraints. `MainConfig.BuiltinProfilesOrigin` defaults to the binary name
+or `workflow` and appears in profile diagnostics. Exercise
+`wf.ValidateBuiltinProfiles(cfg)` in the application's tests to check the
+embedded profiles and their inheritance against the registered definitions.
+Use `[profiles.<name>.workflows.<def>]` for options and `@label` rules that
+apply to particular definitions. Invalid rules and options fail against the
+selected definition even when they came from a shared default.
+
+Use the equivalent fields on `wf.ProfileLookupOptions` when calling
+`wf.ResolveProfile` or `wf.LoadProfileCatalog` directly. Downstream CLI tests
+can isolate user settings with a temporary `XDG_CONFIG_HOME` and a synthetic
+workspace. Pass `--no-profile` to run without any profile settings.
+
+The `run_started` record stores the effective settings and optional
+`ProfileChain`. `drive`, `resume` without `--profile`, and implicit live
+reattach and successor runs continue from recorded settings.
+`resume --profile <name>` resolves both stacks and journals the resulting
+model map and `@label` rules for the new segment. Headless environment values
+set by `headless.env_set` or `--child-env-set NAME=VALUE` are recorded with the
+run and reach workers and one-turn bridge seeds. Reserved names, the handle
+variable, and keys covered by `env_drop` or `--child-env-drop` are refused.
 
 ### Run budget
 
