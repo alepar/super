@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.50.0
+
+The Go module is `github.com/alepar/super` at tag `v0.50.0`. GitHub plugin installs use `plugin-v0.50.0`.
 
 ### What changed
 
