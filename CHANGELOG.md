@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.48.0
+
+The Go module is `github.com/alepar/super` at tag `v0.48.0`. GitHub plugin installs use `plugin-v0.48.0`.
+
+### What changed
+
+- Applications can set `UserProfilePath` in `wf.MainConfig` and `wf.ProfileLookupOptions` to prefer their own profiles file under the user config directory. For example, super-code can use `super/super-code/profiles.toml`.
+- Run resolution, resume, and profile listing select the first present user file in order: the app path, shared `super/profiles.toml`, then legacy `super-workflow/profiles.toml`. A selected file is read on its own. An explicit `--profile-file` still takes precedence, and workspace profiles remain available as a fallback.
+
 ## v0.47.0
 
 The Go module is `github.com/alepar/super` at tag `v0.47.0`. GitHub plugin installs use `plugin-v0.47.0`.
