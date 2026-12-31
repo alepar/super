@@ -10,7 +10,19 @@ import (
 
 	"github.com/alepar/super/prompttmpl"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
+
+func templatePreviewDef(name string, files map[string]string, makePrompt func(wf.AssetSet) wf.Prompt) *wf.Def {
+	d := wf.New(name)
+	assets := wftest.MemAssets(d, files)
+	a := wf.NewAgent[eA, eOut](d)
+	done, bad := twoTerminals(d)
+	a.Spec(makePrompt(assets), wf.Retry[eA](wf.Const(2), a.To(bad, "gave up")))
+	next := a.To(done, "done")
+	a.Route(func(eOut, wf.Ctx) wf.Edge[eA] { return next }, next)
+	return d
+}
 
 func TestTemplateCommandsAreInspectionVerbs(t *testing.T) {
 	for _, named := range []bool{false, true} {
@@ -83,8 +95,12 @@ func TestTemplateCLISharedRenderAndUnresolvedSlots(t *testing.T) {
 	root := t.TempDir()
 	templateCLIFile(t, root, "entry.tmpl.md", "{{> content}}\n{{@submission}}\n")
 	templateCLIFile(t, root, "content.tmpl.md", "Inspect the records.\n")
-	d, _ := simple("preview", wf.PromptTemplate("{assets}/entry.tmpl.md"))
-	d.Assets(root)
+	d := templatePreviewDef("preview", map[string]string{
+		"entry.tmpl.md":   "{{> content}}\n{{@submission}}\n",
+		"content.tmpl.md": "Inspect the records.\n",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("entry.tmpl.md"))
+	})
 	state := wf.Inspect(d).States[0].Path
 	cfg := wf.MainConfig{
 		Binary: "example",
@@ -145,10 +161,11 @@ func TestTemplateCLISharedRenderAndUnresolvedSlots(t *testing.T) {
 }
 
 func TestTemplateCLIRejectsInvalidInputFiles(t *testing.T) {
-	root := t.TempDir()
-	templateCLIFile(t, root, "entry.tmpl.md", "Simple prompt.\n")
-	d, _ := simple("preview", wf.PromptTemplate("{assets}/entry.tmpl.md"))
-	d.Assets(root)
+	d := templatePreviewDef("preview", map[string]string{
+		"entry.tmpl.md": "Simple prompt.\n",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("entry.tmpl.md"))
+	})
 	state := wf.Inspect(d).States[0].Path
 	cfg := wf.MainConfig{Binary: "example", Defs: []wf.Registration{{Def: d}}}
 	for _, test := range []struct{ body, want string }{
@@ -168,23 +185,24 @@ func TestTemplateCLIRejectsInvalidInputFiles(t *testing.T) {
 }
 
 func TestTemplateCLIListsReachableModelFamilies(t *testing.T) {
-	root := t.TempDir()
-	templateCLIFile(t, root, "entry.tmpl.md", `{{#section chosen}}
+	d := templatePreviewDef("preview", map[string]string{
+		"entry.tmpl.md": `{{#section chosen}}
 {{> content}}
 {{/section}}
 {{#section unused}}
 {{#match @model}}{{#when open}}Open{{#otherwise}}Other{{/match}}
 {{/section}}
-`)
-	templateCLIFile(t, root, "content.tmpl.md", `{{#match @model}}
+`,
+		"content.tmpl.md": `{{#match @model}}
 {{#when gpt}}{{#match @model}}{{#when gpt}}GPT{{#otherwise}}Other{{/match}}
 {{#when claude}}Claude
 {{#otherwise}}Other
 {{/match}}
 {{#match @class}}{{#when top}}Top{{#otherwise}}Other{{/match}}
-`)
-	d, _ := simple("preview", wf.PromptTemplate("{assets}/entry.tmpl.md").Section("chosen"))
-	d.Assets(root)
+`,
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("entry.tmpl.md")).Section("chosen")
+	})
 	cfg := wf.MainConfig{Binary: "example", Defs: []wf.Registration{{Def: d}}}
 	out := templateCLI(t, cfg, "list")
 	var listed struct {
@@ -198,12 +216,13 @@ func TestTemplateCLIListsReachableModelFamilies(t *testing.T) {
 }
 
 func TestTemplateCLIPreviewsConcreteModel(t *testing.T) {
-	root := t.TempDir()
-	templateCLIFile(t, root, "entry.tmpl.md", `{{#match @model}}{{#when gpt}}GPT family{{#otherwise}}Default family{{/match}}
+	d := templatePreviewDef("preview", map[string]string{
+		"entry.tmpl.md": `{{#match @model}}{{#when gpt}}GPT family{{#otherwise}}Default family{{/match}}
 {{#match @class}}{{#when top}}Top class{{#when strong}}Strong class{{#when standard}}Standard class{{#otherwise}}Default class{{/match}}
-`)
-	d, _ := simple("preview", wf.PromptTemplate("{assets}/entry.tmpl.md"))
-	d.Assets(root)
+`,
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("entry.tmpl.md"))
+	})
 	state := wf.Inspect(d).States[0].Path
 	cfg := wf.MainConfig{Binary: "example", Defs: []wf.Registration{{Def: d}}}
 	for _, tc := range []struct {
@@ -232,12 +251,13 @@ func TestTemplateCLIPreviewsConcreteModel(t *testing.T) {
 }
 
 func TestTemplateCLICheckUsesAssetOverrideAndReportsLocation(t *testing.T) {
-	root := t.TempDir()
-	templateCLIFile(t, root, "entry.tmpl.md", "Declared body.\n")
 	override := t.TempDir()
 	templateCLIFile(t, override, "entry.tmpl.md", "Replacement body.\n{{undeclared}}\n")
-	d, _ := simple("preview", wf.PromptTemplate("{assets}/entry.tmpl.md"))
-	d.Assets(root)
+	d := templatePreviewDef("preview", map[string]string{
+		"entry.tmpl.md": "Declared body.\n",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("entry.tmpl.md"))
+	})
 	cfg := wf.MainConfig{Binary: "example", Defs: []wf.Registration{{Def: d}}}
 	templateCLI(t, cfg, "check")
 	code, out, stderr := cliCall(cfg, "wf", "prompt", "check", "--assets", override)
@@ -247,8 +267,6 @@ func TestTemplateCLICheckUsesAssetOverrideAndReportsLocation(t *testing.T) {
 }
 
 func TestTemplateCLICheckValidatesLiteralTypedBounds(t *testing.T) {
-	root := t.TempDir()
-	templateCLIFile(t, root, "entry.tmpl.md", "Use {{value}}.\n")
 	for _, tc := range []struct {
 		name  string
 		input wf.Input
@@ -262,8 +280,11 @@ func TestTemplateCLICheckValidatesLiteralTypedBounds(t *testing.T) {
 		{"multiline branch", wf.BoundBranch("value", "topic/one\u2028two"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, _ := simple("check-typed-bound", wf.PromptTemplate("{assets}/entry.tmpl.md", tc.input))
-			d.Assets(root)
+			d := templatePreviewDef("check-typed-bound", map[string]string{
+				"entry.tmpl.md": "Use {{value}}.\n",
+			}, func(assets wf.AssetSet) wf.Prompt {
+				return wf.PromptTemplate(assets.File("entry.tmpl.md"), tc.input)
+			})
 			cfg := wf.MainConfig{Binary: "example", Defs: []wf.Registration{{Def: d}}}
 			code, stdout, stderr := cliCall(cfg, "wf", "prompt", "check")
 			var result struct{ Problems []wf.Problem }
@@ -299,7 +320,7 @@ func templateCLI(t *testing.T, cfg wf.MainConfig, args ...string) string {
 func templateCLIFile(t *testing.T, dir, name, text string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path

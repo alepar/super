@@ -7,7 +7,6 @@ import (
 	"github.com/alepar/super/shell"
 	"github.com/alepar/super/wf"
 	"github.com/alepar/super/wftest"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -518,15 +517,16 @@ func TestFuzzUnknownFailsIsNotAGap(t *testing.T) {
 	}
 }
 
-// A prompt file the test's skills root lacks is a fixture gap, not a named
+// A prompt file the test's assets lack is a fixture gap, not a named
 // failure of the definition.
 func TestFuzzMissingPromptFileIsFixtureGap(t *testing.T) {
 	factory := func() *wftest.Sim {
 		d := wf.New("noprompt")
+		assets := wftest.MemAssets(d, nil)
 		a := wf.NewAgent[fuzzAgent, bool](d)
 		stop := wf.NewTerminal[fuzzStop](d, wf.Stopped)
 		done := wf.NewTerminal[fuzzDone](d, wf.Success)
-		a.Spec(wf.PromptFile(filepath.Join(t.TempDir(), "absent.md")), wf.Retry[fuzzAgent](wf.Const(1), a.To(stop, "attempt failed")).OnClass(wf.Blocked, a.To(stop, "blocked")))
+		a.Spec(wf.PromptFile(assets.File("absent.md")), wf.Retry[fuzzAgent](wf.Const(1), a.To(stop, "attempt failed")).OnClass(wf.Blocked, a.To(stop, "blocked")))
 		end := a.To(done, "done")
 		a.Route(func(bool, wf.Ctx) wf.Edge[fuzzAgent] { return end }, end)
 		return wftest.New(d)

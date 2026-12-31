@@ -2,8 +2,6 @@ package wftest_test
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -33,18 +31,14 @@ STANDARD_OR_FRONTIER_GUIDANCE_ACTIVE
 
 func buildModelClassSimDef(t *testing.T, name string, tiered bool) *wf.Def {
 	t.Helper()
-	assets := t.TempDir()
-	if err := os.WriteFile(filepath.Join(assets, "step.tmpl.md"), []byte(mcTemplateSrc), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	d := wf.New(name)
-	d.Assets(assets)
+	assets := wftest.MemAssets(d, map[string]string{"step.tmpl.md": mcTemplateSrc})
 	a := wf.NewAgent[mcStepA, mcOut](d)
 	done := wf.NewTerminal[mcDone](d, wf.Success)
 	fail := wf.NewTerminal[mcFail](d, wf.Stopped)
 	d.OnFailure(wf.Blocked, fail)
 	a.Spec(
-		wf.PromptTemplate("{assets}/step.tmpl.md", wf.ModelClass()),
+		wf.PromptTemplate(assets.File("step.tmpl.md"), wf.ModelClass()),
 		wf.Retry[mcStepA](wf.Const(1), a.To(fail, "exhausted")),
 	)
 	if tiered {
@@ -137,23 +131,20 @@ func TestWithHarnessAndModelMapWavePlay(t *testing.T) {
 	})
 
 	t.Run("codex mixed tiers resolve compact then frontier in one run", func(t *testing.T) {
-		assets := t.TempDir()
-		if err := os.WriteFile(filepath.Join(assets, "step.tmpl.md"), []byte(mcTemplateSrc), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		d := wf.New("wftest-codex-mixed")
-		d.Assets(assets)
+		assets := wftest.MemAssets(d, map[string]string{"step.tmpl.md": mcTemplateSrc})
+		step := assets.File("step.tmpl.md")
 		a := wf.NewAgent[mcStepA, mcOut](d)
 		b := wf.NewAgent[mcStepB, mcOut](d)
 		done := wf.NewTerminal[mcDone](d, wf.Success)
 		fail := wf.NewTerminal[mcFail](d, wf.Stopped)
 		d.OnFailure(wf.Blocked, fail)
 
-		a.Spec(wf.PromptTemplate("{assets}/step.tmpl.md", wf.ModelClass()), wf.Retry[mcStepA](wf.Const(1), a.To(fail, "exhausted")))
+		a.Spec(wf.PromptTemplate(step, wf.ModelClass()), wf.Retry[mcStepA](wf.Const(1), a.To(fail, "exhausted")))
 		a.Dispatch(wf.ModelTier(wf.TierLight))
 		a.Then(a.To(b, "next"))
 
-		b.Spec(wf.PromptTemplate("{assets}/step.tmpl.md", wf.ModelClass()), wf.Retry[mcStepB](wf.Const(1), b.To(fail, "exhausted")))
+		b.Spec(wf.PromptTemplate(step, wf.ModelClass()), wf.Retry[mcStepB](wf.Const(1), b.To(fail, "exhausted")))
 		b.Dispatch(wf.ModelTier(wf.TierStrong))
 		b.Then(b.To(done, "done"))
 

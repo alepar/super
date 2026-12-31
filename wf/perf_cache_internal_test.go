@@ -2,7 +2,6 @@ package wf
 
 import (
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -30,10 +29,14 @@ func TestTemplateCacheHitsAndInvalidatesOnChange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d := New("template-cache").Assets(root)
+	d := New("template-cache")
+	assets := testAssets(d, map[string]string{
+		"entry.tmpl.md": "Embedded\n\n{{> inc}}\n",
+		"inc.tmpl.md":   "Embedded.\n",
+	})
 	a := NewAgent[pcStep, string](d)
 	done := NewTerminal[pcDone](d, Success)
-	a.Spec(PromptTemplate("{assets}/entry.tmpl.md"), Retry(Const(1), a.To(done, "done")))
+	a.Spec(PromptTemplate(assets.File("entry.tmpl.md")), Retry(Const(1), a.To(done, "done")))
 	d.freeze()
 
 	var parses atomic.Int64
@@ -45,8 +48,10 @@ func TestTemplateCacheHitsAndInvalidatesOnChange(t *testing.T) {
 	}
 	t.Cleanup(func() { onTemplateParseHook = prevParse })
 
+	loader, _ := effectiveAssetLoader(d.assetBundle, root)
+
 	// First load populates the cache.
-	t1, err := loadTemplateAt(a.n, root)
+	t1, err := loadTemplateFrom(a.n, loader, root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,11 +59,14 @@ func TestTemplateCacheHitsAndInvalidatesOnChange(t *testing.T) {
 		t.Fatalf("after first load: parses = %d, want 1", parses.Load())
 	}
 
-	// Repeated loadTemplateAt and cycle.checkedTemplate hit the cache with 0 reparses.
-	c := &cycle{e: &Engine{}, st: &runState{def: d, hash: d.Hash(), started: &RunStartedData{}}}
+	// Repeated loadTemplateFrom and cycle.checkedTemplate hit the cache with 0 reparses.
+	c := &cycle{
+		e:  &Engine{opts: EngineOptions{Assets: root}},
+		st: &runState{def: d, hash: d.Hash(), started: &RunStartedData{AssetSource: AssetSourceExternal, Assets: root}},
+	}
 	in := &instance{def: d}
 	for range 4 {
-		t2, err := loadTemplateAt(a.n, root)
+		t2, err := loadTemplateFrom(a.n, loader, root)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -77,11 +85,11 @@ func TestTemplateCacheHitsAndInvalidatesOnChange(t *testing.T) {
 		t.Fatalf("after cached loads: parses = %d, want 1", parses.Load())
 	}
 
-	// Modifying an included file invalidates immediately.
+	// Modifying an included file invalidates immediately without ErrDefChanged.
 	if err := os.WriteFile(inc, []byte("Version two (edited).\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t4, err := loadTemplateAt(a.n, root)
+	t4, err := loadTemplateFrom(a.n, loader, root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,11 +99,12 @@ func TestTemplateCacheHitsAndInvalidatesOnChange(t *testing.T) {
 	if parses.Load() != 2 {
 		t.Fatalf("after include edit: parses = %d, want 2", parses.Load())
 	}
-	if _, err := c.checkedTemplate(in, a.n); !errors.Is(err, ErrDefChanged) {
-		t.Fatalf("checkedTemplate after edit = %v, want ErrDefChanged", err)
+	t4Checked, err := c.checkedTemplate(in, a.n)
+	if err != nil || t4Checked != t4 {
+		t.Fatalf("checkedTemplate after edit = (%p, %v), want (%p, nil)", t4Checked, err, t4)
 	}
 
-	// Same-size edit with updated mtime invalidates immediately.
+	// Same-size edit with updated mtime invalidates immediately in checkedTemplate too.
 	future := time.Now().Add(2 * time.Second)
 	if err := os.WriteFile(inc, []byte("Version TWO (edited).\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -103,12 +112,15 @@ func TestTemplateCacheHitsAndInvalidatesOnChange(t *testing.T) {
 	if err := os.Chtimes(inc, future, future); err != nil {
 		t.Fatal(err)
 	}
-	t5, err := loadTemplateAt(a.n, root)
+	t5, err := c.checkedTemplate(in, a.n)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if t5.sources["inc.tmpl.md"] != "Version TWO (edited).\n" {
 		t.Fatalf("cache did not invalidate on same-size mtime change: got %q", t5.sources["inc.tmpl.md"])
+	}
+	if parses.Load() != 3 {
+		t.Fatalf("after same-size mtime edit: parses = %d, want 3", parses.Load())
 	}
 }
 
@@ -127,10 +139,15 @@ func TestDefinitionHashCachesTemplateAndAssetDigests(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d := New("hash-cache").Assets(root)
+	d := New("hash-cache")
+	assets := testAssets(d, map[string]string{
+		"work.tmpl.md":   "Work\n\n{{> shared}}\n",
+		"shared.tmpl.md": "Shared embedded.\n",
+		"rules.md":       "Rule embedded.\n",
+	})
 	a := NewAgent[pcStep, string](d)
 	done := NewTerminal[pcDone](d, Success)
-	a.Spec(PromptTemplate("{assets}/work.tmpl.md", Bound("RULES", "{assets}/rules.md")), Retry(Const(1), a.To(done, "done")))
+	a.Spec(PromptTemplate(assets.File("work.tmpl.md"), Bound("RULES", assets.File("rules.md").Ref())), Retry(Const(1), a.To(done, "done")))
 	d.freeze()
 
 	var parses, assetReads atomic.Int64
@@ -150,44 +167,57 @@ func TestDefinitionHashCachesTemplateAndAssetDigests(t *testing.T) {
 		onAssetReadHook = prevRead
 	})
 
+	// Structural Def.Hash() never reads or parses assets on disk.
 	h1 := d.Hash()
+	if parses.Load() != 0 || assetReads.Load() != 0 {
+		t.Fatalf("structural hash read assets: parses=%d assetReads=%d, want 0 and 0", parses.Load(), assetReads.Load())
+	}
+
+	// stateIDs under an --assets override caches both template captures and asset digests.
+	ids1 := stateIDs(d, root)
 	if parses.Load() != 1 || assetReads.Load() != 1 {
-		t.Fatalf("cold hash: parses=%d assetReads=%d, want 1 and 1", parses.Load(), assetReads.Load())
+		t.Fatalf("cold stateIDs: parses=%d assetReads=%d, want 1 and 1", parses.Load(), assetReads.Load())
 	}
 	for range 5 {
 		if got := d.Hash(); got != h1 {
 			t.Fatalf("cached hash %s != %s", got, h1)
 		}
-		if got := definitionHashAssets(d, assetRoots(d, "")); got != h1 {
-			t.Fatalf("cached definitionHashAssets %s != %s", got, h1)
+		if got := stateIDs(d, root); !reflect.DeepEqual(got, ids1) {
+			t.Fatalf("cached stateIDs %v != %v", got, ids1)
 		}
 	}
 	if parses.Load() != 1 || assetReads.Load() != 1 {
-		t.Fatalf("warm hashes re-read disk: parses=%d assetReads=%d, want 1 and 1", parses.Load(), assetReads.Load())
+		t.Fatalf("warm stateIDs re-read disk: parses=%d assetReads=%d, want 1 and 1", parses.Load(), assetReads.Load())
 	}
 
-	// Editing the template include updates the hash immediately.
+	// Editing the template include updates stateIDs immediately while keeping d.Hash() stable.
 	if err := os.WriteFile(inc, []byte("Shared v2 (longer).\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	h2 := d.Hash()
-	if h2 == h1 {
-		t.Fatal("d.Hash() did not change after template include edit")
+	if got := d.Hash(); got != h1 {
+		t.Fatalf("structural d.Hash() changed after template edit: %s != %s", got, h1)
 	}
-	if want := hashView(Inspect(d)); h2 != want {
-		t.Fatalf("hash after template edit = %s, Inspect hash = %s", h2, want)
+	ids2 := stateIDs(d, root)
+	if ids2["hash-cache/pcStep"] == ids1["hash-cache/pcStep"] {
+		t.Fatal("stateIDs did not change after template include edit")
+	}
+	if parses.Load() != 2 || assetReads.Load() != 1 {
+		t.Fatalf("after template edit: parses=%d assetReads=%d, want 2 and 1", parses.Load(), assetReads.Load())
 	}
 
-	// Editing the non-template asset updates the hash immediately.
+	// Editing the non-template asset updates stateIDs immediately while keeping d.Hash() stable.
 	if err := os.WriteFile(rules, []byte("Rule v2 (longer).\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	h3 := d.Hash()
-	if h3 == h2 {
-		t.Fatal("d.Hash() did not change after asset file edit")
+	if got := d.Hash(); got != h1 {
+		t.Fatalf("structural d.Hash() changed after asset edit: %s != %s", got, h1)
 	}
-	if want := hashView(Inspect(d)); h3 != want {
-		t.Fatalf("hash after asset edit = %s, Inspect hash = %s", h3, want)
+	ids3 := stateIDs(d, root)
+	if ids3["hash-cache/pcStep"] == ids2["hash-cache/pcStep"] {
+		t.Fatal("stateIDs did not change after asset file edit")
+	}
+	if parses.Load() != 2 || assetReads.Load() != 2 {
+		t.Fatalf("after asset edit: parses=%d assetReads=%d, want 2 and 2", parses.Load(), assetReads.Load())
 	}
 }
 
@@ -331,17 +361,14 @@ func TestMemJournalIncrementalFoldEquivalenceAndLinearCost(t *testing.T) {
 }
 
 func BenchmarkDefHashTemplateCached(b *testing.B) {
-	root := b.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "work.tmpl.md"), []byte("Work\n\n{{> shared}}\n"), 0o644); err != nil {
-		b.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "shared.tmpl.md"), []byte("Shared body.\n"), 0o644); err != nil {
-		b.Fatal(err)
-	}
-	d := New("bench-hash").Assets(root)
+	d := New("bench-hash")
+	assets := testAssets(d, map[string]string{
+		"work.tmpl.md":   "Work\n\n{{> shared}}\n",
+		"shared.tmpl.md": "Shared body.\n",
+	})
 	a := NewAgent[pcStep, string](d)
 	done := NewTerminal[pcDone](d, Success)
-	a.Spec(PromptTemplate("{assets}/work.tmpl.md"), Retry(Const(1), a.To(done, "done")))
+	a.Spec(PromptTemplate(assets.File("work.tmpl.md")), Retry(Const(1), a.To(done, "done")))
 	d.freeze()
 	_ = d.Hash()
 
@@ -359,12 +386,19 @@ func BenchmarkCheckedTemplateCached(b *testing.B) {
 	if err := os.WriteFile(filepath.Join(root, "shared.tmpl.md"), []byte("Shared body.\n"), 0o644); err != nil {
 		b.Fatal(err)
 	}
-	d := New("bench-checked").Assets(root)
+	d := New("bench-checked")
+	assets := testAssets(d, map[string]string{
+		"work.tmpl.md":   "Work\n\n{{> shared}}\n",
+		"shared.tmpl.md": "Shared body.\n",
+	})
 	a := NewAgent[pcStep, string](d)
 	done := NewTerminal[pcDone](d, Success)
-	a.Spec(PromptTemplate("{assets}/work.tmpl.md"), Retry(Const(1), a.To(done, "done")))
+	a.Spec(PromptTemplate(assets.File("work.tmpl.md")), Retry(Const(1), a.To(done, "done")))
 	d.freeze()
-	c := &cycle{e: &Engine{}, st: &runState{def: d, hash: d.Hash(), started: &RunStartedData{}}}
+	c := &cycle{
+		e:  &Engine{opts: EngineOptions{Assets: root}},
+		st: &runState{def: d, hash: d.Hash(), started: &RunStartedData{AssetSource: AssetSourceExternal, Assets: root}},
+	}
 	in := &instance{def: d}
 	if _, err := c.checkedTemplate(in, a.n); err != nil {
 		b.Fatal(err)

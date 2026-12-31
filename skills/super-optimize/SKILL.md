@@ -40,9 +40,9 @@ CLI (`MainConfig.Binary == ""`), drop `wf` and pass `<run>` positionally (for ex
    <bin> wf status --run-id <run> --state-dir <state-dir> --full --json > status.json
    ```
 
-   Pass `--workspace <dir>` when inspecting a relocated run; normally omit `--assets` (the
-   run journal already records its asset roots — pass `--assets <dir>` only when naming the
-   exact matching recorded root).
+   Pass `--workspace <dir>` when inspecting a relocated run; normally omit `--assets`
+   (shipped binaries embed their assets at compile time; pass `--assets <dir>` only when
+   explicitly overriding embedded assets in warning mode).
 
    - **Never mix `--since-rewind` / `--since-seq` with full-run SQLite tables or unfiltered events:**
      `Engine.UsageSince` (`wf usage --since-rewind` or `--since-seq N`) folds the post-cut
@@ -301,7 +301,7 @@ across all eight optimization patterns:
 7. **Failure-class & retry elimination.**
    - *Signal:* Recurring `Attempt > 1`, `retried`, `refused`, `submission_refused`,
      `unit_held`, or `recovery_answered` / `degraded` records in `wf journal` (for example,
-     mismatched `--assets` / `--workspace` flags on child `wf done`, CLI flag typos, missing
+     mismatched `--workspace` flags on child `wf done`, CLI flag typos, missing
      preconditions, or `{{#if FORKED}}` branches mis-gating retry / round-2 prompts after
      retry-forking or `SendBack`).
    - *Fix:* Eliminate the failure class at the workflow or engine boundary: use the exact

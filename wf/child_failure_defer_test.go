@@ -3,12 +3,11 @@ package wf_test
 import (
 	"bytes"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 func TestNamedChildFailureDefersCommandToNext(t *testing.T) {
@@ -23,22 +22,22 @@ func TestNamedChildFailureDefersCommandToNext(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state, ws, home := t.TempDir(), t.TempDir(), t.TempDir()
-			prompt := wf.PromptText("Do the work.")
-			var runFlags []string
-			ref := "work.md"
-			switch tc.name {
-			case "paged-prompt-refusal":
-				prompt = wf.PromptText("Do the work on `" + strings.Repeat("unbroken ", 900) + "`.")
-				runFlags = []string{"--paged-prompts"}
-			case "render-refusal":
-				if err := os.WriteFile(filepath.Join(ws, ref), []byte("Do the work."), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				prompt = wf.PromptFor(func(eItem) string { return ref }, []string{ref})
-			}
-
 			d := wf.New("child-failure")
 			wf.Typed[eItem, eRes](d)
+			prompt := wf.PromptText("Do the work.")
+			var runFlags []string
+			var ref, outside wf.AssetFile
+			switch tc.name {
+			case "paged-prompt-refusal":
+				prompt = wftest.PromptText("Do the work on `" + strings.Repeat("unbroken ", 900) + "`.")
+				runFlags = []string{"--paged-prompts"}
+			case "render-refusal":
+				assets := wftest.MemAssets(d, map[string]string{"work.md": "Do the work."})
+				ref = assets.File("work.md")
+				outside = assets.File("outside-candidates.md")
+				prompt = wf.PromptFor(func(eItem) wf.AssetFile { return ref }, []wf.AssetFile{ref})
+			}
+
 			worker := wf.NewAgent[ddAsk, ddOut](d)
 			cmd := wf.NewCommand[clMake](d, "coordinator-follow-up")
 			end := wf.NewTerminal[ddEnd](d, wf.Success)
@@ -107,7 +106,7 @@ func TestNamedChildFailureDefersCommandToNext(t *testing.T) {
 				call("worker", 0, "wf", "prompt", "--claim", token)
 				call("", 0, "wf", "dev", "failed", unit.Name, "--class", "blocked", "--reason", "missing input")
 			default:
-				ref = "outside-candidates.md"
+				ref = outside
 				_, stderr := call("worker", 5, "wf", "prompt", "--claim", token)
 				if !strings.Contains(stderr, "this attempt is spent") {
 					t.Fatalf("prompt refusal did not report settlement: %s", stderr)

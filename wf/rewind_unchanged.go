@@ -39,8 +39,8 @@ func shortHash(v any) string {
 	return hex.EncodeToString(sum[:4])
 }
 
-// stateIDs is each state's identity under the asset roots: "<definition>/<state>"
-// to "s=<shape> p=<prompt> c=<checks> e=<edges> a=<all>", each a short hash.
+// stateIDs is each state's identity: "<definition>/<state>" to
+// "s=<shape> p=<prompt> c=<checks> e=<edges> a=<all>", each a short hash.
 // The shape is the state's recorded shape (defShape) and its child's seam;
 // the prompt is its template and inputs with the content of each asset it
 // reads; the checks its named checks and declared reads; the edges every
@@ -48,22 +48,19 @@ func shortHash(v any) string {
 // state view with the definition-level values it reads (its case enum's
 // values, its gate's policy rules, the counters and options its view
 // names). Two states with equal identity are declared the same way.
-func stateIDs(d *Def, roots map[string]string) map[string]string {
+func stateIDs(d *Def, overrideDir string) map[string]string {
 	v := inspectStructure(d)
+	layout := viewBundleLayout(v)
 	p := hashPlanOf(d, v)
 	shape := defShape(d)
 	out := map[string]string{}
 	i := 0
-	var walk func(v *DefView, prefix string)
-	walk = func(v *DefView, prefix string) {
-		key := prefix + v.Name
-		root, ok := roots[key]
-		if !ok {
-			root = v.assetRoot
-		}
+	var walk func(v *DefView)
+	walk = func(v *DefView) {
+		loader, root := effectiveAssetLoader(v.assetBundle, layout.overrideFor(v.assetBundle, overrideDir))
 		refs := p.refs[i]
 		i++
-		reads := readAssetRefs(root, refs, hostAssets(root), false)
+		reads := readAssetRefs(root, refs, loader, false)
 		for _, sv := range v.States {
 			var read map[string]string
 			for _, sr := range refs {
@@ -84,10 +81,10 @@ func stateIDs(d *Def, roots map[string]string) map[string]string {
 			out[v.Name+"/"+sv.Name] = stateID(v, sv, read, shape)
 		}
 		for j := range v.Children {
-			walk(&v.Children[j], key+"/")
+			walk(&v.Children[j])
 		}
 	}
-	walk(&v, "")
+	walk(&v)
 	return out
 }
 
@@ -260,11 +257,11 @@ func (e *Engine) rewindUnchanged(run RunID, changed []string, out string, dryRun
 			return UnchangedReport{}, err
 		}
 	}
-	roots := assetRoots(def, e.opts.Assets)
-	if roots == nil {
-		roots = started.AssetRoots
+	overrideDir := e.opts.Assets
+	if overrideDir == "" && started.AssetSource == AssetSourceExternal {
+		overrideDir = started.Assets
 	}
-	now := stateIDs(def, roots)
+	now := stateIDs(def, overrideDir)
 	named := map[string]bool{}
 	for _, s := range changed {
 		if s = strings.TrimSpace(s); s == "" {
@@ -292,7 +289,7 @@ func (e *Engine) rewindUnchanged(run RunID, changed []string, out string, dryRun
 		case started.Build == nil:
 			return UnchangedReport{}, fmt.Errorf("%w: rewind --to unchanged: every state of run %s is declared as it was, but the run records no build to compare: code may have changed in ways this check cannot see (%s); name the states whose code changed with --changed <definition>/<state>[,...], or pick a checkpoint with --to <seq>", ErrRejected, run, ClosureCaveat)
 		}
-		if why := started.Build.differs(currentBuild()); why != "" {
+		if why := buildDivergence(&started); why != "" {
 			return UnchangedReport{}, fmt.Errorf("%w: rewind --to unchanged: every state of run %s is declared as it was, but this binary differs (%s): code changed in ways this check cannot see; name the states whose code changed with --changed <definition>/<state>[,...], or pick a checkpoint with --to <seq>", ErrRejected, run, why)
 		}
 		return UnchangedReport{}, fmt.Errorf("%w: rewind --to unchanged: run %s is unchanged: the definition and the binary are the ones it was recorded with; nothing to rewind", ErrRejected, run)

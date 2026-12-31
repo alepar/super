@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/alepar/super/harness"
@@ -700,10 +701,6 @@ func TestHeadlessMinMCPToolsSupervisorAndEngineEnforcement(t *testing.T) {
 }
 
 func TestHeadlessForkMCPAndToolParity(t *testing.T) {
-	assets := t.TempDir()
-	if err := os.WriteFile(filepath.Join(assets, "worker.tmpl.md"), []byte("{{#if FORKED}}FORKED=true{{else}}FORKED=false{{/if}}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	binDir := t.TempDir()
 	binPath := filepath.Join(binDir, "claude")
 	if err := os.WriteFile(binPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
@@ -713,7 +710,9 @@ func TestHeadlessForkMCPAndToolParity(t *testing.T) {
 	buildForkDef := func(name string, scoutTier, workerTier Tier, extraOpts ...DispatchOption) *Def {
 		type scoutStep struct{}
 		d := New(name)
-		d.Assets(assets)
+		assets := d.bindAssets(fstest.MapFS{
+			"worker.tmpl.md": &fstest.MapFile{Data: []byte("{{#if FORKED}}FORKED=true{{else}}FORKED=false{{/if}}\n")},
+		})
 		scout := NewAgent[scoutStep, ssAnswer](d)
 		worker := NewAgent[ssAsk, ssAnswer](d)
 		done := NewTerminal[ssDone](d, Success)
@@ -726,7 +725,7 @@ func TestHeadlessForkMCPAndToolParity(t *testing.T) {
 		scout.Dispatch(scoutOpts...)
 		scout.Then(scout.To(worker, "next"))
 
-		worker.Spec(PromptTemplate("{assets}/worker.tmpl.md", Forked()), Retry[ssAsk](Const(1), worker.To(gaveUp, "x")))
+		worker.Spec(PromptTemplate(assets.File("worker.tmpl.md"), Forked()), Retry[ssAsk](Const(1), worker.To(gaveUp, "x")))
 		workerOpts := append([]DispatchOption{OnFamily(FamilyNamed("claude")), ModelTier(workerTier), ForkFrom(scout)}, extraOpts...)
 		worker.Dispatch(workerOpts...)
 		worker.Then(worker.To(done, "ok"))

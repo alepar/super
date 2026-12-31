@@ -10,9 +10,24 @@ import (
 // hit. Named inputs win; remaining outputs must be bound explicitly with As.
 // promptTexts reads only declared candidates; selectors and closures never run.
 // Unbound parameterized paths cannot be inspected before the run supplies them.
-func promptTexts(p Prompt) []string {
-	if p.path == "" && p.item == nil {
+func promptTexts(p Prompt, loader assetLoader) []string {
+	if p.path == "" && p.item == nil && p.asset == nil {
 		return []string{p.text}
+	}
+	if len(p.assetCands) > 0 {
+		var out []string
+		for _, af := range p.assetCands {
+			if text, err := resolveAssetFile(loader, af.rel, af.pointer, nil); err == nil {
+				out = append(out, text)
+			}
+		}
+		return out
+	}
+	if p.asset != nil {
+		if text, err := resolveAssetFile(loader, p.asset.rel, p.asset.pointer, nil); err == nil {
+			return []string{text}
+		}
+		return nil
 	}
 	refs := p.candidates
 	if p.item == nil {
@@ -34,6 +49,7 @@ func promptTexts(p Prompt) []string {
 
 func ruleExplicitPromptOutputs(c *lintCtx) []Problem {
 	var out []Problem
+	loader, _ := effectiveAssetLoader(effectiveAssetBundle(c.d, c.ancestors), "")
 	scope := append(append([]*Def{}, c.ancestors...), c.d)
 	for _, n := range c.d.nodes {
 		k, ok := n.kind.(*agentKind)
@@ -54,7 +70,7 @@ func ruleExplicitPromptOutputs(c *lintCtx) []Problem {
 		if !hasOut {
 			continue
 		}
-		for _, text := range promptTexts(k.prompt) {
+		for _, text := range promptTexts(k.prompt, loader) {
 			for _, m := range promptPattern.FindAllStringSubmatch(text, -1) {
 				name := m[1]
 				if named[strings.ToLower(name)] {

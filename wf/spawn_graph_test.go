@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -859,16 +860,17 @@ type (
 
 func TestSpawnGraphNodeModelAndEffortOverrides(t *testing.T) {
 	t.Run("Model override clears template Tier and tier effort and updates MODEL_CLASS", func(t *testing.T) {
-		assetsDir := t.TempDir()
-		writeFile(t, assetsDir, "node.tmpl.md", "Node key:\n\n{{in.Key}}\n\nclass={{MODEL_CLASS}}.\n")
+		files := map[string]string{
+			"node.tmpl.md": "Node key:\n\n{{in.Key}}\n\nclass={{MODEL_CLASS}}.\n",
+		}
 
 		child := wf.New("sg-model-child")
-		child.Assets(assetsDir)
+		cAssets := wftest.MemAssets(child, files)
 		w := wf.NewAgent[sgWork, sgOut](child)
 		ok, stop := wf.NewTerminal[sgOK](child, wf.Success), wf.NewTerminal[sgStop](child, wf.Stopped)
 		child.OnFailure(wf.Blocked, stop)
 		w.Spec(
-			wf.PromptTemplate("{assets}/node.tmpl.md", wf.As("in", wf.ChildInput()), wf.ModelClass()),
+			wf.PromptTemplate(cAssets.File("node.tmpl.md"), wf.As("in", wf.ChildInput()), wf.ModelClass()),
 			wf.Retry[sgWork](wf.Const(1), w.To(stop, "exhausted")),
 		)
 		// Template sets TierStrong (claude default: opus / high).
@@ -879,7 +881,7 @@ func TestSpawnGraphNodeModelAndEffortOverrides(t *testing.T) {
 		tmpl := wf.Typed[sgIn, sgOut](child).Def()
 
 		d := wf.New("sg-model-override")
-		d.Assets(assetsDir)
+		wftest.MemAssets(d, files)
 		g := wf.NewSpawnGraph[sgState](d, func(wf.Ctx) (wf.GraphSpec, error) {
 			return wf.GraphSpec{
 				Nodes: []wf.NodeSpec{

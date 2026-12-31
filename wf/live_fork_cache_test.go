@@ -19,6 +19,7 @@ import (
 	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/sink"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -140,7 +141,24 @@ func writeLiveForkCacheAssets(assetsDir string) error {
 	return os.WriteFile(filepath.Join(assetsDir, "worker.tmpl.md"), []byte(workerTmpl), 0o600)
 }
 
-func buildLiveForkCacheDef(assetsDir, harnessName, model string, fanout int) *wf.Def {
+func liveForkCacheAssetMap() map[string]string {
+	doc := liveForkCacheContextDoc()
+	scoutTmpl := "Reference context:\n\n" + doc + "\n" +
+		"Do not inspect files or run any other commands. Submit done immediately with `{\"summary\":\"ready\"}`.\n"
+	workerTmpl := "{{#if FORKED}}\n" +
+		"Context is already in this session. Submit done immediately for lane {{item}} with summary set to the lane name above. Do not run any other commands.\n" +
+		"{{else}}\n" +
+		"Reference context:\n\n" + doc + "\n" +
+		"Submit done immediately for lane {{item}} with summary set to the lane name above. Do not run any other commands.\n" +
+		"{{/if}}\n"
+	return map[string]string{
+		"context.txt":    doc,
+		"scout.tmpl.md":  scoutTmpl,
+		"worker.tmpl.md": workerTmpl,
+	}
+}
+
+func buildLiveForkCacheDef(_, harnessName, model string, fanout int) *wf.Def {
 	dispOpts := func(extra ...wf.DispatchOption) []wf.DispatchOption {
 		opts := []wf.DispatchOption{wf.OnFamily(wf.FamilyNamed(harnessName)), wf.Effort("low")}
 		if model != "" {
@@ -148,22 +166,23 @@ func buildLiveForkCacheDef(assetsDir, harnessName, model string, fanout int) *wf
 		}
 		return append(opts, extra...)
 	}
+	files := liveForkCacheAssetMap()
 
 	child := wf.New("live-fork-worker")
+	cAssets := wftest.MemAssets(child, files)
 	worker := wf.NewAgent[liveWorker, liveOut](child)
 	cok := wf.NewTerminal[liveDone](child, wf.Success)
 	cstop := wf.NewTerminal[liveStop](child, wf.Stopped)
 	child.OnFailure(wf.Blocked, cstop)
 	child.OnFailure(wf.Unavailable, cstop)
 	worker.Spec(
-		wf.PromptTemplate("{assets}/worker.tmpl.md", wf.Forked(), wf.Label("item", wf.ChildInput())),
+		wf.PromptTemplate(cAssets.File("worker.tmpl.md"), wf.Forked(), wf.Label("item", wf.ChildInput())),
 		wf.Retry[liveWorker](wf.Const(1), worker.To(cstop, "worker-failed")),
 	)
 	worker.Dispatch(dispOpts()...)
 	worker.Then(worker.To(cok, "ok"))
 	wf.Yield(cok, func(c wf.Ctx) liveOut { return wf.OutputOf(c, worker) })
 	wf.Yield(cstop, func(wf.Ctx) liveOut { return liveOut{} })
-	child.Assets(assetsDir)
 
 	items := make([]string, fanout)
 	for i := range items {
@@ -171,6 +190,7 @@ func buildLiveForkCacheDef(assetsDir, harnessName, model string, fanout int) *wf
 	}
 
 	root := wf.New("live-fork-cache")
+	rAssets := wftest.MemAssets(root, files)
 	scout := wf.NewAgent[liveScout, liveOut](root)
 	fan := wf.NewMap[liveMap](root, wf.FromValues(items...), func(s string) string { return s }, wf.Typed[string, liveOut](child))
 	done := wf.NewTerminal[liveDone](root, wf.Success)
@@ -179,7 +199,7 @@ func buildLiveForkCacheDef(assetsDir, harnessName, model string, fanout int) *wf
 	root.OnFailure(wf.Unavailable, stop)
 
 	scout.Spec(
-		wf.PromptTemplate("{assets}/scout.tmpl.md"),
+		wf.PromptTemplate(rAssets.File("scout.tmpl.md")),
 		wf.Retry[liveScout](wf.Const(1), scout.To(stop, "scout-failed")),
 	)
 	scout.Dispatch(dispOpts()...)
@@ -187,7 +207,6 @@ func buildLiveForkCacheDef(assetsDir, harnessName, model string, fanout int) *wf
 
 	fan.Dispatch(wf.ForkFrom(scout))
 	fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
-	root.Assets(assetsDir)
 	return root
 }
 

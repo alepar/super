@@ -432,6 +432,11 @@ type RunStatus struct {
 	// Manufactured: the run (or the run it was forked from) was built by
 	// wf dev manufacture; its world is scripted, never a model's outcome.
 	Manufactured *ManufacturedData `json:",omitempty"`
+	// AssetSource records whether the run reads embedded assets or an explicit
+	// external --assets override (warning mode); Assets holds the external path
+	// when AssetSource is AssetSourceExternal.
+	AssetSource AssetSourceKind `json:",omitempty"`
+	Assets      string          `json:",omitempty"`
 	// Build is the run's stamp from run_started; nil before stamps.
 	Build *BuildStamp `json:",omitempty"`
 	// BuildDiffers names how the binary reading the status differs from
@@ -854,9 +859,18 @@ type RunStartedData struct {
 	Snapshots         bool              `json:",omitempty"`
 	NoEscalateRetries bool              `json:",omitempty"`
 	NoForkRetries     bool              `json:",omitempty"`
-	// Assets and AssetRoots pin the run's selected filesystem roots.
+	// AssetSource records whether the run reads compile-time embedded assets
+	// ("embedded") or an explicit CLI --assets override ("external").
+	AssetSource AssetSourceKind `json:",omitempty"`
+	// Assets holds the external --assets override directory when AssetSource
+	// is AssetSourceExternal (empty for embedded runs). Legacy AssetRoots is
+	// kept for decoding older journals only.
 	Assets     string            `json:",omitempty"`
 	AssetRoots map[string]string `json:",omitempty"`
+	// BinarySHA256 is the SHA-256 hex digest of the binary executable that
+	// created the run, used to detect mid-run rebuilds on dirty trees that
+	// share a VCS commit SHA.
+	BinarySHA256 string `json:",omitempty"`
 
 	// Shape is the definition's shape: "<definition>/<state>" to the
 	// state's kind and result type, for every state of the definition and
@@ -1490,7 +1504,8 @@ type LeaseExpiredData struct{ Holder string }
 // MigratedData is the payload of migrated: the run moved to a new definition
 // hash, mapping old state names to new ones.
 type MigratedData struct {
-	AssetRoots map[string]string `json:",omitempty"`
+	AssetSource AssetSourceKind   `json:",omitempty"`
+	AssetRoots  map[string]string `json:",omitempty"`
 
 	Assets           string            `json:",omitempty"`
 	Carried          map[string]string `json:",omitempty"`

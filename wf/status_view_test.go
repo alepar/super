@@ -189,7 +189,7 @@ func TestStatusUnitsMatchJSON(t *testing.T) {
 	}
 	var lines []string
 	for _, l := range strings.Split(wf.RenderStatus(st), "\n") {
-		if !strings.HasPrefix(l, "subagents") && l != "" && !strings.HasPrefix(l, "units:") && !strings.HasPrefix(l, "harness:") && !strings.HasPrefix(l, "build:") && !isReasonLine(l) {
+		if !strings.HasPrefix(l, "subagents") && l != "" && !strings.HasPrefix(l, "units:") && !strings.HasPrefix(l, "harness:") && !strings.HasPrefix(l, "assets:") && !strings.HasPrefix(l, "build:") && !isReasonLine(l) {
 			lines = append(lines, l)
 		}
 	}

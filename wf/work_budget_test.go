@@ -174,7 +174,7 @@ func budgetChildDef() *Def {
 	// ~20 KiB prompt template matching real superauto instruction sizes.
 	promptBody := "Task {{ID}}\n" + strings.Repeat("Guidance and workspace context line for realistic prompt size.\n", 260)
 	work.Spec(
-		PromptText(promptBody),
+		Prompt{text: promptBody},
 		Retry[wbChildWork](Const(1), work.To(done, "gave up")),
 	)
 	work.Observes(obs)

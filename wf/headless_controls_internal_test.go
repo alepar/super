@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/alepar/super/harness"
@@ -152,12 +153,11 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 	}
 
 	type scoutStep struct{}
-	assets := t.TempDir()
-	tmpl := "{{#if FORKED}}Delta task.{{else}}Full task.{{/if}}\n"
-	if err := os.WriteFile(filepath.Join(assets, "task.tmpl.md"), []byte(tmpl), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	const tmpl = "{{#if FORKED}}Delta task.{{else}}Full task.{{/if}}\n"
 	d := New("seed-controls")
+	assets := d.bindAssets(fstest.MapFS{
+		"task.tmpl.md": &fstest.MapFile{Data: []byte(tmpl)},
+	})
 	scout := NewAgent[scoutStep, ssAnswer](d)
 	a := NewAgent[ssAsk, ssAnswer](d)
 	done := NewTerminal[ssDone](d, Success)
@@ -168,11 +168,10 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 	toA := scout.To(a, "explored")
 	scout.Route(func(ssAnswer, Ctx) Edge[scoutStep] { return toA }, toA)
 	scout.Dispatch(OnFamily(FamilyNamed("claude")), ModelTier(TierTop))
-	a.Spec(PromptTemplate("{assets}/task.tmpl.md", Forked()), Retry[ssAsk](Const(1), a.To(gaveUp, "gave up")))
+	a.Spec(PromptTemplate(assets.File("task.tmpl.md"), Forked()), Retry[ssAsk](Const(1), a.To(gaveUp, "gave up")))
 	next := a.To(done, "ok")
 	a.Route(func(ssAnswer, Ctx) Edge[ssAsk] { return next }, next)
 	a.Dispatch(OnFamily(FamilyNamed("claude")), ModelTier(TierLight), ForkFrom(scout))
-	d.Assets(assets)
 
 	var startedArgvs, startedEnvs [][]string
 	proc := &seedOKProcess{onStartEnv: func(argv, env []string, stdout string) {

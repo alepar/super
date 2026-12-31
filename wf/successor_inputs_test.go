@@ -10,6 +10,7 @@ import (
 
 	"github.com/alepar/super/sink"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 // shellWords splits a line the engine printed with sink.Quote.
@@ -29,21 +30,21 @@ func shellWords(t *testing.T, line string) []string {
 	return words
 }
 
-// the regression case: a run started with --assets ended; the resume command status
-// printed left --assets out, so run as printed it failed, and the
-// coordinator had to add the flag itself. A successor reuses the recorded
-// start's definition inputs (assets, snapshots, model map) when the call
-// omits them, so the printed command runs as printed.
+// A run started with an external --assets override ends; the resume command
+// status prints omits --assets, so running it verbatim succeeds cleanly using
+// the binary's embedded assets while reusing the recorded start's durable
+// inputs (snapshots, paged prompts, model map, delegations, workspace).
 func TestPrintedResumeRunsAsPrintedAfterAssetsStart(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "prompt.md", "chosen")
-	d := wf.New("succ-assets").Assets(filepath.Join(root, "missing"))
+	d := wf.New("succ-assets")
+	emb := wftest.MemAssets(d, map[string]string{"prompt.md": "embedded"})
 	d.RunKey(d.Param("topic"))
 	a := wf.NewAgent[pfA, string](d)
 	end := wf.NewTerminal[pfEnd](d, wf.Success)
 	d.OnFailure(wf.Blocked, end)
 	edge := a.To(end, "done")
-	a.Spec(wf.PromptFile("{assets}/prompt.md"), wf.Retry(wf.Const(1), edge))
+	a.Spec(wf.PromptFile(emb.File("prompt.md")), wf.Retry(wf.Const(1), edge))
 	a.Then(edge)
 	cfg := wf.MainConfig{Binary: "succ-assets", Defs: []wf.Registration{{Def: d}}}
 	state, ws := filepath.Join(t.TempDir(), "state"), t.TempDir()
@@ -106,9 +107,10 @@ func TestPrintedResumeRunsAsPrintedAfterAssetsStart(t *testing.T) {
 	if string(started.Predecessor) != first {
 		t.Fatalf("successor predecessor %q, want %s", started.Predecessor, first)
 	}
-	// Each recorded start input that shapes the run, kept when omitted.
-	if started.Assets != root {
-		t.Errorf("successor assets %q, want the recorded %q", started.Assets, root)
+	// Without --assets, the successor serves embedded assets while keeping the
+	// recorded run-shaping inputs when omitted.
+	if started.AssetSource != wf.AssetSourceEmbedded || started.Assets != "" {
+		t.Errorf("successor asset source = (%q, %q), want (%q, \"\")", started.AssetSource, started.Assets, wf.AssetSourceEmbedded)
 	}
 	if !started.Snapshots {
 		t.Error("successor lost --snapshots")
@@ -127,18 +129,19 @@ func TestPrintedResumeRunsAsPrintedAfterAssetsStart(t *testing.T) {
 	}
 }
 
-// An explicit --assets on the successor's run wins over the recorded one.
+// An explicit --assets on the successor's run overrides embedded assets in warning mode.
 func TestExplicitAssetsWinOnASuccessor(t *testing.T) {
 	root, other := t.TempDir(), t.TempDir()
 	writeFile(t, root, "prompt.md", "chosen")
 	writeFile(t, other, "prompt.md", "other")
-	d := wf.New("succ-assets-explicit").Assets(filepath.Join(root, "missing"))
+	d := wf.New("succ-assets-explicit")
+	emb := wftest.MemAssets(d, map[string]string{"prompt.md": "embedded"})
 	d.RunKey(d.Param("topic"))
 	a := wf.NewAgent[pfA, string](d)
 	end := wf.NewTerminal[pfEnd](d, wf.Success)
 	d.OnFailure(wf.Blocked, end)
 	edge := a.To(end, "done")
-	a.Spec(wf.PromptFile("{assets}/prompt.md"), wf.Retry(wf.Const(1), edge))
+	a.Spec(wf.PromptFile(emb.File("prompt.md")), wf.Retry(wf.Const(1), edge))
 	a.Then(edge)
 	cfg := wf.MainConfig{Binary: "succ-assets-explicit", Defs: []wf.Registration{{Def: d}}}
 	state, ws := filepath.Join(t.TempDir(), "state"), t.TempDir()
@@ -169,8 +172,8 @@ func TestExplicitAssetsWinOnASuccessor(t *testing.T) {
 			_ = json.Unmarshal(r.Data, &started)
 		}
 	}
-	if started.Assets != other {
-		t.Errorf("successor assets %q, want the explicit %q", started.Assets, other)
+	if started.AssetSource != wf.AssetSourceExternal || started.Assets != other {
+		t.Errorf("successor assets = (%q, %q), want (%q, %q)", started.AssetSource, started.Assets, wf.AssetSourceExternal, other)
 	}
 }
 
@@ -244,30 +247,24 @@ func endOne(t *testing.T, cfg wf.MainConfig, state, run string) string {
 	return st.Resume
 }
 
-// Round 2 (1): a successor's params are derived from the recorded asset
-// selection, not from the default tree of the cwd it runs in. The first run
-// starts from a cwd whose relative default root holds version v1; the
-// printed command runs in the workspace, whose same relative root holds v2.
-func TestSuccessorDerivesParamsFromTheRecordedAssets(t *testing.T) {
+// Round 2 (1): a successor's params are derived from the recorded workspace,
+// not from the cwd the first run happened to start in.
+func TestSuccessorDerivesParamsFromTheRecordedWorkspace(t *testing.T) {
 	origin, ws := t.TempDir(), t.TempDir()
-	for dir, v := range map[string]string{origin: "v1", ws: "v2"} {
-		if err := os.MkdirAll(filepath.Join(dir, "rel-assets"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		writeFile(t, filepath.Join(dir, "rel-assets"), "prompt.md", "p")
-		writeFile(t, filepath.Join(dir, "rel-assets"), "version.txt", v)
-	}
-	d := wf.New("succ-derive").Assets("rel-assets")
+	writeFile(t, origin, "version.txt", "v-origin")
+	writeFile(t, ws, "version.txt", "v1")
+	d := wf.New("succ-derive")
+	emb := wftest.MemAssets(d, map[string]string{"prompt.md": "p"})
 	d.RunKey(d.Param("topic"))
 	d.Param("version")
 	a := wf.NewAgent[pfA, string](d)
 	end := wf.NewTerminal[pfEnd](d, wf.Success)
 	d.OnFailure(wf.Blocked, end)
 	edge := a.To(end, "done")
-	a.Spec(wf.PromptFile("{assets}/prompt.md"), wf.Retry(wf.Const(1), edge))
+	a.Spec(wf.PromptFile(emb.File("prompt.md")), wf.Retry(wf.Const(1), edge))
 	a.Then(edge)
 	cfg := wf.MainConfig{Binary: "succ-derive", Defs: []wf.Registration{{Def: d, Params: []wf.ParamSpec{{Name: "version", Derive: func(c wf.RunContext) (string, error) {
-		b, err := os.ReadFile(filepath.Join(c.Assets, "version.txt"))
+		b, err := os.ReadFile(filepath.Join(c.Workspace, "version.txt"))
 		return strings.TrimSpace(string(b)), err
 	}}}}}}
 	state := filepath.Join(t.TempDir(), "state")
@@ -290,7 +287,7 @@ func TestSuccessorDerivesParamsFromTheRecordedAssets(t *testing.T) {
 		t.Fatalf("the printed command did not succeed %s: predecessor %q", first, st.Predecessor)
 	}
 	if st.Params["version"] != "v1" {
-		t.Errorf("successor version %q, want v1 from the recorded assets", st.Params["version"])
+		t.Errorf("successor version %q, want v1 from the recorded workspace", st.Params["version"])
 	}
 }
 
@@ -301,22 +298,21 @@ type ksWork struct{}
 type ksEnd struct{}
 
 // Round 2 (2): a predecessor whose parent and child definitions declare
-// separate roots, run without --assets, keeps its per-definition roots in
-// its successor: the unchanged printed command lints and records the same
-// AssetRoots.
+// separate embedded AssetSets, run without --assets, lints cleanly and keeps
+// embedded asset provenance across its successor.
 func TestSuccessorKeepsPerDefinitionRoots(t *testing.T) {
-	parentRoot, childRoot, ws := t.TempDir(), t.TempDir(), t.TempDir()
-	writeFile(t, parentRoot, "p.md", "parent")
-	writeFile(t, childRoot, "child.md", "child")
-	kid := wf.New("succ-roots-kid").Assets(childRoot)
+	ws := t.TempDir()
+	kid := wf.New("succ-roots-kid")
+	kidAssets := wftest.MemAssets(kid, map[string]string{"child.md": "child"})
 	w := wf.NewAgent[ksWork, string](kid)
 	kend := wf.NewTerminal[ksEnd](kid, wf.Success)
 	kid.OnFailure(wf.Blocked, kend)
 	toK := w.To(kend, "done")
-	w.Spec(wf.PromptFile("{assets}/child.md"), wf.Retry[ksWork](wf.Const(1), toK))
+	w.Spec(wf.PromptFile(kidAssets.File("child.md")), wf.Retry[ksWork](wf.Const(1), toK))
 	w.Route(func(string, wf.Ctx) wf.Edge[ksWork] { return toK }, toK)
 	wf.Yield(kend, func(wf.Ctx) chRes { return chRes{} })
-	d := wf.New("succ-roots").Assets(parentRoot)
+	d := wf.New("succ-roots")
+	parentAssets := wftest.MemAssets(d, map[string]string{"p.md": "parent"})
 	d.RunKey(d.Param("topic"))
 	a := wf.NewAgent[psAsk, string](d)
 	end := wf.NewTerminal[psDone](d, wf.Success)
@@ -324,7 +320,7 @@ func TestSuccessorKeepsPerDefinitionRoots(t *testing.T) {
 	s := wf.NewSub[psSub, chItem, chRes](d, wf.Typed[chItem, chRes](kid), func(wf.Ctx) chItem { return chItem{} })
 	s.Exits(wf.OnExit[ksEnd](s.To(end, "child done")))
 	toEnd, toSub := a.To(end, "done"), a.To(s, "go")
-	a.Spec(wf.PromptFile("{assets}/p.md"), wf.Retry[psAsk](wf.Const(1), toEnd))
+	a.Spec(wf.PromptFile(parentAssets.File("p.md")), wf.Retry[psAsk](wf.Const(1), toEnd))
 	a.Route(func(string, wf.Ctx) wf.Edge[psAsk] { return toEnd }, toEnd, toSub)
 	cfg := wf.MainConfig{Binary: "succ-roots", Defs: []wf.Registration{{Def: d}}}
 	state := filepath.Join(t.TempDir(), "state")
@@ -333,7 +329,10 @@ func TestSuccessorKeepsPerDefinitionRoots(t *testing.T) {
 		t.Fatalf("run: %d %s", code, er.String())
 	}
 	first := strings.TrimSpace(out.String())
-	want := cliRunStarted(t, cfg, state, first).AssetRoots
+	firstSt := cliRunStarted(t, cfg, state, first)
+	if firstSt.AssetSource != wf.AssetSourceEmbedded || firstSt.Assets != "" {
+		t.Fatalf("predecessor asset source = (%q, %q), want embedded", firstSt.AssetSource, firstSt.Assets)
+	}
 	code, sout, ser := runPrinted(t, cfg, endOne(t, cfg, state, first))
 	if code != 0 {
 		t.Fatalf("printed resume: exit %d: %s", code, ser)
@@ -343,20 +342,16 @@ func TestSuccessorKeepsPerDefinitionRoots(t *testing.T) {
 	if string(st.Predecessor) != first {
 		t.Fatalf("the printed command did not succeed %s: predecessor %q", first, st.Predecessor)
 	}
-	if len(want) < 2 {
-		t.Fatalf("the predecessor recorded roots %v, want the parent's and the child's", want)
-	}
-	for k, v := range want {
-		if st.AssetRoots[k] != v {
-			t.Errorf("successor root %s = %q, want the recorded %q (all: %v)", k, st.AssetRoots[k], v, st.AssetRoots)
-		}
+	if st.AssetSource != wf.AssetSourceEmbedded || st.Assets != "" {
+		t.Errorf("successor asset source = (%q, %q), want embedded", st.AssetSource, st.Assets)
 	}
 }
 
-// versionedDef reads a relative default asset tree and derives its version
-// param from it; keyed puts the version in the run key.
+// versionedDef embeds prompt.md and derives its version param from
+// version.txt in the run's workspace; keyed puts the version in the run key.
 func versionedDef(name string, keyed bool) (*wf.Def, wf.MainConfig) {
-	d := wf.New(name).Assets("rel-assets")
+	d := wf.New(name)
+	emb := wftest.MemAssets(d, map[string]string{"prompt.md": "p"})
 	topic, version := d.Param("topic"), d.Param("version")
 	if keyed {
 		d.RunKey(topic, version)
@@ -367,24 +362,19 @@ func versionedDef(name string, keyed bool) (*wf.Def, wf.MainConfig) {
 	end := wf.NewTerminal[pfEnd](d, wf.Success)
 	d.OnFailure(wf.Blocked, end)
 	edge := a.To(end, "done")
-	a.Spec(wf.PromptFile("{assets}/prompt.md"), wf.Retry(wf.Const(1), edge))
+	a.Spec(wf.PromptFile(emb.File("prompt.md")), wf.Retry(wf.Const(1), edge))
 	a.Then(edge)
 	return d, wf.MainConfig{Binary: name, Defs: []wf.Registration{{Def: d, Params: []wf.ParamSpec{{Name: "version", Derive: func(c wf.RunContext) (string, error) {
-		b, err := os.ReadFile(filepath.Join(c.Assets, "version.txt"))
+		b, err := os.ReadFile(filepath.Join(c.Workspace, "version.txt"))
 		return strings.TrimSpace(string(b)), err
 	}}}}}}
 }
 
-// versionTree writes dir/rel-assets with prompt.md and, unless v is "",
-// version.txt holding v.
+// versionTree writes version.txt holding v into dir unless v is "".
 func versionTree(t *testing.T, dir, v string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Join(dir, "rel-assets"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeFile(t, filepath.Join(dir, "rel-assets"), "prompt.md", "p")
 	if v != "" {
-		writeFile(t, filepath.Join(dir, "rel-assets"), "version.txt", v)
+		writeFile(t, dir, "version.txt", v)
 	}
 }
 
@@ -414,12 +404,12 @@ func runIDs(t *testing.T, state string) []string {
 }
 
 // Final round (1): with the version in the run key, the printed command
-// continues its own chain from the recorded tree, not a run the workspace's
-// default tree would key.
+// continues its own chain in the recorded workspace, not a run an unrelated
+// cwd tree would key.
 func TestPrintedResumeContinuesItsChainWithAVersionKey(t *testing.T) {
 	origin, ws := t.TempDir(), t.TempDir()
-	versionTree(t, origin, "v1")
-	versionTree(t, ws, "v2")
+	versionTree(t, origin, "v2")
+	versionTree(t, ws, "v1")
 	d, cfg := versionedDef("succ-keyed", true)
 	state := filepath.Join(t.TempDir(), "state")
 	first := startFrom(t, cfg, d, origin, state, ws)
@@ -437,7 +427,7 @@ func TestPrintedResumeContinuesItsChainWithAVersionKey(t *testing.T) {
 	}
 }
 
-// Final round (2): when the recorded tree now derives another key (v3),
+// Final round (2): when the workspace now derives another key (v3),
 // the printed command is refused before any run is created or attached.
 func TestPrintedResumeRefusesAKeyOutsideItsChain(t *testing.T) {
 	origin, ws := t.TempDir(), t.TempDir()
@@ -447,7 +437,7 @@ func TestPrintedResumeRefusesAKeyOutsideItsChain(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "state")
 	first := startFrom(t, cfg, d, origin, state, ws)
 	line := endOne(t, cfg, state, first)
-	writeFile(t, filepath.Join(origin, "rel-assets"), "version.txt", "v3")
+	writeFile(t, ws, "version.txt", "v3")
 	before := runIDs(t, state)
 	code, _, er := runPrinted(t, cfg, line)
 	if code == 0 || !strings.Contains(er, "--continue") || !strings.Contains(er, first) {
@@ -458,19 +448,18 @@ func TestPrintedResumeRefusesAKeyOutsideItsChain(t *testing.T) {
 	}
 }
 
-// Final round (3): with a fixed key and the recorded tree intact, the
-// printed command does not depend on the default tree at all: its
-// version.txt may be gone.
+// Final round (3): with a fixed key and the workspace intact, the printed
+// command does not depend on the origin cwd tree at all: its version.txt may be gone.
 func TestPrintedResumeIgnoresTheDefaultTree(t *testing.T) {
 	origin, ws := t.TempDir(), t.TempDir()
-	versionTree(t, origin, "v1")
-	versionTree(t, ws, "")
+	versionTree(t, origin, "")
+	versionTree(t, ws, "v1")
 	d, cfg := versionedDef("succ-default-gone", false)
 	state := filepath.Join(t.TempDir(), "state")
 	first := startFrom(t, cfg, d, origin, state, ws)
 	code, out, er := runPrinted(t, cfg, endOne(t, cfg, state, first))
 	if code != 0 {
-		t.Fatalf("printed resume with no default version.txt: exit %d: %s", code, er)
+		t.Fatalf("printed resume with no origin version.txt: exit %d: %s", code, er)
 	}
 	st := cliRunStarted(t, cfg, state, strings.TrimSpace(strings.Split(out, "\n")[0]))
 	if string(st.Predecessor) != first || st.Params["version"] != "v1" {

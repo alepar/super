@@ -107,6 +107,11 @@ func RenderStatus(rs RunStatus) string {
 	if rs.Profile != "" {
 		fmt.Fprintf(&b, "profile: %s\n", rs.Profile)
 	}
+	if rs.AssetSource == AssetSourceExternal && rs.Assets != "" {
+		fmt.Fprintf(&b, "assets: external (%s)\n", rs.Assets)
+	} else if rs.AssetSource == AssetSourceEmbedded {
+		b.WriteString("assets: embedded\n")
+	}
 	b.WriteString(buildLine(rs))
 	segH := segmentHarnessOf(rs)
 	if line := modelsLine(rs.Models, segH); line != "" {

@@ -48,7 +48,11 @@ func exitCode(err error) int {
 
 func TestCompileRejections(t *testing.T) {
 	goBin := goTool(t)
-	for _, name := range []string{"foreign_edge", "retry_no_fallback", "effect_no_key", "wrong_check_type", "cases_foreign_edge", "route_foreign_candidate", "option_field_misspelled", "option_field_wrong_type"} {
+	for _, name := range []string{
+		"foreign_edge", "retry_no_fallback", "effect_no_key", "wrong_check_type",
+		"cases_foreign_edge", "route_foreign_candidate", "option_field_misspelled", "option_field_wrong_type",
+		"assets_os_dirfs", "prompt_template_string", "prompt_file_string", "prompt_text_runtime_string", "forge_asset_file",
+	} {
 		t.Run(name, func(t *testing.T) {
 			want := wantOf(t, name)
 			cmd := exec.Command(goBin, "build", "-tags", "badexample", "-o", os.DevNull, "./bad/"+name)

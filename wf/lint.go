@@ -918,53 +918,57 @@ func (x nameClash) String() string {
 // definition here, and closures, which no hash sees, are kept apart by the
 // fold.
 func childNameClashes(d *Def) []nameClash {
+	type idKey struct {
+		hash   string
+		bundle *assetBundle
+	}
 	type first struct {
-		identity string
+		identity idKey
 		where    string
 	}
 	byName := map[string]first{}
 	hashes := map[*Def]string{}
-	identity := func(x *Def, root string) string {
+	identity := func(x *Def, b *assetBundle) idKey {
 		h, ok := hashes[x]
 		if !ok {
 			h = hashView(inspectStructure(x))
 			hashes[x] = h
 		}
-		return h + "\x00" + root
+		return idKey{hash: h, bundle: b}
 	}
 	clashed := map[string]bool{}
 	type visit struct {
-		d    *Def
-		root string
+		d      *Def
+		bundle *assetBundle
 	}
 	seen := map[visit]bool{}
 	var out []nameClash
-	var walk func(x *Def, where, inherited string)
-	walk = func(x *Def, where, inherited string) {
-		root := inherited
-		if x.assets != "" {
-			root = effectiveAssets(x, "")
+	var walk func(x *Def, where string, inherited *assetBundle)
+	walk = func(x *Def, where string, inherited *assetBundle) {
+		bundle := inherited
+		if x.assetBundle != nil {
+			bundle = x.assetBundle
 		}
-		id := identity(x, root)
+		id := identity(x, bundle)
 		if f, ok := byName[x.name]; !ok {
 			byName[x.name] = first{id, where}
 		} else if f.identity != id && !clashed[x.name] {
 			clashed[x.name] = true
 			out = append(out, nameClash{x.name, f.where, where})
 		}
-		if seen[visit{x, root}] {
+		if seen[visit{x, bundle}] {
 			return
 		}
-		seen[visit{x, root}] = true
+		seen[visit{x, bundle}] = true
 		for _, n := range x.nodes {
 			for _, ch := range n.kind.childDefs() {
 				if ch != nil {
-					walk(ch, where+"/"+n.name, root)
+					walk(ch, where+"/"+n.name, bundle)
 				}
 			}
 		}
 	}
-	walk(d, d.name, "")
+	walk(d, d.name, nil)
 	return out
 }
 

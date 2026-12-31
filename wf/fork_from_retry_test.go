@@ -13,16 +13,14 @@ import (
 	"time"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 func buildForkRetryDef(t *testing.T, name, childHarness string, maxAttempts int, checkFn func(o ffOut, ctx wf.Ctx) error) *wf.Def {
 	t.Helper()
-	assets := t.TempDir()
 	const revTmpl = "{{#if FORKED}}FORKED-RETRY-OK{{else}}FRESH-FALLBACK{{/if}}\n"
-	if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte(revTmpl), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	d := wf.New(name)
+	assets := wftest.MemAssets(d, map[string]string{"rev.tmpl.md": revTmpl})
 	scout := wf.NewAgent[ffScout, ffOut](d)
 	rev := wf.NewAgent[ffReview, ffOut](d)
 	done := wf.NewTerminal[ffDone](d, wf.Success)
@@ -40,10 +38,9 @@ func buildForkRetryDef(t *testing.T, name, childHarness string, maxAttempts int,
 	if checkFn != nil {
 		checks = append(checks, wf.Checkf("check-out", checkFn))
 	}
-	rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), retry, checks...)
+	rev.Spec(wf.PromptTemplate(assets.File("rev.tmpl.md"), wf.Forked()), retry, checks...)
 	rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed(childHarness)), wf.ForkFrom(scout))
 	rev.Then(rev.To(done, "done"))
-	d.Assets(assets)
 	return d
 }
 
@@ -419,25 +416,22 @@ func TestSeedSharedCountsRetriesAndCrossDriveReusesBridgeSeeds(t *testing.T) {
 
 	buildFanDef := func(t *testing.T, name string) *wf.Def {
 		t.Helper()
-		assets := t.TempDir()
-		if err := os.WriteFile(filepath.Join(assets, "child.tmpl.md"), []byte("{{#if FORKED}}FORKED {{item}}{{else}}FRESH {{item}}{{/if}}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		const childTmpl = "{{#if FORKED}}FORKED {{item}}{{else}}FRESH {{item}}{{/if}}\n"
 		cd := wf.New(name + "-item")
+		cAssets := wftest.MemAssets(cd, map[string]string{"child.tmpl.md": childTmpl})
 		rev := wf.NewAgent[ffReview, ffOut](cd)
 		cok := wf.NewTerminal[ffDone](cd, wf.Success)
 		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
 		cd.OnFailure(wf.Blocked, cstop)
 		cd.OnFailure(wf.Unavailable, cstop)
 		rev.Spec(
-			wf.PromptTemplate("{assets}/child.tmpl.md", wf.Forked(), wf.Label("item", wf.ChildInput())),
+			wf.PromptTemplate(cAssets.File("child.tmpl.md"), wf.Forked(), wf.Label("item", wf.ChildInput())),
 			wf.Retry[ffReview](wf.Const(4), rev.To(cstop, "x")),
 		)
 		rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("claude")))
 		rev.Then(rev.To(cok, "ok"))
 		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
 		wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
-		cd.Assets(assets)
 
 		def := wf.New(name)
 		scout := wf.NewAgent[ffScout, ffOut](def)
@@ -451,7 +445,6 @@ func TestSeedSharedCountsRetriesAndCrossDriveReusesBridgeSeeds(t *testing.T) {
 		scout.Then(scout.To(fan, "fan"))
 		fan.Dispatch(wf.ForkFrom(scout))
 		fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
-		def.Assets(assets)
 		return def
 	}
 

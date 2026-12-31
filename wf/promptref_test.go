@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -116,12 +117,19 @@ func TestPromptRefPathTemplateCompatibility(t *testing.T) {
 }
 
 // promptForDef builds a typed child whose only agent uses PromptFor.
-func promptForDef(sel func(pfItem) string, candidates []string) *wf.Def {
+func promptForDef(build func(assets wf.AssetSet) (func(pfItem) wf.AssetFile, []wf.AssetFile)) *wf.Def {
 	d := wf.New("pf")
+	assets := wftest.MemAssets(d, map[string]string{
+		"dir/a.md":   "prompt a",
+		"dir/b.json": `{"p":{"q":"prompt b"}}`,
+		"a.md":       "prompt a",
+		"a.json":     `{"p":"prompt"}`,
+	})
 	a := wf.NewAgent[pfA, string](d)
 	end := wf.NewTerminal[pfEnd](d, wf.Success)
 	d.OnFailure(wf.Blocked, end)
 	done := a.To(end, "done")
+	sel, candidates := build(assets)
 	a.Spec(wf.PromptFor(sel, candidates, wf.ChildInput()), wf.Retry(wf.Const(1), done))
 	a.Route(func(string, wf.Ctx) wf.Edge[pfA] { return done }, done)
 	wf.Yield(end, func(wf.Ctx) pfRes { return pfRes{} })
@@ -129,27 +137,34 @@ func promptForDef(sel func(pfItem) string, candidates []string) *wf.Def {
 	return d
 }
 
-func byLane(i pfItem) string { return i.Lane }
-
 func TestPromptForWalk(t *testing.T) {
-	cands := []string{"dir/a.md", "dir/b.json#/p/q"}
-	d := promptForDef(byLane, cands)
+	wantCands := []string{"{assets}/dir/a.md", "{assets}/dir/b.json#/p/q"}
+	d := promptForDef(func(assets wf.AssetSet) (func(pfItem) wf.AssetFile, []wf.AssetFile) {
+		return func(i pfItem) wf.AssetFile { return assets.File(i.Lane) },
+			[]wf.AssetFile{assets.File("dir/a.md"), assets.File("dir/b.json").JSONPointer("/p/q")}
+	})
 	if ps := d.Lint(); len(ps) != 0 {
 		t.Fatalf("lint: %v", ps)
 	}
-	if !strings.Contains(d.Render(), "prompt: one of dir/a.md | dir/b.json#/p/q (by item)\n") {
+	if !strings.Contains(d.Render(), "prompt: one of {assets}/dir/a.md | {assets}/dir/b.json#/p/q (by item)\n") {
 		t.Errorf("render:\n%s", d.Render())
 	}
-	if got := wf.Inspect(d).States[0].PromptCandidates; !slices.Equal(got, cands) {
+	if got := wf.Inspect(d).States[0].PromptCandidates; !slices.Equal(got, wantCands) {
 		t.Errorf("Inspect candidates = %v", got)
 	}
-	if d.Hash() == promptForDef(byLane, []string{"dir/a.md"}).Hash() {
+	single := promptForDef(func(assets wf.AssetSet) (func(pfItem) wf.AssetFile, []wf.AssetFile) {
+		return func(i pfItem) wf.AssetFile { return assets.File(i.Lane) },
+			[]wf.AssetFile{assets.File("dir/a.md")}
+	})
+	if d.Hash() == single.Hash() {
 		t.Error("the candidate list does not change the hash")
 	}
 }
 
 func TestPromptForNeverRunsSel(t *testing.T) {
-	d := promptForDef(func(pfItem) string { panic("sel ran") }, []string{"a.md"})
+	d := promptForDef(func(assets wf.AssetSet) (func(pfItem) wf.AssetFile, []wf.AssetFile) {
+		return func(pfItem) wf.AssetFile { panic("sel ran") }, []wf.AssetFile{assets.File("a.md")}
+	})
 	d.Render()
 	d.Hash()
 	d.Lint()
@@ -158,13 +173,16 @@ func TestPromptForNeverRunsSel(t *testing.T) {
 }
 
 func TestRulePromptCandidates(t *testing.T) {
-	for name, cands := range map[string][]string{
-		"empty":     nil,
-		"duplicate": {"a.md", "a.md"},
-		"malformed": {"a.json#bad"},
+	for name, mkCands := range map[string]func(wf.AssetSet) []wf.AssetFile{
+		"empty":     func(wf.AssetSet) []wf.AssetFile { return nil },
+		"duplicate": func(a wf.AssetSet) []wf.AssetFile { return []wf.AssetFile{a.File("a.md"), a.File("a.md")} },
+		"malformed": func(a wf.AssetSet) []wf.AssetFile { return []wf.AssetFile{a.File("a.json").JSONPointer("bad")} },
 	} {
 		t.Run(name, func(t *testing.T) {
-			if ps := promptForDef(byLane, cands).Lint(); !hasRule(ps, wf.RulePromptCandidates) {
+			d := promptForDef(func(assets wf.AssetSet) (func(pfItem) wf.AssetFile, []wf.AssetFile) {
+				return func(i pfItem) wf.AssetFile { return assets.File(i.Lane) }, mkCands(assets)
+			})
+			if ps := d.Lint(); !hasRule(ps, wf.RulePromptCandidates) {
 				t.Fatalf("rule did not fire: %v", ps)
 			}
 		})
@@ -174,10 +192,11 @@ func TestRulePromptCandidates(t *testing.T) {
 func TestPromptForOutsideMatchingChild(t *testing.T) {
 	build := func(typed func(*wf.Def)) *wf.Def {
 		d := wf.New("pf-bad")
+		assets := wftest.MemAssets(d, map[string]string{"a.md": "prompt a"})
 		a := wf.NewAgent[pfA, string](d)
 		end := wf.NewTerminal[pfEnd](d, wf.Success)
 		done := a.To(end, "done")
-		a.Spec(wf.PromptFor(byLane, []string{"a.md"}), wf.Retry(wf.Const(1), done))
+		a.Spec(wf.PromptFor(func(i pfItem) wf.AssetFile { return assets.File(i.Lane) }, []wf.AssetFile{assets.File("a.md")}), wf.Retry(wf.Const(1), done))
 		a.Route(func(string, wf.Ctx) wf.Edge[pfA] { return done }, done)
 		typed(d)
 		return d
@@ -192,7 +211,10 @@ func TestPromptForOutsideMatchingChild(t *testing.T) {
 }
 
 func TestPromptForNilSelector(t *testing.T) {
-	if ps := promptForDef(nil, []string{"a.md"}).Lint(); !hasRule(ps, wf.RuleBuild) {
+	d := promptForDef(func(assets wf.AssetSet) (func(pfItem) wf.AssetFile, []wf.AssetFile) {
+		return nil, []wf.AssetFile{assets.File("a.md")}
+	})
+	if ps := d.Lint(); !hasRule(ps, wf.RuleBuild) {
 		t.Errorf("nil selector: %v", ps)
 	}
 }

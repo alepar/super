@@ -2,8 +2,6 @@ package wftest_test
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -19,19 +17,16 @@ type hsOut struct {
 type hsDone struct{}
 
 func TestSimWithHeadlessSingleShotPrompt(t *testing.T) {
-	assets := t.TempDir()
-	tmpl := "# Role\n\nReview the diff.\n\n{{@contract form=types}}\n\n{{diff}}\nCheck lane {{lane}}.\n"
-	if err := os.WriteFile(filepath.Join(assets, "review.tmpl.md"), []byte(tmpl), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	const tmpl = "# Role\n\nReview the diff.\n\n{{@contract form=types}}\n\n{{diff}}\nCheck lane {{lane}}.\n"
 
 	d := wf.New("headless-sim").Version(1)
+	assets := wftest.MemAssets(d, map[string]string{"review.tmpl.md": tmpl})
 	review := wf.NewAgent[hsAsk, hsOut](d)
 	native := wf.NewAgent[hsNative, hsOut](d)
 	done := wf.NewTerminal[hsDone](d, wf.Success)
 
 	toNative := review.To(native, "reviewed")
-	review.Spec(wf.PromptTemplate("{assets}/review.tmpl.md",
+	review.Spec(wf.PromptTemplate(assets.File("review.tmpl.md"),
 		wf.Untrusted("diff", wf.Bound("diff", "diff --git a/x b/x")),
 		wf.Label("lane", wf.Bound("lane", "correctness")),
 	), wf.Retry[hsAsk](wf.Const(1), toNative))
@@ -41,7 +36,6 @@ func TestSimWithHeadlessSingleShotPrompt(t *testing.T) {
 	toDone := native.To(done, "finished")
 	native.Spec(wf.PromptText("Summarize the review."), wf.Retry[hsNative](wf.Const(1), toDone))
 	native.Route(func(hsOut, wf.Ctx) wf.Edge[hsNative] { return toDone }, toDone)
-	d.Assets(assets)
 
 	hl := wftest.NewFakeHeadless()
 	tr := wftest.New(d,

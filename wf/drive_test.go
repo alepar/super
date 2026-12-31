@@ -14,6 +14,7 @@ import (
 
 	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 // drive coordinates a run as a program, from a terminal with no harness of
@@ -421,42 +422,39 @@ func (p *dwWaveProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.Dri
 
 func dwForkWaveDef(t *testing.T, name, family string, lanes ...string) *wf.Def {
 	t.Helper()
-	assets := t.TempDir()
-	if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout.\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}Delta {{item}}{{else}}Full {{item}}{{/if}}\n"), 0o600); err != nil {
-		t.Fatal(err)
+	files := map[string]string{
+		"scout.tmpl.md": "Scout.\n",
+		"rev.tmpl.md":   "{{#if FORKED}}Delta {{item}}{{else}}Full {{item}}{{/if}}\n",
 	}
 	cd := wf.New("dw-fork-item")
+	cAssets := wftest.MemAssets(cd, files)
 	rev := wf.NewAgent[dwLane, dwOut](cd)
 	cok := wf.NewTerminal[dwDone](cd, wf.Success)
 	cstop := wf.NewTerminal[dwStop](cd, wf.Stopped)
 	cd.OnFailure(wf.Blocked, cstop)
 	cd.OnFailure(wf.Unavailable, cstop)
 	rev.Spec(
-		wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked(), wf.Label("item", wf.ChildInput())),
+		wf.PromptTemplate(cAssets.File("rev.tmpl.md"), wf.Forked(), wf.Label("item", wf.ChildInput())),
 		wf.Retry[dwLane](wf.Const(1), rev.To(cstop, "x")),
 	)
 	rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed(family)))
 	rev.Then(rev.To(cok, "ok"))
 	wf.Yield(cok, func(wf.Ctx) dwOut { return dwOut{Summary: "ok"} })
 	wf.Yield(cstop, func(wf.Ctx) dwOut { return dwOut{} })
-	cd.Assets(assets)
 
 	def := wf.New(name)
+	assets := wftest.MemAssets(def, files)
 	scout := wf.NewAgent[dwScout, dwOut](def)
 	fan := wf.NewMap[dwMap](def, wf.FromValues(lanes...), func(s string) string { return s }, wf.Typed[string, dwOut](cd))
 	done := wf.NewTerminal[dwDone](def, wf.Success)
 	stop := wf.NewTerminal[dwStop](def, wf.Stopped)
 	def.OnFailure(wf.Blocked, stop)
 	def.OnFailure(wf.Unavailable, stop)
-	scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[dwScout](wf.Const(1), scout.To(stop, "x")))
+	scout.Spec(wf.PromptTemplate(assets.File("scout.tmpl.md")), wf.Retry[dwScout](wf.Const(1), scout.To(stop, "x")))
 	scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed(family)))
 	scout.Then(scout.To(fan, "to-fan"))
 	fan.Dispatch(wf.ForkFrom(scout))
 	fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
-	def.Assets(assets)
 	if ps := def.Lint(); len(ps) != 0 {
 		t.Fatalf("Lint(%s): %v", name, ps)
 	}

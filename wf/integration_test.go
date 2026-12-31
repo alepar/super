@@ -6,12 +6,11 @@ package wf_test
 // the exact line the instruction carries, status at the terminal.
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -28,12 +27,16 @@ type (
 
 func itChild() wf.Child[itLane, itRes] {
 	d := wf.New("it-lane")
+	assets := wftest.MemAssets(d, map[string]string{
+		"prompts/a.md": "Lane A prompt.",
+		"prompts/b.md": "Lane B prompt.",
+	})
 	pick := wf.NewAgent[itPick, itReply](d)
 	done := wf.NewTerminal[itDone](d, wf.Success)
 	dead := wf.NewTerminal[itDead](d, wf.Stopped)
 	d.OnFailure(wf.Blocked, dead)
-	pick.Spec(wf.PromptFor(func(l itLane) string { return "prompts/" + l.Lane + ".md" },
-		[]string{"prompts/a.md", "prompts/b.md"}, wf.ChildInput()),
+	pick.Spec(wf.PromptFor(func(l itLane) wf.AssetFile { return assets.File("prompts/" + l.Lane + ".md") },
+		[]wf.AssetFile{assets.File("prompts/a.md"), assets.File("prompts/b.md")}, wf.ChildInput()),
 		wf.Retry[itPick](wf.Const(1), pick.To(dead, "lane dead")))
 	pick.Dispatch(wf.ModelTier(wf.TierStandard), wf.Effort("low"), wf.AgentType("reviewer"))
 	ok := pick.To(done, "answered")
@@ -58,11 +61,6 @@ func itDef() *wf.Def {
 
 func TestHintsAndPromptForThroughBuiltCLI(t *testing.T) {
 	e := newCLIEnv(t)
-	for name, text := range map[string]string{"a": "Lane A prompt.", "b": "Lane B prompt."} {
-		if err := os.WriteFile(filepath.Join(e.ws, "prompts", name+".md"), []byte(text), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 	dir := t.TempDir()
 	code, out, er := e.proc(dir, nil, "run", "hinted-cli", "--state-dir", e.state, "--workspace", e.ws, "--run-id", "hinted-cli-1")
 	if code != 0 {

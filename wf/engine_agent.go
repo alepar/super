@@ -408,12 +408,13 @@ func (o agentOps[S, O]) renderPrompt(c *cycle, in *instance, n *node, submit pro
 	return full, delivered, inputs, nil
 }
 
-// promptText resolves the prompt template text: inline text, a file, or the
-// PromptFor candidate the selector picks for the instance's input. ok is false
-// when a failure was journaled instead.
+// promptText resolves the prompt template text: inline text, a sealed
+// AssetFile, or the PromptFor candidate the selector picks for the instance's
+// input. ok is false when a failure was journaled instead.
 func (o agentOps[S, O]) promptText(c *cycle, in *instance, n *node) (string, bool, error) {
 	p := o.a.k.prompt
 	ref := p.path
+	var af *AssetFile
 	switch {
 	case p.item != nil:
 		if p.sel == nil {
@@ -440,6 +441,14 @@ func (o agentOps[S, O]) promptText(c *cycle, in *instance, n *node) (string, boo
 				Returned: ref, Candidates: p.candidates, RefusedData: rd,
 			})
 		}
+		for i := range p.assetCands {
+			if p.assetCands[i].promptRef() == ref {
+				af = &p.assetCands[i]
+				break
+			}
+		}
+	case p.asset != nil:
+		af = p.asset
 	case ref == "":
 		return p.text, true, nil
 	}
@@ -450,6 +459,9 @@ func (o agentOps[S, O]) promptText(c *cycle, in *instance, n *node) (string, boo
 	params := map[string]string{}
 	for _, m := range promptPlaceholder.FindAllString(ref, -1) {
 		name := m[1 : len(m)-1]
+		if af != nil && name == "assets" {
+			continue // sealed asset handles read directly from the asset loader in memory
+		}
 		v, ok := c.scope(in).lookup(name)
 		if !ok && name == recordsName {
 			return "", false, c.failErr(in, n, c.scope(in).unresolved(m, "prompt reference "+ref))
@@ -458,19 +470,28 @@ func (o agentOps[S, O]) promptText(c *cycle, in *instance, n *node) (string, boo
 			params[name] = v
 		}
 	}
-	// In a fork, a prompt file bound to a source path is never read: the
-	// agent would be briefed from the source run's file.
-	if path, err := pr.Path(params, c.workdir(in)); err == nil {
-		if err := c.checkForkFile(path, "prompt file"); err != nil {
-			return "", false, c.failErr(in, n, err)
+	var text string
+	if af != nil {
+		if overrideDir := c.effectiveOverrideAssetsFor(in); overrideDir != "" {
+			if boundRel, berr := bindPlaceholders(af.rel, params); berr == nil {
+				if err := c.checkForkFile(filepath.Join(overrideDir, boundRel), "prompt file"); err != nil {
+					return "", false, c.failErr(in, n, err)
+				}
+			}
 		}
-	}
-	text, err := pr.Resolve(params, c.workdir(in))
-	if errors.Is(err, ErrPromptNotFound) && c.e.replaySource != nil {
-		// A replay applies no effect, so a file an earlier effect wrote is
-		// taken from the source run.
-		if path, perr := pr.Path(params, c.workdir(in)); perr == nil && c.e.replaySource(path) {
-			text, err = pr.Resolve(params, c.workdir(in))
+		text, err = resolveAssetFile(c.instanceAssetLoader(in), af.rel, af.pointer, params)
+	} else {
+		// Legacy fallback for unsealed internal prompt refs.
+		if path, err := pr.Path(params, c.workdir(in)); err == nil {
+			if err := c.checkForkFile(path, "prompt file"); err != nil {
+				return "", false, c.failErr(in, n, err)
+			}
+		}
+		text, err = pr.Resolve(params, c.workdir(in))
+		if errors.Is(err, ErrPromptNotFound) && c.e.replaySource != nil {
+			if path, perr := pr.Path(params, c.workdir(in)); perr == nil && c.e.replaySource(path) {
+				text, err = pr.Resolve(params, c.workdir(in))
+			}
 		}
 	}
 	switch {

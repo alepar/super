@@ -723,7 +723,7 @@ func (e *Engine) forkSnapshot(run RunID, seq int64, out string, mark func(*Rewou
 		// The run's hash as of the checkpoint (after any migration or
 		// adoption in the prefix), against the hash this build would adopt
 		// the fork onto, with the asset roots an adoption selects.
-		report.RunHash, report.BuildHash = st.hash, definitionHashAssets(def, assetRoots(def, e.opts.Assets))
+		report.RunHash, report.BuildHash = st.hash, hashStructural(def)
 	}
 	from := PathRoots{Workspace: st.started.Workspace, State: e.opts.StateRoot}
 	to := PathRoots{Workspace: report.Workspace, State: report.StateDir}

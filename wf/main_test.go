@@ -1050,6 +1050,7 @@ usage: workflow <subcommand> [args]
   outputs  --state-dir dir --assets dir --workspace dir --run-id id --since-seq N --since-rewind --json print accepted state outputs, accepted-submission artifacts, and settled child yields ordered by journal seq (--since-seq N or --since-rewind scopes to records after that point; --json: the OutputsReport as JSON)
   mcp-report --state-dir dir --assets dir --workspace dir --run-id id --mcp-gateway-receipts-dir dir --json print two-state MCP gateway delivery telemetry for <run> (--json: the MCPTelemetryReport as JSON)
   dead-ends --variant name=JSON --json list every route of <definition> into a stopped or stalled terminal: its trigger and whether one answer takes it (--variant: per options value)
+  assets   extract --def name --out dir --force extract embedded workflow assets to disk for local iteration with --assets <dir>
   check     check <definition> without a model: lint, calibration and simulation
   models   --json list the model tiers, agent labels, and --model-map routing keys <definition> uses (--json: DefModels)
   profiles --profile-file file --workspace dir --show name --workflow def --json list or show effective run profiles (--json: ProfileCatalog or effective profile)

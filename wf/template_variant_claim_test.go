@@ -11,6 +11,7 @@ import (
 	ha "github.com/alepar/super/harness"
 	"github.com/alepar/super/prompttmpl"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 const claimVariantTemplate = `{{#match @model}}
@@ -38,15 +39,19 @@ Template class is default.
 
 func claimVariantDef(t *testing.T, paged bool, opts ...wf.DispatchOption) *wf.Def {
 	t.Helper()
-	assets := t.TempDir()
 	source := claimVariantTemplate
 	if paged {
 		source = strings.Repeat("Read this fixture row.\n\n", 200) + source
 	}
-	writeFile(t, assets, "variant.tmpl.md", source)
-	d, a := simple("claim-variant", wf.PromptTemplate("{assets}/variant.tmpl.md"))
+	d := wf.New("claim-variant")
+	assets := wftest.MemAssets(d, map[string]string{"variant.tmpl.md": source})
+	a := wf.NewAgent[eA, eOut](d)
+	done, bad := twoTerminals(d)
+	a.Spec(wf.PromptTemplate(assets.File("variant.tmpl.md")), wf.Retry[eA](wf.Const(2), a.To(bad, "gave up")))
+	next := a.To(done, "done")
+	a.Route(func(eOut, wf.Ctx) wf.Edge[eA] { return next }, next)
 	a.Dispatch(wf.ModelTier(wf.TierStrong)).Dispatch(opts...)
-	return d.Assets(assets)
+	return d
 }
 
 func claimVariantOffer(t *testing.T, e *wf.Engine, run wf.RunID, co wf.Coordinator, model string) wf.Instruction {

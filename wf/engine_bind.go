@@ -111,35 +111,104 @@ func (s scope) chain() []*instance {
 	return out
 }
 
-func (s scope) lookup(name string) (string, bool) {
-	if name == "skillsRoot" && s.c.e != nil && s.c.e.opts.Assets != "" {
-		return effectiveAssets(s.in.def, s.c.e.opts.Assets), true
+// effectiveOverrideAssets returns the active external --assets override
+// directory for this cycle (explicit CLI --assets wins, else the run's
+// recorded external override when AssetSource is AssetSourceExternal), or ""
+// when serving compile-time embedded assets.
+func (c *cycle) effectiveOverrideAssets() string {
+	if c == nil {
+		return ""
 	}
+	if c.e != nil && c.e.opts.Assets != "" {
+		return c.e.opts.Assets
+	}
+	if c.st != nil && c.st.started != nil && c.st.started.AssetSource == AssetSourceExternal && c.st.started.Assets != "" {
+		return c.st.started.Assets
+	}
+	return ""
+}
+
+// instanceAssetDef returns the nearest definition in in's instance chain that
+// owns an assetBundle.
+func (c *cycle) instanceAssetDef(in *instance) *Def {
+	if c == nil {
+		return nil
+	}
+	for _, cur := range c.scope(in).chain() {
+		if cur.def != nil && cur.def.assetBundle != nil {
+			return cur.def
+		}
+	}
+	if in != nil {
+		return in.def
+	}
+	return nil
+}
+
+// effectiveOverrideAssetsFor returns the active external --assets directory
+// for instance in's resolved asset bundle, applying the deterministic bundle
+// layout so multi-bundle definitions isolate each bundle cleanly.
+func (c *cycle) effectiveOverrideAssetsFor(in *instance) string {
+	dir := c.effectiveOverrideAssets()
+	if dir == "" {
+		return ""
+	}
+	owner := c.instanceAssetDef(in)
+	var b *assetBundle
+	if owner != nil {
+		b = owner.assetBundle
+	}
+	var root *Def
+	if c.st != nil {
+		root = c.st.def
+	}
+	return overrideDirForBundle(root, b, dir)
+}
+
+// instanceAssetLoader returns the assetLoader for in: a confined disk loader
+// when external --assets is active, else the nearest embedded assetBundle.
+func (c *cycle) instanceAssetLoader(in *instance) assetLoader {
+	if dir := c.effectiveOverrideAssetsFor(in); dir != "" {
+		return diskOverrideLoader{dir: effectiveAssetsDir(dir)}
+	}
+	owner := c.instanceAssetDef(in)
+	if owner == nil || owner.assetBundle == nil {
+		return nil
+	}
+	loader, _ := effectiveAssetLoader(owner.assetBundle, "")
+	return loader
+}
+
+func (s scope) lookup(name string) (string, bool) {
 	if name == "assets" {
-		if s.c.e != nil && s.c.e.opts.Assets != "" {
-			abs, err := filepath.Abs(s.c.e.opts.Assets)
+		if dir := s.c.effectiveOverrideAssetsFor(s.in); dir != "" {
+			abs, err := filepath.Abs(dir)
 			return abs, err == nil
 		}
-		if s.c.st.started != nil {
-			chain := s.chain()
-			names := make([]string, len(chain))
-			for i, in := range chain {
-				names[len(chain)-1-i] = in.def.name
-			}
-			if root := s.c.st.started.AssetRoots[strings.Join(names, "/")]; root != "" {
-				return root, true
-			}
-			if len(s.c.st.started.AssetRoots) == 0 && s.c.st.started.Assets != "" {
-				return s.c.st.started.Assets, true
+		owner := s.c.instanceAssetDef(s.in)
+		if owner == nil || owner.assetBundle == nil {
+			return "", false
+		}
+		if s.c != nil && s.c.materializedAssets != nil {
+			if dir, ok := s.c.materializedAssets[owner.assetBundle]; ok {
+				return dir, true
 			}
 		}
-		for _, in := range s.chain() {
-			if in.def != nil && in.def.assets != "" {
-				abs, err := filepath.Abs(in.def.assets)
-				return abs, err == nil
-			}
+		loader, _ := effectiveAssetLoader(owner.assetBundle, "")
+		if loader == nil {
+			return "", false
 		}
-		return "", false
+		dir, err := materializeEmbeddedAssets(s.c.resultDir(), inspectStructure(owner), loader)
+		if err != nil {
+			return "", false
+		}
+		if s.c != nil {
+			if s.c.materializedAssets == nil {
+				s.c.materializedAssets = map[*assetBundle]string{}
+			}
+			s.c.materializedAssets[owner.assetBundle] = dir
+		}
+		return dir, true
 	}
 	if an, ok := strings.CutPrefix(name, artifactToken); ok && s.in != nil {
 		// {artifact.<name>} (ArtifactPath) is the engine's, never a param's or
@@ -249,6 +318,21 @@ func (c *cycle) recordsDir() (string, error) {
 // where, carrying the cause when a builtin knows why it failed to bind.
 func (s scope) unresolved(m, where string) error {
 	name := strings.Trim(m, "{} ")
+	if name == "assets" {
+		if s.c.effectiveOverrideAssets() == "" {
+			owner := s.c.instanceAssetDef(s.in)
+			if owner != nil && owner.assetBundle != nil {
+				if s.c.resultDir() == "" {
+					return fmt.Errorf("%w: %s in %s: {assets} materialization needs the engine's RunDir option, which is unset", ErrUnresolved, m, where)
+				}
+				if loader, _ := effectiveAssetLoader(owner.assetBundle, ""); loader != nil {
+					if _, err := materializeEmbeddedAssets(s.c.resultDir(), inspectStructure(owner), loader); err != nil {
+						return fmt.Errorf("%s in %s: %w", m, where, err)
+					}
+				}
+			}
+		}
+	}
 	if name == scratchName && s.in != nil {
 		if s.c.resultDir() == "" {
 			return fmt.Errorf("%w: %s in %s: {scratch} needs the engine's RunDir option, which is unset", ErrUnresolved, m, where)
@@ -512,7 +596,7 @@ func (s scope) bindValueMode(v any, preserve, literal, legacyTemplates bool) (an
 			if _, typed := s.c.st.started.ParamPaths[name]; param && typed {
 				return map[string]any{pathParamMarker: name}, nil
 			}
-			if !param && name != "assets" && name != "skillsRoot" && !strings.HasPrefix(name, artifactToken) {
+			if !param && name != "assets" && !strings.HasPrefix(name, artifactToken) {
 				if raw, ok := s.lookupDocument(name); ok {
 					if _, marked, err := markedRunPath(raw); marked || err != nil {
 						return raw, err

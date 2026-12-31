@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -23,7 +24,7 @@ func cnChild(name, prompt string) wf.Child[chItem, chRes] {
 	ask := wf.NewAgent[cnAsk, chOut](d)
 	done := wf.NewTerminal[cnDone](d, wf.Success)
 	d.OnFailure(wf.Blocked, done)
-	ask.Spec(wf.PromptText(prompt), wf.Retry[cnAsk](wf.Const(1), ask.To(done, "gave up")))
+	ask.Spec(wftest.PromptText(prompt), wf.Retry[cnAsk](wf.Const(1), ask.To(done, "gave up")))
 	toDone := ask.To(done, "asked")
 	ask.Route(func(chOut, wf.Ctx) wf.Edge[cnAsk] { return toDone }, toDone)
 	wf.Yield(done, func(wf.Ctx) chRes { return chRes{} })

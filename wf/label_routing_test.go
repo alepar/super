@@ -856,7 +856,6 @@ func TestLabelRoutingValidationAndRefusals(t *testing.T) {
 }
 
 func TestLabelRoutingCrossHarnessDispatchAndTemplates(t *testing.T) {
-	assets := t.TempDir()
 	const tmpl = `UNIT={{ITEM}}
 CLASS={{MODEL_CLASS}}
 {{#match @model}}
@@ -882,13 +881,11 @@ TCLASS=TOP
 TCLASS=OTHER
 {{/match}}
 `
-	if err := os.WriteFile(filepath.Join(assets, "work.tmpl.md"), []byte(tmpl), 0o600); err != nil {
-		t.Fatal(err)
-	}
 
 	buildTwoStep := func(name string) *wf.Def {
 		d := wf.New(name)
-		d.Assets(assets)
+		assets := wftest.MemAssets(d, map[string]string{"work.tmpl.md": tmpl})
+		workTmpl := assets.File("work.tmpl.md")
 		s1 := wf.NewAgent[lrtStepA, lrtOut](d).Labels("design")
 		s2 := wf.NewAgent[lrtStepB, lrtOut](d).Labels("code")
 		done := wf.NewTerminal[lrtDone](d, wf.Success)
@@ -897,14 +894,14 @@ TCLASS=OTHER
 		d.OnFailure(wf.Unavailable, stop)
 
 		s1.Spec(
-			wf.PromptTemplate("{assets}/work.tmpl.md", wf.ModelClass(), wf.Label("ITEM", wf.Bound("ITEM", "design-step"))),
+			wf.PromptTemplate(workTmpl, wf.ModelClass(), wf.Label("ITEM", wf.Bound("ITEM", "design-step"))),
 			wf.Retry[lrtStepA](wf.Const(1), s1.To(stop, "stop")),
 		)
 		s1.Dispatch(wf.ModelTier(wf.TierStrong))
 		s1.Then(s1.To(s2, "to-code"))
 
 		s2.Spec(
-			wf.PromptTemplate("{assets}/work.tmpl.md", wf.ModelClass(), wf.Label("ITEM", wf.Bound("ITEM", "code-step"))),
+			wf.PromptTemplate(workTmpl, wf.ModelClass(), wf.Label("ITEM", wf.Bound("ITEM", "code-step"))),
 			wf.Retry[lrtStepB](wf.Const(1), s2.To(stop, "stop")),
 		)
 		s2.Dispatch(wf.ModelTier(wf.TierStrong))

@@ -2,11 +2,11 @@ package wf_test
 
 import (
 	"fmt"
-	"github.com/alepar/super/wf"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type LoudEnum string
@@ -20,7 +20,7 @@ func TestPromptOutDoesNotSilentlyBindRunParamOrPosition(t *testing.T) {
 			b := wf.NewAgent[rB, string](d)
 			toB := a.To(b, "next")
 			a.Route(func(string, wf.Ctx) wf.Edge[rA] { return toB }, toB)
-			b.Spec(wf.PromptText(text, wf.Out(a)), wf.Retry[rB](wf.Const(1), b.To(end, "fail")))
+			b.Spec(wftest.PromptText(text, wf.Out(a)), wf.Retry[rB](wf.Const(1), b.To(end, "fail")))
 			done := b.To(end, "done")
 			b.Route(func(string, wf.Ctx) wf.Edge[rB] { return done }, done)
 			found := false
@@ -90,21 +90,18 @@ func TestFreeRouteRejectsUnknownEnumOnDecode(t *testing.T) {
 }
 
 func TestOutBindingLintReadsFileAndPromptForCandidates(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "prompts.json")
-	if err := os.WriteFile(path, []byte(`{"body":"review {{topic}}"}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	ref := path + "#/body"
 	for _, dynamic := range []bool{false, true} {
 		t.Run(fmt.Sprint(dynamic), func(t *testing.T) {
 			d, a, end, _ := okDef("file-prompt")
+			assets := wftest.MemAssets(d, map[string]string{"prompts.json": `{"body":"review {{topic}}"}`})
+			ref := assets.File("prompts.json").JSONPointer("/body")
 			d.Param("topic")
 			b := wf.NewAgent[rB, string](d)
 			edge := a.To(b, "next")
 			a.Route(func(string, wf.Ctx) wf.Edge[rA] { return edge }, edge)
 			prompt := wf.PromptFile(ref, wf.Out(a))
 			if dynamic {
-				prompt = wf.PromptFor(func(rItem) string { return ref }, []string{ref}, wf.Out(a))
+				prompt = wf.PromptFor(func(rItem) wf.AssetFile { return ref }, []wf.AssetFile{ref}, wf.Out(a))
 				wf.Typed[rItem, rRes](d)
 				wf.Yield(end, func(wf.Ctx) rRes { return rRes{} })
 			}

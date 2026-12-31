@@ -200,9 +200,12 @@ func TestAgentUnavailableApplicabilityRequiresPureInlinePrompt(t *testing.T) {
 			case "bound-path":
 				prompt = wf.PromptText("work", wf.Bound("input", "{records}/file"))
 			case "prompt-file":
-				prompt = wf.PromptFile("work.md")
+				assets := MemAssets(d, map[string]string{"work.md": "work"})
+				prompt = wf.PromptFile(assets.File("work.md"))
 			case "dynamic-prompt":
-				prompt = wf.PromptFor(func(int) string { return "work.md" }, []string{"work.md"})
+				assets := MemAssets(d, map[string]string{"work.md": "work"})
+				work := assets.File("work.md")
+				prompt = wf.PromptFor(func(int) wf.AssetFile { return work }, []wf.AssetFile{work})
 			case "done-when":
 				wf.DoneWhen(a, obs, "true")
 			}

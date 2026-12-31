@@ -279,10 +279,7 @@ func (e *Engine) turnCycle(run RunID, recs []JournalRecord) (*cycle, error) {
 }
 
 func (c *cycle) checkTurnDefinition() error {
-	want, err := definitionHashAssetsChecked(c.st.def, c.selectedAssetRoots(c.st.def))
-	if err != nil {
-		return err
-	}
+	want := hashStructural(c.st.def)
 	if c.st.hash != want {
 		return fmt.Errorf("%w: turn query requires the run's pinned definition", ErrDefChanged)
 	}

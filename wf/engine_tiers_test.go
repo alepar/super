@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type tierA struct{}
@@ -17,7 +18,7 @@ func tierDef(prompt string, hints ...wf.DispatchOption) *wf.Def {
 	end := wf.NewTerminal[dpEnd](d, wf.Success)
 	d.OnFailure(wf.Blocked, end)
 	done := a.To(end, "done")
-	a.Spec(wf.PromptText(prompt), wf.Retry(wf.Const(1), done))
+	a.Spec(wftest.PromptText(prompt), wf.Retry(wf.Const(1), done))
 	a.Route(func(string, wf.Ctx) wf.Edge[tierA] { return done }, done)
 	a.Dispatch(hints...)
 	return d

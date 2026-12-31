@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 func TestMovedRunUsesSuppliedWorkspaceAndStateRoots(t *testing.T) {
@@ -111,12 +112,13 @@ func TestCLIMovedRunUsesExplicitRootsAndRememberedAssets(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, assets, "prompt.md", "work in {{workspace}}")
-	d := wf.New("move-cli").Assets(filepath.Join(base, "missing"))
+	d := wf.New("move-cli")
+	emb := wftest.MemAssets(d, map[string]string{"prompt.md": "embedded fallback"})
 	a := wf.NewAgent[pfA, string](d)
 	end := wf.NewTerminal[pfEnd](d, wf.Success)
 	edge := a.To(end, "done")
 	d.OnFailure(wf.Blocked, end)
-	a.Spec(wf.PromptFile("{assets}/prompt.md"), wf.Retry(wf.Const(1), edge))
+	a.Spec(wf.PromptFile(emb.File("prompt.md")), wf.Retry(wf.Const(1), edge))
 	a.Then(edge)
 	cfg := wf.MainConfig{Binary: "move-cli", Defs: []wf.Registration{{Def: d}}}
 	call := func(root string, args ...string) string {
@@ -136,7 +138,7 @@ func TestCLIMovedRunUsesExplicitRootsAndRememberedAssets(t *testing.T) {
 	}
 	call(newRoot, "wf", "status", "--json")
 	prompt := call(newRoot, "wf", "prompt", "pfA#1", "--json")
-	if strings.Contains(prompt, oldRoot) || !strings.Contains(prompt, filepath.Join(newRoot, "workspace")) {
+	if strings.Contains(prompt, oldRoot) || !strings.Contains(prompt, "work in "+filepath.Join(newRoot, "workspace")) {
 		t.Fatalf("wrong relocated prompt: %s", prompt)
 	}
 	call(newRoot, "wf", "failed", "pfA#1", "--reason", "test stopped")

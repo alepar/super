@@ -212,12 +212,7 @@ func RunIsolated[Out any](ctx context.Context, cfg IsolatedRunConfig) (IsolatedR
 		params = map[string]string{}
 	}
 	if cfg.Registration != nil {
-		deriveAssets := effectiveAssets(def, "")
-		if repoAssets := resolveWorkspaceAssets(def, absWS); repoAssets != "" {
-			deriveAssets = repoAssets
-		}
 		rc := RunContext{
-			Assets:    deriveAssets,
 			Params:    params,
 			Workspace: absWS,
 			Now:       time.Now().UTC(),

@@ -172,7 +172,6 @@ call	wf/adopt_bindings.go	scope.adoptionBuiltinOrParam	strings.HasPrefix	1	F14 d
 call	wf/adopt_bindings.go	typeProducesBinding	strings.Split	1	F14 dotted lookup
 call	wf/artifact_alloc.go	cycle.artifactDir	strings.TrimPrefix	1	seed, unclassified
 call	wf/assets.go	-	regexp.MustCompile	1	F5/F14 asset references
-call	wf/assets.go	Def.lintServedAssetRoots	strings.Join	1	F5/F14 asset references
 call	wf/assets.go	assetRefs	strings.Cut	2	F5/F14 asset references
 call	wf/assets.go	assetRefs	strings.HasPrefix	2	F5/F14 asset references
 call	wf/assets.go	assetRefs	strings.TrimPrefix	1	F5/F14 asset references
@@ -222,7 +221,6 @@ call	wf/engine_bind.go	promptText.closeWidened	strings.IndexByte	2	F14 template 
 call	wf/engine_bind.go	scope.bindArgv	strings.HasPrefix	1	F14 template placeholders, dotted lookup
 call	wf/engine_bind.go	scope.bindValueMode	strings.HasPrefix	1	F14 template placeholders, dotted lookup
 call	wf/engine_bind.go	scope.lookup	strings.CutPrefix	1	F14 template placeholders, dotted lookup
-call	wf/engine_bind.go	scope.lookup	strings.Join	1	F14 template placeholders, dotted lookup
 call	wf/engine_bind.go	substitute	strings.LastIndexAny	1	F14 template placeholders, dotted lookup
 call	wf/engine_bind.go	walkDoc	strings.Split	1	F14 template placeholders, dotted lookup
 call	wf/engine_cause.go	cycle.countsLine	strings.Cut	1	display

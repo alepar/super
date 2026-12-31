@@ -311,12 +311,15 @@ func crRouteOffDef() *wf.Def {
 // crPromptOffDef resolves its prompt to a path outside its declared ones.
 func crPromptOffDef() *wf.Def {
 	d := wf.New("cr-poff")
+	assets := wftest.MemAssets(d, nil)
 	wf.Typed[crOffItem, crOffRes](d)
 	a := wf.NewAgent[crOffA, crOut](d)
 	done := wf.NewTerminal[crOffDone](d, wf.Success)
 	bad := wf.NewTerminal[crOffBad](d, wf.Stopped)
-	a.Spec(wf.PromptFor(func(crOffItem) string { return "prompts/nope.md" }, []string{"prompts/a.md", "prompts/b.md"}),
-		wf.Retry[crOffA](wf.Const(2), a.To(bad, "x")))
+	a.Spec(wf.PromptFor(
+		func(crOffItem) wf.AssetFile { return assets.File("prompts/nope.md") },
+		[]wf.AssetFile{assets.File("prompts/a.md"), assets.File("prompts/b.md")},
+	), wf.Retry[crOffA](wf.Const(2), a.To(bad, "x")))
 	next := a.To(done, "done")
 	a.Route(func(crOut, wf.Ctx) wf.Edge[crOffA] { return next }, next)
 	return d

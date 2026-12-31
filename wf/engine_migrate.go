@@ -3,111 +3,67 @@ package wf
 import (
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 )
 
-type assetRootMismatchError struct {
-	recorded  string
-	requested string
-}
-
-func (e *assetRootMismatchError) Error() string {
-	return fmt.Sprintf("%s: changing the asset root from %q to %q requires resume --adopt --assets <root>", ErrDefChanged, e.recorded, e.requested)
-}
-
-func (e *assetRootMismatchError) Unwrap() error { return ErrDefChanged }
-
 // migrate reconciles the run's current definition hash (the last migrated
 // ToHash, else the one run_started journaled) with def. A difference is covered
 // by a declared Migration with the matching FromHash and ToHash, journaled once
 // as migrated under the run's lock; with none it is ErrDefChanged naming both
-// hashes. The hash does not cover Migrations, so adding one never changes it.
+// hashes. The hash is structural (excluding raw asset bytes) and does not cover
+// Migrations, so adding a Migration or editing prompt prose never changes it.
 func (c *cycle) migrate(def *Def) error {
 	if c.e.opts.Adopt {
 		return c.migrateAdopting(def)
 	}
-	if c.e.opts.Assets != "" && (c.st.started.Assets == "" || !sameRealPath(c.e.opts.Assets, c.st.started.Assets)) {
-		recorded := c.st.started.Assets
-		if recorded == "" {
-			recorded = c.st.started.AssetRoots[def.name]
-		}
-		return &assetRootMismatchError{recorded: recorded, requested: c.e.opts.Assets}
-	}
-	want, err := definitionHashAssetsChecked(def, c.selectedAssetRoots(def))
-	if err != nil {
-		return err
-	}
+	want := hashStructural(def)
 	have := c.st.hash
 	if have == want {
 		return nil
 	}
+	source, override := c.migrationAssetSelection()
 	for _, m := range def.migrations {
 		if m.FromHash == have && m.ToHash == want {
-			return c.appendMigration(def, MigratedData{FromHash: have, ToHash: want, States: m.States, Assets: c.e.opts.Assets, AssetRoots: c.selectedAssetRoots(def)})
+			return c.appendMigration(def, MigratedData{FromHash: have, ToHash: want, States: m.States, AssetSource: source, Assets: override})
 		}
 	}
 	return fmt.Errorf("%w: run %s was started at %s, definition %s is now %s; declare a Migration from %s to %s, or resume with --adopt if its live states are unchanged", ErrDefChanged, c.run, have, def.name, want, have, want)
 }
 
+func (c *cycle) migrationAssetSelection() (AssetSourceKind, string) {
+	if c.e != nil && c.e.opts.Assets != "" {
+		return AssetSourceExternal, effectiveAssetsDir(c.e.opts.Assets)
+	}
+	return AssetSourceEmbedded, ""
+}
+
 // migrateAdopting is migrate for an adoption (resume or next --adopt, and the
-// adoption of a fork): the run goes onto def with def's own assets. They are
-// --assets when given, else the roots def pins; a run that recorded roots
-// adopted onto a definition that pins none is refused until --assets names
-// them. The recorded roots are never kept under a new definition, so its
-// states never run with another definition's prompts.
+// adoption of a fork): the run goes onto def with def's embedded assets (or
+// explicit --assets when given).
 func (c *cycle) migrateAdopting(def *Def) error {
-	if c.e.opts.Assets == "" && c.st.started.Assets == "" {
-		if old := c.st.started.Params["skillsRoot"]; old != "" && def.assets != "" {
-			oldRoot, _ := filepath.Abs(old)
-			newRoot, _ := filepath.Abs(def.assets)
-			if oldRoot != newRoot {
-				return fmt.Errorf("%w: recorded skillsRoot %s differs from binary assets %s; choose --assets <root> explicitly", ErrDefChanged, oldRoot, newRoot)
-			}
-		}
-	}
-	roots := assetRoots(def, c.e.opts.Assets)
-	if roots == nil && c.e.opts.Assets == "" && (len(c.st.started.AssetRoots) > 0 || c.st.started.Assets != "") {
-		return fmt.Errorf("%w: definition %s pins no assets, and run %s recorded its own; adopt with --assets <root> to choose them", ErrDefChanged, def.name, c.run)
-	}
-	want, err := definitionHashAssetsChecked(def, roots)
-	if err != nil {
-		return err
-	}
+	want := hashStructural(def)
 	have := c.st.hash
-	if have == want && reflect.DeepEqual(roots, nilIfEmpty(c.st.started.AssetRoots)) && (c.e.opts.Assets == "" || c.e.opts.Assets == c.st.started.Assets) {
-		return nil
-	}
-	// The selected roots must hold every asset a state reads: an adoption
-	// onto a root missing one is refused before anything is journaled.
-	if problems := assetProblems(def, roots); len(problems) > 0 {
+	source, override := c.migrationAssetSelection()
+	// The selected assets must hold every asset a state reads: an adoption
+	// missing one is refused before anything is journaled.
+	if problems := assetProblems(def, override); len(problems) > 0 {
 		msgs := make([]string, len(problems))
 		for i, p := range problems {
 			msgs[i] = p.Msg
 		}
 		return fmt.Errorf("%w: run %s cannot adopt definition %s's assets: %s", ErrDefChanged, c.run, def.name, strings.Join(msgs, "; "))
 	}
-	// The top-level choice is journaled with the roots, --assets or the
-	// definition's own pin, so the fold moves Assets and the legacy
-	// skillsRoot binding with them.
-	top := c.e.opts.Assets
-	if top == "" {
-		top = roots[def.name]
-	}
-	// A recorded top-level choice is never dropped silently: a definition
-	// that pins no top-level root over a run that recorded one is refused
-	// until --assets names it.
-	if top == "" && (c.st.started.Assets != "" || c.st.started.AssetRoots[def.name] != "" || c.st.started.Params["skillsRoot"] != "") {
-		return fmt.Errorf("%w: definition %s pins no top-level assets, and run %s recorded its own; adopt with --assets <root> to choose them", ErrDefChanged, def.name, c.run)
+	if have == want && c.st.started.AssetSource == source && c.st.started.Assets == override {
+		return nil
 	}
 	for _, m := range def.migrations {
 		if m.FromHash == have && m.ToHash == want {
-			return c.appendMigration(def, MigratedData{FromHash: have, ToHash: want, States: m.States, Assets: top, AssetRoots: roots})
+			return c.appendMigration(def, MigratedData{FromHash: have, ToHash: want, States: m.States, AssetSource: source, Assets: override})
 		}
 	}
-	return c.adoptWith(def, have, want, roots, top)
+	return c.adoptWith(def, have, want, source, override)
 }
 
 // adopt carries the run onto def with no declared Migration (E1): every live
@@ -117,12 +73,12 @@ func (c *cycle) migrateAdopting(def *Def) error {
 // refused, listing each state that vanished or changed. A journal from before
 // shapes compares names only.
 func (c *cycle) adopt(def *Def, have, want string) error {
-	return c.adoptWith(def, have, want, c.selectedAssetRoots(def), c.e.opts.Assets)
+	source, override := c.migrationAssetSelection()
+	return c.adoptWith(def, have, want, source, override)
 }
 
-// adoptWith is adopt journaling roots as the run's assets and top as its
-// top-level choice ("" keeps the recorded one).
-func (c *cycle) adoptWith(def *Def, have, want string, roots map[string]string, top string) error {
+// adoptWith is adopt journaling source/override as the run's assets.
+func (c *cycle) adoptWith(def *Def, have, want string, source AssetSourceKind, override string) error {
 	if c.st.ended {
 		return fmt.Errorf("%w: run %s has ended: an ended run is never resumed; rewind it (wf dev rewind --to died) and adopt the fork", ErrRejected, c.run)
 	}
@@ -244,7 +200,7 @@ func (c *cycle) adoptWith(def *Def, have, want string, roots map[string]string, 
 			carried[id] = c.st.qualified(in)
 		}
 	}
-	data := MigratedData{FromHash: have, ToHash: want, Adopted: true, Shape: shape, Carried: carried, Assets: top, AssetRoots: roots, States: renames}
+	data := MigratedData{FromHash: have, ToHash: want, Adopted: true, Shape: shape, Carried: carried, AssetSource: source, Assets: override, States: renames}
 	if err := c.appendMigration(def, data); err != nil {
 		return err
 	}

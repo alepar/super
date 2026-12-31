@@ -29,59 +29,64 @@ func countHashWork(t *testing.T, d *Def) (walks, hashes *atomic.Int64) {
 
 func TestDefinitionHashWalksEachDefOnce(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "rules.md"), []byte("original"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "rules.md"), []byte("original"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	d := New("memo")
+	assets := testAssets(d, map[string]string{"rules.md": "original"})
 	child := New("memo-child")
-	NewCommand[pfAssetCommand](child, "bash", "{assets}/rules.md")
-	d := New("memo").Assets(root)
+	NewCommand[pfAssetCommand](child, "bash", assets.File("rules.md").Ref())
 	a := NewAgent[pfAssetAgent, string](d)
-	a.Spec(PromptText("read [RULES]", Bound("RULES", "{assets}/rules.md")), RetryPolicy[pfAssetAgent]{})
+	a.Spec(PromptText("read [RULES]", Bound("RULES", assets.File("rules.md").Ref())), RetryPolicy[pfAssetAgent]{})
 	d.children = []*Def{child}
 	d.freeze()
 	walks, hashes := countHashWork(t, d)
 
-	first := definitionHashAssets(d, assetRoots(d, ""))
+	first := d.Hash()
 	for range 3 {
-		if got := definitionHashAssets(d, assetRoots(d, "")); got != first {
+		if got := hashStructural(d); got != first {
 			t.Fatalf("memoised hash %s differs from first %s", got, first)
 		}
 		if got := d.Hash(); got != first {
-			t.Fatalf("Hash() %s differs from definition hash %s", got, first)
+			t.Fatalf("Hash() %s differs from first %s", got, first)
 		}
 	}
-	if got := hashView(Inspect(d)); got != first {
-		t.Fatalf("memoised hash %s differs from a fresh Inspect hash %s", first, got)
+	if got := hashView(inspectStructure(d)); got != first {
+		t.Fatalf("memoised hash %s differs from structural view hash %s", first, got)
 	}
 	if walks.Load() != 1 || hashes.Load() != 1 {
 		t.Fatalf("walks %d, hash computations %d; want 1 and 1", walks.Load(), hashes.Load())
 	}
 
-	// Assets are read on every call: a change within the process is seen.
-	if err := os.WriteFile(filepath.Join(root, "rules.md"), []byte("changed"), 0600); err != nil {
+	// Per-state asset digests in stateIDs reuse the frozen structure and hashPlan
+	// while observing override file edits without changing structural Def.Hash().
+	beforeIDs := stateIDs(d, root)
+	if err := os.WriteFile(filepath.Join(root, "rules.md"), []byte("changed"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	changed := definitionHashAssets(d, assetRoots(d, ""))
-	if changed == first {
-		t.Fatal("asset change within the process not seen")
+	if got := d.Hash(); got != first {
+		t.Fatalf("structural hash changed after asset edit: %s != %s", got, first)
 	}
-	if got := hashView(Inspect(d)); got != changed {
-		t.Fatalf("hash after the change %s differs from a fresh Inspect hash %s", changed, got)
+	afterIDs := stateIDs(d, root)
+	if afterIDs["memo/pfAssetAgent"] == beforeIDs["memo/pfAssetAgent"] || afterIDs["memo-child/pfAssetCommand"] == beforeIDs["memo-child/pfAssetCommand"] {
+		t.Fatalf("asset change within the process not seen by stateIDs: before=%v after=%v", beforeIDs, afterIDs)
 	}
-	if walks.Load() != 1 || hashes.Load() != 2 {
-		t.Fatalf("after the change: walks %d, hash computations %d; want 1 and 2", walks.Load(), hashes.Load())
+	if walks.Load() != 1 || hashes.Load() != 1 {
+		t.Fatalf("after asset change: walks %d, hash computations %d; want 1 and 1", walks.Load(), hashes.Load())
 	}
 
-	// Another root for the same definition is hashed against its own bytes.
+	// Another override root with the original bytes produces the same stateIDs
+	// without re-walking or re-hashing the definition structure.
 	other := t.TempDir()
-	if err := os.WriteFile(filepath.Join(other, "rules.md"), []byte("original"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(other, "rules.md"), []byte("original"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := definitionHashAssets(d, assetRoots(d, other)); got != first {
-		t.Fatalf("same bytes under another root hash %s, want %s", got, first)
+	otherIDs := stateIDs(d, other)
+	if otherIDs["memo/pfAssetAgent"] != beforeIDs["memo/pfAssetAgent"] || otherIDs["memo-child/pfAssetCommand"] != beforeIDs["memo-child/pfAssetCommand"] {
+		t.Fatalf("same bytes under another root stateIDs %v, want %v", otherIDs, beforeIDs)
 	}
-	if walks.Load() != 1 || hashes.Load() != 2 {
-		t.Fatalf("other root: walks %d, hash computations %d; want 1 and 2", walks.Load(), hashes.Load())
+	if walks.Load() != 1 || hashes.Load() != 1 {
+		t.Fatalf("other root: walks %d, hash computations %d; want 1 and 1", walks.Load(), hashes.Load())
 	}
 }
 

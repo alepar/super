@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 // keyedAgentDef is one agent keyed on the topic param, then a terminal.
@@ -23,7 +24,7 @@ func keyedAgentDefSaying(name, prompt string, alias ...string) *wf.Def {
 	done := wf.NewTerminal[clDone](d, wf.Success)
 	gaveUp := wf.NewTerminal[clGaveUp](d, wf.Stopped)
 	d.OnFailure(wf.Blocked, gaveUp)
-	a.Spec(wf.PromptText(prompt, topic), wf.Retry[clAsk](wf.Const(2), a.To(gaveUp, "gave up")))
+	a.Spec(wftest.PromptText(prompt, topic), wf.Retry[clAsk](wf.Const(2), a.To(gaveUp, "gave up")))
 	next := a.To(done, "ok")
 	a.Route(func(clAnswer, wf.Ctx) wf.Edge[clAsk] { return next }, next)
 	return d

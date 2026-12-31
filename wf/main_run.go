@@ -298,7 +298,7 @@ var ExitCodes = []ExitCode{
 	{exitUsage, "usage", "bad flags, unknown subcommand, unknown definition, missing required param, malformed --model-map, lint failure, or a host preflight refusal (stderr `refused: <check>: <cause>` then `fix: <remedy>`)"},
 	{exitUnknown, "unknown-run", "no journal for the run id"},
 	{exitRejected, "rejected", "stale or superseded token, an answer outside the Enum, or no such open gate or effect"},
-	{exitRefused, "refused", "output malformed or refused: done spends the attempt (a fresh one is issued while retry remains, else the state takes its failure route); validate records nothing, and the child fixes its output and validates again. No file at the allocated output: the first such done keeps the attempt open, and the child writes the file and runs done again; a second on the same attempt spends it. A child verb (`prompt`, `validate`, `done`, `failed`) passed a mismatched `--assets` also exits 5 with the attempt open; omit `--assets`, since the journal already pins the run's asset roots"},
+	{exitRefused, "refused", "output malformed or refused: done spends the attempt (a fresh one is issued while retry remains, else the state takes its failure route); validate records nothing, and the child fixes its output and validates again. No file at the allocated output: the first such done keeps the attempt open, and the child writes the file and runs done again; a second on the same attempt spends it"},
 	{exitInfra, "infrastructure", "journal or definition-hash error, or a call that became busy after it had already recorded something (it names what, and the command to run next)"},
 	{exitEnded, "ended", "wf next found the run ended (its single ended instruction names the terminal, outcome and cause) or stopped (its single stopped instruction): the loop ends"},
 	{exitCheckFailed, "check-failed", "check found structural lint, calibration, simulation or coverage problems"},
@@ -1842,6 +1842,10 @@ func (c *cli) drive(row Subcommand, args []string) int {
 			return c.failf(exitUsage, "%s: --workspace %s: no such directory", cmd, f.workspace)
 		}
 	}
+	if c.assets != "" {
+		c.assets = effectiveAssetsDir(c.assets)
+		c.warnExternalAssets(c.assets)
+	}
 	if row.act == nil {
 		return c.start(subject, stateDir, &f)
 	}
@@ -2251,6 +2255,15 @@ func (c *cli) withEngine(row Subcommand, stateDir string, do func(Executor) int)
 	if err != nil {
 		return c.failf(exitInfra, "%s: %v", row.Name, err)
 	}
+	if c.run != "" && !childUnitVerbs[row.Name] && !childReadVerbs[row.Name] {
+		if eng, ok := x.(*Engine); ok {
+			if started := eng.peekRunStarted(c.run); started != nil {
+				if why := buildDivergence(started); why != "" {
+					fmt.Fprintf(c.stderr, "warning: binary differs from the build that started run %s (%s)\n", c.run, why)
+				}
+			}
+		}
+	}
 	return do(x)
 }
 
@@ -2399,7 +2412,6 @@ func (c *cli) fromError(cmd string, err error) int {
 	var accepted *alreadyAccepted
 	var failed *alreadyFailed
 	var unbuilt *PromptRefusedError
-	var assetMismatch *assetRootMismatchError
 	var assetRead *AssetReadError
 	switch {
 	case errors.As(err, &assetRead):
@@ -2415,24 +2427,6 @@ func (c *cli) fromError(cmd string, err error) int {
 	case errors.As(err, &failed):
 		fmt.Fprintln(c.stdout, failed.Error())
 		return exitOK
-	case childUnitVerbs[cmd] && errors.As(err, &assetMismatch):
-		if assetMismatch.recorded == "" {
-			fmt.Fprintf(c.stderr, "%s: refused: --assets %q does not match this run (this run has no recorded asset root; omit --assets)\n", cmd, assetMismatch.requested)
-			if cmd == "failed" {
-				fmt.Fprintf(c.stderr, "%s: %s omit --assets and run %s again\n", cmd, attemptStillOpen, cmd)
-			} else {
-				fmt.Fprintf(c.stderr, "%s: %s omit --assets and run %s again; do not run failed\n", cmd, attemptStillOpen, cmd)
-			}
-		} else {
-			fmt.Fprintf(c.stderr, "%s: refused: --assets %q does not match this run's recorded asset root %q (this run already remembers its asset root; omit --assets)\n", cmd, assetMismatch.requested, assetMismatch.recorded)
-			if cmd == "failed" {
-				fmt.Fprintf(c.stderr, "%s: %s omit --assets (or pass --assets %s) and run %s again\n", cmd, attemptStillOpen, sink.Quote(assetMismatch.recorded), cmd)
-			} else {
-				fmt.Fprintf(c.stderr, "%s: %s omit --assets (or pass --assets %s) and run %s again; do not run failed\n", cmd, attemptStillOpen, sink.Quote(assetMismatch.recorded), cmd)
-			}
-		}
-		c.refusalFixable()
-		return exitRefused
 	case errors.Is(err, errResultRunPaths), errors.Is(err, errResultWorkspacePath), errors.Is(err, errResultAmbiguous):
 		fmt.Fprintf(c.stderr, "%s: refused: %s\n", cmd, strings.TrimPrefix(err.Error(), ErrRejected.Error()+": "))
 		fmt.Fprintf(c.stderr, "%s: %s fix the result, then run %s again\n", cmd, attemptStillOpen, cmd)
@@ -2573,7 +2567,7 @@ func (c *cli) engine(stateDir string, opts EngineOptions) (Executor, error) {
 		c.workspace = root
 	}
 	if c.assets != "" {
-		c.assets = effectiveAssets(nil, c.assets)
+		c.assets = effectiveAssetsDir(c.assets)
 	}
 	opts.Assets = c.assets
 	opts.OnAdopt = func(run RunID, data MigratedData) {
@@ -2860,17 +2854,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 		started.self = f.cont
 		cont = started
 	}
-	deriveAssets := effectiveAssets(d, c.assets)
-	var repoAssets string
-	if c.assets == "" && cont == nil {
-		repoAssets = resolveWorkspaceAssets(d, workspace)
-		if repoAssets != "" {
-			deriveAssets = repoAssets
-		}
-	}
-	if cont != nil && c.assets == "" && cont.Assets != "" {
-		deriveAssets = cont.Assets
-	}
+	deriveAssets := effectiveAssetsDir(c.assets)
 	if f.runID == "" && len(d.runKey) == 0 {
 		return c.failf(exitUsage, "run: definition %s has no run key: pass --run-id so the run can be resumed", d.name)
 	}
@@ -3014,42 +2998,7 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 			return c.failf(exitUsage, "run: --continue %s: these params give run key %s, another chain than %s's (%s); nothing was started. Run the resume command status prints for %s unchanged, or drop --continue to start run %s", f.cont, key, f.cont, recorded, f.cont, key)
 		}
 	}
-	// A successor keeps its predecessor's asset selection when the call
-	// names no --assets (an explicit one wins), so the resume command status
-	// prints runs as printed: its per-definition roots for lint,
-	// and its selected root for the params derived from assets, which are
-	// derived again (and the chain found again) when that root is not the
-	// default this call resolved. Engine.Run records the same roots; it
-	// also keeps the snapshots, paged prompts, options and delegations, and
-	// the model map is kept below.
-	var predRoots map[string]string
-	if pred != nil && live == "" && c.assets == "" {
-		if pred.Assets != "" && pred.Assets != deriveAssets {
-			// The params were derived from another tree than the one the
-			// chain recorded: derive them again from the recorded one. A key
-			// that changes with it is refused: this call cannot tell which
-			// chain it meant, and --continue says.
-			deriveAssets = pred.Assets
-			again, err := resolveParams(profParams)
-			if err != nil {
-				return c.failf(exitUsage, "run: definition %s %v", d.name, err)
-			}
-			before, _ := deriveRunID(d, params, "", nil)
-			if after, err := deriveRunID(d, again, "", nil); err == nil && after != before {
-				return c.failf(exitUsage, "run: ended run %s recorded assets %s, which derive run key %s, not %s; nothing was started. Continue it with --continue %s, or pass --assets to start run %s", pred.self, pred.Assets, after, before, pred.self, before)
-			}
-			params = again
-		}
-		deriveAssets = pred.Assets
-		predRoots = (&cycle{e: &Engine{}, st: &runState{started: pred}}).selectedAssetRoots(d)
-	}
-	if live == "" && pred == nil && c.assets == "" && repoAssets != "" {
-		c.assets = repoAssets
-	}
-	roots := assetRoots(d, c.assets)
-	if predRoots != nil {
-		roots = predRoots
-	}
+	overrideAssets := effectiveAssetsDir(c.assets)
 	if live != "" {
 		j := c.budgeted(rootedFileJournal(stateDir, ""))
 		unlock, err := j.Lock(live)
@@ -3092,18 +3041,14 @@ func (c *cli) start(name, stateDir string, f *flags) int {
 				return c.failf(exitUsage, "run: run %s is already running with --model-map %q; its map changes only at a segment boundary: stop it (wf stop), then resume it with --model-map", live, modelMapSpecText(cur.ModelMap, cur.LabelRules))
 			}
 		}
-		roots = (&cycle{e: &Engine{opts: EngineOptions{Assets: c.assets}}, st: st}).selectedAssetRoots(d)
+		if overrideAssets == "" && st.started.AssetSource == AssetSourceExternal && st.started.Assets != "" {
+			overrideAssets = st.started.Assets
+		}
 		if f.budget != "" && budgetFlag.Over(st.budget) != st.budget {
 			return c.failf(exitUsage, "run: run %s is already running with budget %s; its budget changes only when a resume clears a stop: stop it (wf stop), then resume it with --budget", live, st.budget)
 		}
 	}
-	if _, err := definitionHashAssetsChecked(d, roots); err != nil {
-		var assetRead *AssetReadError
-		if errors.As(err, &assetRead) {
-			return c.failf(exitUsage, "run: %v", assetRead)
-		}
-	}
-	if ps := d.lintServedAssetRoots(roots); len(ps) > 0 {
+	if ps := d.lintServedAssets(overrideAssets); len(ps) > 0 {
 		fmt.Fprintf(c.stderr, "lint %s: %d problem(s)\n", d.name, len(ps))
 		for _, p := range ps {
 			fmt.Fprintln(c.stderr, "  "+p.String())
@@ -3951,7 +3896,7 @@ func (c *cli) wfVerb(args []string) int {
 		return exitUsage
 	}
 	if row.act == nil {
-		if row.Name == "coordinator-stop" || row.Name == "install-coordinator-stop" || row.Name == "models" || row.Name == "profiles" {
+		if row.Name == "coordinator-stop" || row.Name == "install-coordinator-stop" || row.Name == "models" || row.Name == "profiles" || row.Name == "assets" {
 			return row.handle(c, row, args[1:])
 		}
 		if args0 == "dev" {

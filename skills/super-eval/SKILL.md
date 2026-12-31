@@ -108,7 +108,11 @@ outputs stay strictly apples-to-apples.
 
    - Pass `--halt-before ""` to clear inherited breakpoints if you want a fork to run to
      completion.
-   - Never mutate an `--assets` directory while an active run references it.
+   - Workflow binaries embed their assets at compile time, so you normally omit `--assets`
+     when comparing two compiled binaries (`<base-bin>` vs `<cand-bin>`). For fast prompt-only
+     iteration without rebuilding, extract with `<base-bin> assets extract --out <cand-assets>`
+     and pass `--assets <cand-assets>` (warning mode). Never mutate an `--assets` directory
+     while an active run references it.
 
 3. **Adopt and drive both forks headless.**
 

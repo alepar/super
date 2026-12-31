@@ -101,7 +101,7 @@ func hardeningSimpleDef(name, prompt string) *Def {
 	a := NewAgent[step, ans](d).Labels("worker")
 	ok := NewTerminal[done](d, Success)
 	st := NewTerminal[stop](d, Stopped)
-	a.Spec(PromptText(prompt), Retry[step](Const(1), a.To(st, "exhausted")))
+	a.Spec(Prompt{text: prompt}, Retry[step](Const(1), a.To(st, "exhausted")))
 	toOK := a.To(ok, "ok")
 	a.Route(func(ans, Ctx) Edge[step] { return toOK }, toOK)
 	a.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed("claude")))

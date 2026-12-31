@@ -12,6 +12,7 @@ import (
 
 	ha "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 const feedComplete = "Your task text is complete."
@@ -75,7 +76,7 @@ func packetOf(t *testing.T, h *harness, run wf.RunID) *wf.PromptPacket {
 // the engine holds the cursor, the feed ends on a page that says so, and a
 // request after the end serves that page again.
 func TestPagedDeliveryEnvelope(t *testing.T) {
-	d, _ := simple("paged", wf.PromptText("First constraint.\n"+strings.Repeat("界é long instruction. ", 1400)+"\nLast constraint."))
+	d, _ := simple("paged", wftest.PromptText("First constraint.\n"+strings.Repeat("界é long instruction. ", 1400)+"\nLast constraint."))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true})
 	run, ins := handOneUnit(t, h, d)
 	if err := h.e.Started(run, ins.Name, claim("child")); err != nil {
@@ -170,7 +171,7 @@ func TestPagedFeedFramingDoesNotGrowWithInputs(t *testing.T) {
 // from there. An engine reopened in the middle of a feed serves the next
 // page, from the same packet.
 func TestPagedFeedRereadAndResume(t *testing.T) {
-	d, _ := simple("paged-reread", wf.PromptText(strings.Repeat("constraint ", 1200)))
+	d, _ := simple("paged-reread", wftest.PromptText(strings.Repeat("constraint ", 1200)))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true})
 	run, ins := handOneUnit(t, h, d)
 	if err := h.e.Started(run, ins.Name, claim("child")); err != nil {
@@ -225,7 +226,7 @@ func TestPagedFeedStartsAgainForAReofferedUnit(t *testing.T) {
 	a := wf.NewAgent[lsAsk, clAnswer](d)
 	done := wf.NewTerminal[lsDone](d, wf.Success)
 	gaveUp := wf.NewTerminal[lsGaveUp](d, wf.Stopped)
-	a.Spec(wf.PromptText(strings.Repeat("constraint ", 1200)), wf.Retry[lsAsk](wf.Const(2), a.To(gaveUp, "gave up")))
+	a.Spec(wftest.PromptText(strings.Repeat("constraint ", 1200)), wf.Retry[lsAsk](wf.Const(2), a.To(gaveUp, "gave up")))
 	next := a.To(done, "ok")
 	a.Route(func(clAnswer, wf.Ctx) wf.Edge[lsAsk] { return next }, next)
 	opts := lsOpts()
@@ -302,7 +303,7 @@ func TestPagedFeedBindsAClaimOnAPageAlreadyServed(t *testing.T) {
 }
 
 func TestPagedDeliveryNoWholePromptBypass(t *testing.T) {
-	d, _ := simple("paged-whole", wf.PromptText(strings.Repeat("constraint ", 2000)))
+	d, _ := simple("paged-whole", wftest.PromptText(strings.Repeat("constraint ", 2000)))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true})
 	run, ins := handOneUnit(t, h, d)
 	if err := h.e.Started(run, ins.Name, claim("child")); err != nil {
@@ -324,7 +325,7 @@ func cliFeedDef(name string) *wf.Def {
 	done := wf.NewTerminal[clDone](d, wf.Success)
 	gaveUp := wf.NewTerminal[clGaveUp](d, wf.Stopped)
 	d.OnFailure(wf.Blocked, gaveUp)
-	a.Spec(wf.PromptText("Say hello.\n\n"+strings.Repeat("One more constraint to keep in mind. ", 400)), wf.Retry[clAsk](wf.Const(2), a.To(gaveUp, "gave up")))
+	a.Spec(wftest.PromptText("Say hello.\n\n"+strings.Repeat("One more constraint to keep in mind. ", 400)), wf.Retry[clAsk](wf.Const(2), a.To(gaveUp, "gave up")))
 	next := a.To(done, "ok")
 	a.Route(func(clAnswer, wf.Ctx) wf.Edge[clAsk] { return next }, next)
 	return d
@@ -509,7 +510,7 @@ func TestPagedFeedLargeInputGoesToAFile(t *testing.T) {
 // A done is trusted with the feed unfinished: the engine records how far the
 // feed was served and refuses nothing for it. Status shows the coverage.
 func TestPagedDeliveryDoneAcceptedWithPagesUnfetched(t *testing.T) {
-	d, _ := simple("paged-replay", wf.PromptText(strings.Repeat("constraint ", 1200)))
+	d, _ := simple("paged-replay", wftest.PromptText(strings.Repeat("constraint ", 1200)))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true})
 	run, ins := handOneUnit(t, h, d)
 	if err := h.e.Started(run, ins.Name, claim("child")); err != nil {
@@ -546,7 +547,7 @@ func TestPagedDeliveryDoneAcceptedWithPagesUnfetched(t *testing.T) {
 
 // failed needs no page fetched.
 func TestPagedDeliveryFailedWithNoPageFetched(t *testing.T) {
-	d, _ := simple("paged-failed", wf.PromptText(strings.Repeat("constraint ", 1200)))
+	d, _ := simple("paged-failed", wftest.PromptText(strings.Repeat("constraint ", 1200)))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true})
 	run, ins := handOneUnit(t, h, d)
 	if err := h.e.Started(run, ins.Name, claim("child")); err != nil {
@@ -579,7 +580,7 @@ func TestPagedDeliveryStartedMetadata(t *testing.T) {
 }
 
 func TestPagedDeliveryBindsCallerAndCarriesToken(t *testing.T) {
-	d, _ := simple("paged-guard", wf.PromptText(strings.Repeat("instruction ", 1600), wf.Bound("spec", "reference")))
+	d, _ := simple("paged-guard", wftest.PromptText(strings.Repeat("instruction ", 1600), wf.Bound("spec", "reference")))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true})
 	run, ins := handOneUnit(t, h, d)
 	token := claimToken(t, ins)
@@ -634,7 +635,7 @@ func TestPagedPromptShapeExcludesFetchToken(t *testing.T) {
 
 func TestPagedDeliveryCommandsUseRunWorkspace(t *testing.T) {
 	root := t.TempDir()
-	d, _ := simple("paged-workspace", wf.PromptText("Use {{spec}}. "+strings.Repeat("instruction ", 500), wf.Bound("spec", "reference text")))
+	d, _ := simple("paged-workspace", wftest.PromptText("Use {{spec}}. "+strings.Repeat("instruction ", 500), wf.Bound("spec", "reference text")))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true, Workspace: root,
 		VerbLine: func(_ wf.RunID, verb string, _ ...string) string { return "echo " + verb },
 	})

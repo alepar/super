@@ -12,6 +12,7 @@ import (
 
 	ha "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 // preClaimDef is A -> Done, with A's Blocked failures routed to Bad and
@@ -40,7 +41,7 @@ var tinyEnvelope = ha.PromptEnvelope{Bytes: 400, Lines: 12, Columns: 80}
 // the typed overflow as its reason, so the run takes the Blocked route.
 func TestPagedOverflowSettlesBlocked(t *testing.T) {
 	for _, backoff := range [][]time.Duration{nil, {10 * time.Second, 20 * time.Second}} {
-		d := preClaimDef("pre-claim-paged", wf.PromptText("Do the work.\n"+strings.Repeat("Constraint line. ", 40)), backoff...)
+		d := preClaimDef("pre-claim-paged", wftest.PromptText("Do the work.\n"+strings.Repeat("Constraint line. ", 40)), backoff...)
 		h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true})
 		run := h.run(d, nil)
 		e := h.e.(*wf.Engine)
@@ -77,7 +78,7 @@ func TestPagedOverflowSettlesBlocked(t *testing.T) {
 // With no Blocked route an agent state's refusal halts, offered to the
 // coordinator as a recovery: the unit is no longer handed out.
 func TestPagedOverflowWithoutRouteIsOffered(t *testing.T) {
-	d, _ := simple("pre-claim-halt", wf.PromptText("Do the work.\n"+strings.Repeat("Constraint line. ", 40)))
+	d, _ := simple("pre-claim-halt", wftest.PromptText("Do the work.\n"+strings.Repeat("Constraint line. ", 40)))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true})
 	run := h.run(d, nil)
 	e := h.e.(*wf.Engine)
@@ -96,18 +97,16 @@ func TestPagedOverflowWithoutRouteIsOffered(t *testing.T) {
 // The render journals the Blocked failure itself, and the fetch reports it.
 func TestPromptRenderRefusalSettlesBlocked(t *testing.T) {
 	ws := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(ws, "prompts"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ws, "prompts", "a.md"), []byte("Do the work."), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	ref := "prompts/a.md"
 	d := wf.New("pre-claim-render")
+	assets := wftest.MemAssets(d, map[string]string{
+		"prompts/a.md":         "Do the work.",
+		"prompts/elsewhere.md": "Other.",
+	})
+	ref := assets.File("prompts/a.md")
 	wf.Typed[eItem, eRes](d)
 	a := wf.NewAgent[eA, eOut](d)
 	done, bad := twoTerminals(d)
-	a.Spec(wf.PromptFor(func(eItem) string { return ref }, []string{"prompts/a.md"}),
+	a.Spec(wf.PromptFor(func(eItem) wf.AssetFile { return ref }, []wf.AssetFile{assets.File("prompts/a.md")}),
 		wf.Retry[eA](wf.Const(2), a.To(bad, "gave up")).OnClass(wf.Blocked, a.To(bad, "blocked")))
 	next := a.To(done, "done")
 	a.Route(func(eOut, wf.Ctx) wf.Edge[eA] { return next }, next)
@@ -118,7 +117,7 @@ func TestPromptRenderRefusalSettlesBlocked(t *testing.T) {
 	if len(ins) != 1 {
 		t.Fatalf("hand-out = %+v", ins)
 	}
-	ref = "prompts/elsewhere.md"
+	ref = assets.File("prompts/elsewhere.md")
 	_, err := e.PromptFetchAs(run, ins[0].Name, claimToken(t, ins[0]), codexChild("boss", "k"))
 	var settled *wf.PromptRefusedError
 	if !errors.As(err, &settled) {
@@ -178,7 +177,7 @@ func TestTransientBuildErrorLeavesUnitHanded(t *testing.T) {
 // prompt holds a code span longer than a page, a piece that is never cut and
 // cannot go to a file.
 func TestPagedOverflowCLIGuidance(t *testing.T) {
-	d := preClaimDef("pre-claim-cli", wf.PromptText("Do the work on `"+strings.Repeat("unbroken ", 900)+"`."))
+	d := preClaimDef("pre-claim-cli", wftest.PromptText("Do the work on `"+strings.Repeat("unbroken ", 900)+"`."))
 	sd := []string{"--state-dir", t.TempDir()}
 	mustSingle(t, d, append([]string{"run", "--workspace", t.TempDir(), "--paged-prompts", "--run-id", "r1"}, sd...)...)
 	var ins []wf.Instruction

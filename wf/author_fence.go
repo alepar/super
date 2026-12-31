@@ -54,10 +54,8 @@ func (f oversizedFence) message(where string) string {
 // their includes. It is a note, because only a paged run is affected; the
 // run-time refusal is the backstop.
 func ruleAuthorFence(c *lintCtx) []Problem {
-	root := c.d.assets
-	for i := len(c.ancestors) - 1; root == "" && i >= 0; i-- {
-		root = c.ancestors[i].assets
-	}
+	bundle := effectiveAssetBundle(c.d, c.ancestors)
+	loader, _ := effectiveAssetLoader(bundle, "")
 	var out []Problem
 	for _, n := range c.d.nodes {
 		k, ok := n.kind.(*agentKind)
@@ -66,7 +64,7 @@ func ruleAuthorFence(c *lintCtx) []Problem {
 		}
 		path := n.def.name + "/" + n.name
 		if k.prompt.template != nil {
-			out = append(out, templateFenceNotes(n, path, root)...)
+			out = append(out, templateFenceNotes(n, path, loader)...)
 		} else if k.prompt.path == "" && k.prompt.item == nil {
 			for _, f := range oversizedFences(k.prompt.text) {
 				out = append(out, Problem{Rule: RuleAuthorFence, Path: path, Msg: f.message(""), Severity: SeverityNote})
@@ -76,16 +74,21 @@ func ruleAuthorFence(c *lintCtx) []Problem {
 	return out
 }
 
-// templateFenceNotes is the oversized fences of n's template sources under
-// root, as notes. A template that cannot be read reports nothing here: the
-// template check reports that.
-func templateFenceNotes(n *node, path, root string) []Problem {
-	if root == "" {
+// templateFenceNotes is the oversized fences of n's template sources read
+// through loader, as notes. A template that cannot be read reports nothing
+// here: the template check reports that.
+func templateFenceNotes(n *node, path string, loader assetLoader) []Problem {
+	if loader == nil {
 		return nil
 	}
-	assets, closeRoot := openTemplateAssets(root)
-	defer closeRoot()
-	t, _, _, _ := captureTemplate(n, assets)
+	t, _, _, _ := captureTemplate(n, loader)
+	return templateFenceNotesFrom(t, path)
+}
+
+func templateFenceNotesFrom(t *checkedTemplate, path string) []Problem {
+	if t == nil {
+		return nil
+	}
 	var out []Problem
 	for _, file := range slices.Sorted(maps.Keys(t.sources)) {
 		for _, f := range oversizedFences(t.sources[file]) {

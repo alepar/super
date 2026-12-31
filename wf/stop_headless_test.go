@@ -31,7 +31,7 @@ func TestEngineStopTerminatesHeadlessPreservesSettledAndResumesCleanly(t *testin
 		cDone := NewTerminal[childDone](d, Success)
 		Yield(cDone, func(Ctx) ans { return ans{OK: true} })
 		cStop := NewTerminal[childStop](d, Stopped)
-		a.Spec(PromptText("work "+name), Retry[workStep](Const(1), a.To(cStop, "exhausted")))
+		a.Spec(Prompt{text: "work " + name}, Retry[workStep](Const(1), a.To(cStop, "exhausted")))
 		toOK := a.To(cDone, "ok")
 		a.Route(func(ans, Ctx) Edge[workStep] { return toOK }, toOK)
 		if family != "" {

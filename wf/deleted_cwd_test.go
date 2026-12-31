@@ -10,6 +10,7 @@ import (
 
 	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type cleanupItem struct{ ID, Workdir string }
@@ -275,7 +276,7 @@ func TestHarnessSpecificShellWorkdirAdvice(t *testing.T) {
 	dShared := wf.New("workdir-large-shared")
 	aShared := wf.NewAgent[eA, eOut](dShared)
 	doneShared, badShared := twoTerminals(dShared)
-	aShared.Spec(wf.PromptText(largeTask), wf.Retry(wf.Const(2), aShared.To(badShared, "failed")))
+	aShared.Spec(wftest.PromptText(largeTask), wf.Retry(wf.Const(2), aShared.To(badShared, "failed")))
 	aShared.Dispatch(wf.OnFamily(wf.FamilyOther), wf.Writable())
 	okShared := aShared.To(doneShared, "ok")
 	aShared.Route(func(eOut, wf.Ctx) wf.Edge[eA] { return okShared }, okShared)

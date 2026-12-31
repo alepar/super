@@ -908,14 +908,19 @@ func (st *runState) apply(r JournalRecord) error {
 		if st.breakpoint != nil {
 			st.breakpoint.State = renameBreakpoint(st.breakpoint.State, d.States)
 		}
-		if d.AssetRoots != nil {
-			st.started.AssetRoots = d.AssetRoots
+		if d.AssetSource != "" {
+			st.started.AssetSource = d.AssetSource
 		}
-		if d.Assets != "" {
-			st.started.Assets = d.Assets
-		}
-		if d.Assets != "" && st.started.Params["skillsRoot"] != "" {
-			st.started.Params["skillsRoot"] = d.Assets
+		if d.AssetSource == AssetSourceEmbedded {
+			st.started.Assets = ""
+			st.started.AssetRoots = nil
+		} else {
+			if d.AssetRoots != nil {
+				st.started.AssetRoots = d.AssetRoots
+			}
+			if d.Assets != "" {
+				st.started.Assets = d.Assets
+			}
 		}
 		st.hash = d.ToHash
 		// An adoption records the new shape; a declared Migration none, so

@@ -13,31 +13,29 @@ import (
 // Inspect returns a read-only view of d's tree. Render, Mermaid and Hash are
 // functions of it, so everything shown is pinned and nothing is shown that is
 // not in the walk. It never executes a user route, check or predicate closure.
-func Inspect(d *Def) DefView { return inspectDef(d, "", "", map[*Def]bool{}, true) }
+func Inspect(d *Def) DefView { return inspectDef(d, "", nil, map[*Def]bool{}, true) }
 
 // inspectStructure is Inspect without reading any asset: Assets stay nil.
-// Who reads assets (the definition hash, a confined resolver) reads them
-// itself, through its own reader.
+// Who reads assets reads them itself, through its own loader.
 //
 // A definition handed to an engine (frozen: complete, and building onto it
-// is a misuse) is walked once per process. Asset roots are the exception,
-// resolved again on every call, since Def.Assets may still move them. Each
-// caller gets its own DefView and Children slices, so setting a view's
-// fields never reaches another caller; the slices and maps inside a view are
-// shared and read-only. A definition not yet handed to an engine may still
-// be under construction, and is walked afresh every time.
+// is a misuse) is walked once per process. Each caller gets its own DefView
+// and Children slices, so setting a view's fields never reaches another
+// caller; the slices and maps inside a view are shared and read-only. A
+// definition not yet handed to an engine may still be under construction,
+// and is walked afresh every time.
 func inspectStructure(d *Def) DefView {
 	if !d.frozen.Load() {
-		return inspectDef(d, "", "", map[*Def]bool{}, false)
+		return inspectDef(d, "", nil, map[*Def]bool{}, false)
 	}
 	v, ok := structures.Load(d)
 	if !ok {
 		if onStructureWalk != nil {
 			onStructureWalk(d)
 		}
-		v, _ = structures.LoadOrStore(d, inspectDef(d, "", "", map[*Def]bool{}, false))
+		v, _ = structures.LoadOrStore(d, inspectDef(d, "", nil, map[*Def]bool{}, false))
 	}
-	return cloneViewTree(v.(DefView), "")
+	return cloneViewTree(v.(DefView), nil)
 }
 
 var structures sync.Map // *Def to its structural DefView
@@ -46,16 +44,16 @@ var structures sync.Map // *Def to its structural DefView
 var onStructureWalk func(*Def)
 
 // cloneViewTree copies v's Children slices, recursively, and resolves each
-// view's asset root from its definition, inheriting root, as inspectDef does.
-func cloneViewTree(v DefView, root string) DefView {
-	if v.def.assets != "" {
-		root = v.def.assets
+// view's asset bundle from its definition, inheriting bundle, as inspectDef does.
+func cloneViewTree(v DefView, bundle *assetBundle) DefView {
+	if v.def.assetBundle != nil {
+		bundle = v.def.assetBundle
 	}
-	v.assetRoot = root
+	v.assetBundle = bundle
 	if v.Children != nil {
 		v.Children = append([]DefView(nil), v.Children...)
 		for i := range v.Children {
-			v.Children[i] = cloneViewTree(v.Children[i], root)
+			v.Children[i] = cloneViewTree(v.Children[i], bundle)
 		}
 	}
 	return v
@@ -63,8 +61,8 @@ func cloneViewTree(v DefView, root string) DefView {
 
 // DefView is the data-only view of one definition.
 type DefView struct {
-	def       *Def
-	assetRoot string // resolved declaration root, excluded from definition identity
+	def         *Def
+	assetBundle *assetBundle // resolved declaration asset bundle, excluded from definition identity
 
 	Assets             map[string]string `json:",omitempty"`
 	Name               string
@@ -204,7 +202,7 @@ type CasesView struct {
 // PolicyView is one AutonomyPolicy rule.
 type PolicyView struct{ Gate, Answer, When, Park string }
 
-func inspectDef(d *Def, prefix, assetRoot string, onPath map[*Def]bool, withAssets bool) DefView {
+func inspectDef(d *Def, prefix string, bundle *assetBundle, onPath map[*Def]bool, withAssets bool) DefView {
 	onPath[d] = true
 	defer delete(onPath, d)
 	v := DefView{def: d, Name: d.name, Version: d.version, Labels: canonicalLabels(d.labels), Enums: map[string][]string{}}
@@ -256,16 +254,16 @@ func inspectDef(d *Def, prefix, assetRoot string, onPath map[*Def]bool, withAsse
 	} else {
 		v.States = inspectStates(d, prefix+d.name)
 	}
-	if d.assets != "" {
-		assetRoot = d.assets
+	if d.assetBundle != nil {
+		bundle = d.assetBundle
 	}
-	v.assetRoot = assetRoot
+	v.assetBundle = bundle
 	if withAssets {
-		v.Assets, _ = assetContents(assetRoot, v.States)
+		v.Assets, _ = assetContents(bundle, "", v.States)
 	}
 	for _, c := range d.childDefs() {
 		if !onPath[c] {
-			v.Children = append(v.Children, inspectDef(c, prefix+d.name+"/", assetRoot, onPath, withAssets))
+			v.Children = append(v.Children, inspectDef(c, prefix+d.name+"/", bundle, onPath, withAssets))
 		}
 	}
 	return v

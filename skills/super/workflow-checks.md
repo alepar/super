@@ -23,13 +23,24 @@ as the whole command or effect path argument to retain its recorded root.
 Use `shell.Run(...).WithStdin("{body}")` for a command that reads free text or
 JSON from stdin. Exercise the bound path and payload in a script or test.
 
-Declare the root of shipped prompts and scripts with `d.Assets("assets")` and address them
-through `{assets}`. Children inherit the root unless they declare their own. Use
-`--assets` to supply an explicit root at run time and `wftest.WithAssets` for
-simulations. Keep inputs and generated files in their run or workspace paths.
-Prefer `wf.PromptTemplate("{assets}/step.tmpl.md", inputs...)` for non-trivial prompts so
+Embed shipped prompts, templates, scripts, and asset directories at compile time with
+`//go:embed` and `assets := d.Assets(rawAssets, "assets")`, which accepts concrete
+`embed.FS` and returns a sealed `wf.AssetSet`. Children inherit their parent's `AssetSet`
+unless they declare their own. Pass sealed handles (`assets.File("step.tmpl.md")`,
+`assets.Dir("profiles")`) to `wf.PromptTemplate`, `wf.PromptTemplateFor`, `wf.PromptFile`,
+`wf.PromptFor`, `wf.BoundAssetFile`, and `wf.BoundAssetDir`, and pass `.Ref()`
+(`"{assets}/..."`) to `shell.Run` or `wf.NewCommand`. `wf.PromptText` accepts only
+compile-time string constants (rejecting runtime `os.ReadFile` strings at compile time).
+In tests, use `wftest.MemAssets(d, files)` / `wftest.PromptText(s, ...)` (and
+`wftest.CheckNoCheckoutDeps(t, "./...")` to verify no non-test `runtime.Caller` or
+`wftest`/`testing` imports); at run time, `<bin> assets extract --out <dir>` + `--assets <dir>`
+allows warning-mode disk overrides without triggering `ErrDefChanged` (use
+`wftest.WithAssets` to simulate `--assets` overrides). Keep inputs and generated files in
+their run or workspace paths.
+Prefer `wf.PromptTemplate(assets.File("step.tmpl.md"), inputs...)` for non-trivial prompts so
 `wf prompt check` and `wf prompt render` validate placeholders, `wf.BoundPath` /
-`wf.BoundCommit` / `wf.BoundBranch` / `wf.ShellBound`, and contracts offline.
+`wf.BoundAssetFile` / `wf.BoundAssetDir` / `wf.BoundCommit` / `wf.BoundBranch` /
+`wf.ShellBound`, and contracts offline.
 Template placement rules by kind:
 - `UntrustedText` and `{{@json name}}` must occupy a top-level standalone line outside
   code, headings, lists and quotes (rendered as a labeled fenced data block).
@@ -48,8 +59,9 @@ Template placement rules by kind:
   `{{#each}}`, or render with `{{@json name}}`.
 - Engine slots (`{{@contract}}`, `{{@submission}}`, `{{@artifacts}}`, `{{@inputs}}`) and
   includes (`{{> file}}`) must occupy top-level standalone lines outside code.
-A new run prefers a skills tree installed in the workspace over the global default when
-that tree holds every declared asset; pass `--assets` to pick one.
+Raw asset bytes are excluded from structural `Def.Hash()`, while per-state file,
+template-include, and recursive directory (`dir-sha256:...`) digests remain tracked in
+`StateIDs` for `dev rewind --to unchanged`.
 
 ## Compose Sub, Map, and SpawnGraph
 

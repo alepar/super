@@ -116,6 +116,7 @@ def build(work, env, identity, local_engine=None):
     if not source.exists():
         source.mkdir()
         shutil.copyfile(ROOT / "packaging/smoke-workflow.go", source / "main.go")
+        shutil.copytree(ROOT / "packaging/smoke-assets", source / "smoke-assets")
         process(["go", "mod", "init", "example.com/plugin-smoke"], go_env, source)
         if local_engine is not None:
             engine_dir = local_engine.resolve(strict=True)
@@ -130,7 +131,7 @@ def build(work, env, identity, local_engine=None):
         else:
             process(["go", "get", f"{ENGINE}@{identity['engine_version']}"],
                     go_env, source, timeout=240)
-    process(["nice", "-n", "19", "go", "build", "-p=2", "-o", str(binary), "."],
+    process(["nice", "-n", "19", "go", "build", "-trimpath", "-p=2", "-o", str(binary), "."],
             go_env, source, timeout=240)
     return binary
 

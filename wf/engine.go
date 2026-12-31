@@ -329,7 +329,7 @@ var unstartedGrace = 5 * time.Minute
 // means no adapters: every read is unavailable).
 func NewEngine(j Journal, reg *Adapters, opts EngineOptions) Executor {
 	if opts.Assets != "" {
-		opts.Assets = effectiveAssets(nil, opts.Assets)
+		opts.Assets = effectiveAssetsDir(opts.Assets)
 	}
 	if reg == nil {
 		reg = NewAdapters()
@@ -530,8 +530,9 @@ type cycle struct {
 	// names it again instead of copying the world anew. nil otherwise.
 	// docs are the documents this cycle's bindings decoded (docValue),
 	// guarded by docsMu.
-	docs   map[docKey]docEntry
-	docsMu sync.Mutex
+	docs               map[docKey]docEntry
+	docsMu             sync.Mutex
+	materializedAssets map[*assetBundle]string
 
 	captured      *WorldSnapshotData
 	capturedStamp string // runDataStamp when captured was taken
@@ -658,43 +659,8 @@ func (c *cycle) markDirtyFor(r JournalRecord) {
 	}
 }
 
-func foldedDefHash(def *Def, st *runState) string {
-	var started *RunStartedData
-	if st != nil {
-		started = st.started
-	}
-	roots := pinnedAssetRoots(def, started)
-	if h, err := definitionHashAssetsChecked(def, roots); err == nil {
-		return h
-	}
-	return definitionHashAssets(def, roots)
-}
-
-func (e *Engine) storePinnedAssetRoots(s stateStore, run RunID, first JournalRecord, locked bool, def *Def) (map[string]string, error) {
-	if first.Kind != JournalRunStarted {
-		return assetRoots(def, ""), nil
-	}
-	var started RunStartedData
-	if err := json.Unmarshal(first.Data, &started); err != nil {
-		return nil, err
-	}
-	migs, err := s.eventsByKinds(run, first, locked, JournalMigrated)
-	if err != nil {
-		return nil, err
-	}
-	for _, r := range migs {
-		var m MigratedData
-		if err := json.Unmarshal(r.Data, &m); err != nil {
-			return nil, err
-		}
-		if m.AssetRoots != nil {
-			started.AssetRoots = m.AssetRoots
-		}
-		if m.Assets != "" {
-			started.Assets = m.Assets
-		}
-	}
-	return pinnedAssetRoots(def, &started), nil
+func foldedDefHash(def *Def, _ *runState) string {
+	return hashStructural(def)
 }
 
 func (c *cycle) flushCache(verbErr error) error {
@@ -800,12 +766,8 @@ func (e *Engine) loadLockedFromCache(s stateStore, run RunID, dry bool, storeChe
 	if err != nil {
 		return nil, nil, false, err
 	}
-	roots, err := e.storePinnedAssetRoots(s, run, first, true, def)
-	if err != nil {
-		return nil, nil, false, nil
-	}
-	curHash, err := definitionHashAssetsChecked(def, roots)
-	if err != nil || def != pre.def || curHash != pre.defHash {
+	curHash := hashStructural(def)
+	if def != pre.def || curHash != pre.defHash {
 		return nil, nil, false, nil
 	}
 	maxSeq, err := s.maxEventSeq(run, true)
@@ -919,13 +881,10 @@ func (e *Engine) loadReadOnlyCycle(run RunID) (*cycle, *Def, error) {
 			tail        []JournalRecord
 			hit         bool
 		)
-		if roots, rerr := e.storePinnedAssetRoots(s, run, first, false, def); rerr == nil {
-			if defHash, herr := definitionHashAssetsChecked(def, roots); herr == nil {
-				st, cachedFirst, cachedSeq, tail, hit, err = s.loadCachedState(run, def, defHash, first, PathRoots{}, false)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
+		defHash := hashStructural(def)
+		st, cachedFirst, cachedSeq, tail, hit, err = s.loadCachedState(run, def, defHash, first, PathRoots{}, false)
+		if err != nil {
+			return nil, nil, err
 		}
 		if hit {
 			if h := foldHistoryHook; h != nil && len(tail) > 0 {
@@ -1553,31 +1512,16 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 			}
 		}
 	}
-	assets, roots := effectiveAssets(d, e.opts.Assets), assetRoots(d, e.opts.Assets)
-	if pred != nil && e.opts.Assets == "" && (pred.Assets != "" || len(pred.AssetRoots) > 0) {
-		// A successor started with no --assets keeps its predecessor's
-		// selection: its selected root and per-definition roots.
-		assets = pred.Assets
-		roots = (&cycle{e: e, st: &runState{started: pred}}).selectedAssetRoots(d)
+	assetSource := AssetSourceEmbedded
+	assets := ""
+	if e.opts.Assets != "" {
+		assetSource = AssetSourceExternal
+		assets = effectiveAssetsDir(e.opts.Assets)
+	} else if rs := e.replayStarted; e.recordedReplay && rs != nil && rs.AssetSource == AssetSourceExternal && rs.Assets != "" {
+		assetSource = AssetSourceExternal
+		assets = rs.Assets
 	}
-	var startHash string
-	if rs := e.replayStarted; e.recordedReplay && rs != nil && (rs.Assets != "" || len(rs.AssetRoots) > 0) {
-		// The run's pinned roots bind {assets} and hash the definition, as
-		// its own resumes did, not the replaying binary's. A
-		// legacy record carries only the selected root.
-		assets, roots = rs.Assets, maps.Clone(rs.AssetRoots)
-		if len(roots) == 0 {
-			roots = assetRoots(d, assets)
-		}
-		startHash = definitionHashAssets(d, roots)
-	} else if e.recordedReplay {
-		startHash = definitionHashAssets(d, roots)
-	} else {
-		startHash, err = definitionHashAssetsChecked(d, roots)
-		if err != nil {
-			return "", nil, err
-		}
-	}
+	startHash := hashStructural(d)
 	c := &cycle{e: e, run: id, defHash: startHash, st: &runState{def: d, hash: startHash, insts: map[string]*instance{}}}
 	var (
 		mcpGatewayJournal *MCPGatewayJournalConfig
@@ -1720,11 +1664,11 @@ func (e *Engine) runAt(d *Def, params map[string]string, opts json.RawMessage, i
 	build := currentBuild()
 	err = c.emitAs("", "", 0, JournalRunStarted, 0, RunStartedData{
 		PagedPrompts: pagedPrompts, HaltBefore: haltBefore, HaltBeforeLaunch: haltBeforeLaunch, Snapshots: snapshots, NoEscalateRetries: noEscalateRetries, NoForkRetries: noForkRetries, Def: d.name, Version: d.version, Profile: profile, ProfileChain: slices.Clone(profileChain), Params: nilIfEmpty(normalizedParams), ParamPaths: paramPaths, Options: opts,
-		Assets: assets, AssetRoots: roots, Worktrees: successorWorktrees(pred),
+		AssetSource: assetSource, Assets: assets, BinarySHA256: currentBinarySHA256(), Worktrees: successorWorktrees(pred),
 		Harness: harness, HarnessFromEnv: e.opts.HarnessFromEnv && harness == e.opts.Harness,
 		Workspace: workspace, ModelMap: modelMap, LabelRules: cloneLabelRules(labelRules), Models: nilIfEmpty(models), Efforts: nilIfEmpty(efforts), ChildModels: childModels, Headless: headlessCfg, Budget: e.opts.RunBudget,
 		Delegations: nilIfEmpty(delegations), Predecessor: predID, Given: given(e.opts.GivenParams, params),
-		Detach: e.detachFact(), Shape: defShape(d), StateIDs: stateIDs(d, roots), Manufactured: e.opts.manufactured, Build: &build,
+		Detach: e.detachFact(), Shape: defShape(d), StateIDs: stateIDs(d, assets), Manufactured: e.opts.manufactured, Build: &build,
 		MCPGateway: mcpGatewayJournal, ParentLink: parentLink, Tags: tags,
 	})
 	if err != nil {
@@ -2143,8 +2087,19 @@ func (e *Engine) status(run RunID, strict bool) (RunStatus, error) {
 		rs.Harness, rs.LegacyHarness = recordedHarness(*c.st.started)
 		rs.Predecessor = c.st.started.Predecessor
 		rs.Manufactured = c.st.started.Manufactured
+		rs.AssetSource = c.st.started.AssetSource
+		if rs.AssetSource == "" {
+			if c.st.started.Assets != "" {
+				rs.AssetSource = AssetSourceExternal
+			} else {
+				rs.AssetSource = AssetSourceEmbedded
+			}
+		}
+		if rs.AssetSource == AssetSourceExternal {
+			rs.Assets = c.st.started.Assets
+		}
 		if b := c.st.started.Build; b != nil {
-			rs.Build, rs.BuildDiffers = b, b.differs(currentBuild())
+			rs.Build, rs.BuildDiffers = b, buildDivergence(c.st.started)
 		}
 		if t := c.st.turn; t != nil {
 			rs.CoordinatorTurn = &CoordinatorTurnStatus{Continuations: t.count, LastSeq: t.last, StallSeq: t.stall}

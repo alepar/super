@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type Verdict string
@@ -59,12 +60,13 @@ func itemChild() wf.Child[Item, ItemResult] {
 
 func subChild() wf.Child[SubIn, SubOut] {
 	d := wf.New("nested")
+	assets := wftest.MemAssets(d, map[string]string{"prompts/work.md": "work"})
 	work := wf.NewAgent[SubWork, string](d)
 	end := wf.NewTerminal[SubEnd](d, wf.Success)
 	notes := wf.NewArtifact[string](work, "notes", "notes.md")
 	wf.Export(d, notes)
 	ok := work.To(end, "done")
-	work.Spec(wf.PromptFile("prompts/work.md", wf.ChildInput()), wf.Retry(wf.Const(1), ok))
+	work.Spec(wf.PromptFile(assets.File("prompts/work.md"), wf.ChildInput()), wf.Retry(wf.Const(1), ok))
 	work.Route(func(string, wf.Ctx) wf.Edge[SubWork] { return ok }, ok)
 	wf.Yield(end, func(wf.Ctx) SubOut { return SubOut{} })
 	return wf.Typed[SubIn, SubOut](d)
@@ -72,6 +74,7 @@ func subChild() wf.Child[SubIn, SubOut] {
 
 func definition() *wf.Def {
 	d := wf.New("surface").Version(1)
+	assets := wftest.MemAssets(d, map[string]string{"prompts/write.md": "write"})
 	epic := d.Param("epic")
 	d.RunKey(epic)
 	rounds := d.Counter("rounds")
@@ -95,7 +98,7 @@ func definition() *wf.Def {
 
 	toCheck := write.To(check, "written")
 	giveUp := write.To(stop, "no progress")
-	write.Spec(wf.PromptFile("prompts/write.md", epic, spec),
+	write.Spec(wf.PromptFile(assets.File("prompts/write.md"), epic, spec),
 		wf.Retry(wf.Const(3).Plus(wf.Count(rounds)), giveUp).NoProgressAfter(2).OnClass(wf.Unavailable, giveUp),
 		wf.Checkf("has verdict", func(r Review, _ wf.Ctx) error { return nil }))
 	write.RouteCases(wf.Cases(func(r Review) Verdict { return r.Verdict }, verdicts,
@@ -182,4 +185,10 @@ var (
 	_ = wf.CancelSiblings
 	_ = wf.Main
 	_ = wf.DoneWhen[bool]
+	_ = wf.AssetSet{}
+	_ = wf.AssetFile{}
+	_ = wf.AssetDir{}
+	_ = wf.BoundAssetFile
+	_ = wf.BoundAssetDir
+	_ = wf.AssetSourceEmbedded
 )

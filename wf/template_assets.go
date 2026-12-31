@@ -23,10 +23,16 @@ type templateSpec struct {
 	err     error
 }
 
-// PromptTemplate declares a typed Markdown prompt under the definition's
-// assets root. Use a source such as "{assets}/review.tmpl.md".
-func PromptTemplate(file string, inputs ...Input) Prompt {
-	p := Prompt{path: file, template: &templateSpec{}}
+// PromptTemplate declares a typed Markdown prompt from a sealed AssetFile
+// obtained via (*Def).Assets.
+func PromptTemplate(file AssetFile, inputs ...Input) Prompt {
+	f := file
+	p := Prompt{path: f.promptRef(), asset: &f, template: &templateSpec{}}
+	if f.b == nil || f.rel == "" {
+		p.template.err = errors.New("PromptTemplate requires an AssetFile from Def.Assets")
+	} else if f.pointer != "" {
+		p.template.err = errors.New("PromptTemplate does not accept a JSONPointer")
+	}
 	for i, input := range inputs {
 		if input == nil {
 			p.template.err = fmt.Errorf("prompt template input %d is nil", i+1)
@@ -53,9 +59,10 @@ func (p Prompt) Section(name string) Prompt {
 	return p
 }
 
-// PromptTemplateFor selects a section for each item of a Typed child. The
-// selector runs when rendering the item. Static checks cover every candidate.
-func PromptTemplateFor[I any](sel func(I) string, file string, sections []string, inputs ...Input) Prompt {
+// PromptTemplateFor selects a section for each item of a Typed child from a
+// sealed AssetFile. The selector runs when rendering the item. Static checks
+// cover every candidate.
+func PromptTemplateFor[I any](sel func(I) string, file AssetFile, sections []string, inputs ...Input) Prompt {
 	p := PromptTemplate(file, inputs...)
 	p.item = reflect.TypeFor[I]()
 	p.candidates = slices.Clone(sections)
@@ -200,7 +207,7 @@ func loadTemplate(n *node, assets assetFS) (*checkedTemplate, error) {
 
 func openTemplateAssets(root string) (assetFS, func()) {
 	if root == "" {
-		return failedAssets{err: errors.New("declare Assets(root)")}, func() {}
+		return failedAssets{err: errors.New("declare Assets(embed.FS)")}, func() {}
 	}
 	r, err := os.OpenRoot(root)
 	if err != nil {
@@ -209,24 +216,23 @@ func openTemplateAssets(root string) (assetFS, func()) {
 	return confinedAssets{r: r}, func() { _ = r.Close() }
 }
 
-func loadTemplateAt(n *node, root string) (*checkedTemplate, error) {
-	assets, closeRoot := openTemplateAssets(root)
-	defer closeRoot()
-	if t, ok := lookupCheckedTemplateCache(n, root, assets); ok {
-		return t, nil
+func loadTemplateFrom(n *node, loader assetLoader, overrideDir string) (*checkedTemplate, error) {
+	if overrideDir != "" {
+		assets, closeRoot := openTemplateAssets(overrideDir)
+		defer closeRoot()
+		if t, ok := lookupCheckedTemplateCache(n, overrideDir, assets); ok {
+			return t, nil
+		}
+		t, err := loadTemplate(n, assets)
+		if err == nil {
+			storeCheckedTemplateCache(n, overrideDir, assets, t)
+		}
+		return t, err
 	}
-	t, err := loadTemplate(n, assets)
-	if err == nil {
-		storeCheckedTemplateCache(n, root, assets, t)
+	if loader == nil {
+		return loadTemplate(n, failedAssets{err: errors.New("declare Assets(embed.FS)")})
 	}
-	return t, err
-}
-
-// templateAssetView provides the captured bytes to the hash for the source
-// entry it is about to render. Legacy reads still use their original asset FS.
-type templateAssetView struct {
-	assetFS
-	templates assetFS
+	return loadTemplate(n, loader)
 }
 
 type forkTemplateAssets struct {
@@ -247,73 +253,56 @@ func (f *forkTemplateAssets) ReadFile(name string) ([]byte, error) {
 }
 
 func (c *cycle) checkedTemplate(in *instance, n *node) (*checkedTemplate, error) {
-	root, _ := c.scope(in).lookup("assets")
-	confined, closeRoot := openTemplateAssets(root)
-	defer closeRoot()
-	if t, ok := lookupCheckedTemplateCache(n, root, confined); ok {
-		if root != "" && len(c.forkSources()) != 0 {
-			for _, name := range slices.Sorted(maps.Keys(t.sources)) {
-				if err := c.checkForkFile(filepath.Join(root, name), "prompt template source"); err != nil {
-					return nil, err
+	overrideDir := c.effectiveOverrideAssetsFor(in)
+	if overrideDir != "" {
+		confined, closeRoot := openTemplateAssets(overrideDir)
+		defer closeRoot()
+		if t, ok := lookupCheckedTemplateCache(n, overrideDir, confined); ok {
+			if len(c.forkSources()) != 0 {
+				for _, name := range slices.Sorted(maps.Keys(t.sources)) {
+					if err := c.checkForkFile(filepath.Join(overrideDir, name), "prompt template source"); err != nil {
+						return nil, err
+					}
 				}
 			}
+			return t, nil
 		}
-		if c.st.hash != "" {
-			roots := c.selectedAssetRoots(c.st.def)
-			sum, herr := definitionHashAssetsChecked(c.st.def, roots)
-			if herr != nil {
-				return nil, herr
-			}
-			if sum != c.st.hash {
-				return nil, fmt.Errorf("%w: run %s pinned other template bytes (or another definition)", ErrDefChanged, c.run)
-			}
+		assets := &cachedTemplateAssets{assetFS: confined, reads: map[string]templateAssetRead{}}
+		var source assetFS = assets
+		var fork *forkTemplateAssets
+		if len(c.forkSources()) != 0 {
+			fork = &forkTemplateAssets{assetFS: assets, cycle: c, root: overrideDir}
+			source = fork
 		}
-		return t, nil
-	}
-	assets := &cachedTemplateAssets{assetFS: confined, reads: map[string]templateAssetRead{}}
-	var source assetFS = assets
-	var fork *forkTemplateAssets
-	if root != "" && len(c.forkSources()) != 0 {
-		fork = &forkTemplateAssets{assetFS: assets, cycle: c, root: root}
-		source = fork
-	}
-	t, err := loadTemplate(n, source)
-	if fork != nil && fork.err != nil {
-		return nil, fork.err
-	}
-	if err == nil {
-		storeCheckedTemplateCache(n, root, confined, t)
-	}
-	if c.st.hash != "" {
-		roots := c.selectedAssetRoots(c.st.def)
-		sum, herr := definitionHashAssetsInChecked(c.st.def, roots, func(dir string) assetFS {
-			regular := hostAssets(dir)
-			if dir != root {
-				return regular
-			}
-			return templateAssetView{assetFS: regular, templates: assets}
-		})
-		if herr != nil {
-			return nil, herr
+		t, err := loadTemplate(n, source)
+		if fork != nil && fork.err != nil {
+			return nil, fork.err
 		}
-		if sum != c.st.hash {
-			return nil, fmt.Errorf("%w: run %s pinned other template bytes (or another definition)", ErrDefChanged, c.run)
+		if err == nil {
+			storeCheckedTemplateCache(n, overrideDir, confined, t)
 		}
+		return t, err
 	}
-	return t, err
+	loader := c.instanceAssetLoader(in)
+	if loader == nil {
+		return loadTemplate(n, failedAssets{err: errors.New("declare Assets(embed.FS)")})
+	}
+	return loadTemplate(n, loader)
 }
 
 // CheckTemplates checks the definition's typed templates and literal typed
 // bound inputs without resolving run scope or calling selectors.
 func CheckTemplates(d *Def) []Problem {
-	return checkTemplatesAt(d, assetRoots(d, ""))
+	return checkTemplatesAt(d, "")
 }
 
-func checkTemplatesAt(d *Def, roots map[string]string) []Problem {
+func checkTemplatesAt(d *Def, overrideDir string) []Problem {
 	var out []Problem
-	var walk func(DefView, string)
-	walk = func(v DefView, prefix string) {
-		key := prefix + v.Name
+	rootView := inspectStructure(d)
+	layout := viewBundleLayout(rootView)
+	var walk func(DefView)
+	walk = func(v DefView) {
+		loader, root := effectiveAssetLoader(v.assetBundle, layout.overrideFor(v.assetBundle, overrideDir))
 		for _, s := range v.States {
 			k, ok := s.node.kind.(*agentKind)
 			if !ok || k.prompt.template == nil {
@@ -323,18 +312,18 @@ func checkTemplatesAt(d *Def, roots map[string]string) []Problem {
 				out = append(out, templateProblems(s.Path, err)...)
 				continue
 			}
-			t, err := loadTemplateAt(s.node, roots[key])
+			t, err := loadTemplateFrom(s.node, loader, root)
 			out = append(out, templateProblems(s.Path, err)...)
 			if err == nil {
 				out = append(out, templateBoundLiteralProblems(k.prompt.inputs, s.Path, t.entry)...)
+				out = append(out, templateFenceNotesFrom(t, s.Path)...)
 			}
-			out = append(out, templateFenceNotes(s.node, s.Path, roots[key])...)
 		}
 		for _, child := range v.Children {
-			walk(child, key+"/")
+			walk(child)
 		}
 	}
-	walk(inspectStructure(d), "")
+	walk(rootView)
 	return out
 }
 
@@ -399,11 +388,8 @@ func templateViewOf(n *node) *templateView {
 
 func templateAssetFiles(root string, backing assetFS) (assetFS, func()) {
 	assets, closeRoot := backing, func() {}
-	switch fsys := backing.(type) {
-	case hostAssets:
+	if _, ok := backing.(hostAssets); ok {
 		assets, closeRoot = openTemplateAssets(root)
-	case templateAssetView:
-		assets = fsys.templates
 	}
 	return &cachedTemplateAssets{assetFS: assets, reads: map[string]templateAssetRead{}}, closeRoot
 }

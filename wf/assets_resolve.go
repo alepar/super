@@ -9,39 +9,30 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/alepar/super/internal/safefs"
 )
 
-// Assets is the asset root an extra verb (MainConfig.Extra) runs shipped
-// files from, resolved as the driving verbs resolve a run's: --assets, else
-// the run's pinned roots, else the definition's declared root.
-//
-// Owns: choosing the root and serving a file's verified bytes under it (Read,
-// Materialize), never bytes a pinned run did not pin. Does not: run anything,
-// or take the run's lock.
+// Assets resolves shipped workflow files for an extra verb (MainConfig.Extra):
+// explicit --assets <dir> (warning mode), else the run's recorded external
+// override (if any), else the definition's compile-time embedded AssetSet.
 type Assets struct {
-	Root   string            // the root of the run's (or invocation's) definition
-	Roots  map[string]string // every definition's root, keyed by definition path
-	Run    RunID             // the run whose journal was read; "" when none was found
-	Pinned bool              // Root is the run's pin: Read serves only bytes it pinned
+	Root     string            // external --assets dir when overridden; "" when embedded
+	Roots    map[string]string // per-definition external roots when overridden; nil when embedded
+	Run      RunID             // the run whose journal was read; "" when none was found
+	Embedded bool              // true when backed by the binary's compile-time embedded AssetSet
 
-	def  *Def
-	hash string // the run's recorded definition hash, when Pinned
+	def    *Def
+	loader assetLoader
 }
 
 // ResolveAssets takes --assets, --state-dir, --run-id and --workspace out of
-// args (the rest is the verb's own) and resolves the asset root:
-//   - --assets, when given: the invocation's explicit choice, before any run
-//     lookup, not held to a pin;
-//   - else the run (--run-id, else <state-dir>/run-id, else the only run under
-//     <state-dir>/runs): its pinned roots (run_started, then each migration),
-//     read without its lock, with Pinned set;
-//   - else, with no run at all, the definition's declared root.
-//
-// Several runs and no pointer, a pointer or --run-id naming a run with no
-// journal, an unreadable journal, or no root at all is an error.
+// args (the rest is the verb's own) and resolves the workflow's assets:
+//   - --assets <dir>, when given: explicit disk override (warning mode);
+//   - else the run (--run-id, else <state-dir>/run-id, else the sole run under
+//     <state-dir>/runs): its recorded external override if AssetSourceExternal,
+//     else the definition's embedded AssetSet;
+//   - else the definition's embedded AssetSet.
 func ResolveAssets(cfg MainConfig, args []string) (Assets, []string, error) {
 	c := &cli{cfg: cfg}
 	rest, stateDir, runID, err := c.splitCommon(args)
@@ -58,21 +49,19 @@ func ResolveAssets(cfg MainConfig, args []string) (Assets, []string, error) {
 	if err != nil {
 		return Assets{}, nil, err
 	}
-	if a.Root == "" {
-		return Assets{}, nil, errors.New("no asset root: the definition declares none; pass --assets <dir>")
+	if a.loader == nil {
+		return Assets{}, nil, errors.New("no assets: the definition declares no Assets(embed.FS); pass --assets <dir>")
 	}
 	return a, rest, nil
 }
 
 func (c *cli) resolveAssets(stateDir string, run RunID) (Assets, error) {
 	if c.assets != "" {
-		// The invocation's explicit choice wins before any run lookup.
 		d, err := c.cfg.assetsDef("")
 		if err != nil {
 			return Assets{}, err
 		}
-		roots := assetRoots(d, c.assets)
-		return Assets{Root: effectiveAssets(nil, c.assets), Roots: roots, def: d}, nil
+		return externalResolvedAssets(d, "", c.assets), nil
 	}
 	if run == "" {
 		var err error
@@ -85,16 +74,8 @@ func (c *cli) resolveAssets(stateDir string, run RunID) (Assets, error) {
 		if err != nil {
 			return Assets{}, err
 		}
-		ws := c.workspace
-		if ws == "" {
-			ws = "."
-		}
-		if resolved := resolveWorkspaceAssets(d, ws); resolved != "" {
-			roots := assetRoots(d, resolved)
-			return Assets{Root: resolved, Roots: roots, def: d}, nil
-		}
-		roots := assetRoots(d, "")
-		return Assets{Root: roots[d.name], Roots: roots, def: d}, nil
+		loader, _ := effectiveAssetLoader(d.assetBundle, "")
+		return Assets{Embedded: loader != nil, def: d, loader: loader}, nil
 	}
 	recs, err := rootedFileJournal(stateDir, c.workspace).(committedReader).ReadCommitted(run)
 	if err == nil && len(recs) == 0 {
@@ -104,7 +85,6 @@ func (c *cli) resolveAssets(stateDir string, run RunID) (Assets, error) {
 		return Assets{}, fmt.Errorf("run %s: %w; pass --run-id or --assets", run, err)
 	}
 	var started *RunStartedData
-	hash := ""
 	for _, r := range recs {
 		switch r.Kind {
 		case JournalRunStarted:
@@ -112,19 +92,21 @@ func (c *cli) resolveAssets(stateDir string, run RunID) (Assets, error) {
 			if err := json.Unmarshal(r.Data, &s); err != nil {
 				return Assets{}, fmt.Errorf("run %s: %w", run, err)
 			}
-			started, hash = &s, r.DefHash
+			started = &s
 		case JournalMigrated:
 			var m MigratedData
 			if err := json.Unmarshal(r.Data, &m); err != nil || started == nil {
 				return Assets{}, fmt.Errorf("run %s: unreadable migration: %v", run, err)
 			}
-			if m.AssetRoots != nil {
-				started.AssetRoots = m.AssetRoots
+			if m.AssetSource != "" {
+				started.AssetSource = m.AssetSource
 			}
-			if m.Assets != "" {
+			if m.AssetSource == AssetSourceEmbedded {
+				started.Assets = ""
+				started.AssetRoots = nil
+			} else if m.Assets != "" {
 				started.Assets = m.Assets
 			}
-			hash = m.ToHash
 		}
 	}
 	if started == nil {
@@ -134,8 +116,30 @@ func (c *cli) resolveAssets(stateDir string, run RunID) (Assets, error) {
 	if err != nil {
 		return Assets{}, err
 	}
-	roots := (&cycle{e: &Engine{}, st: &runState{started: started}}).selectedAssetRoots(d)
-	return Assets{Root: roots[d.name], Roots: roots, Run: run, Pinned: true, def: d, hash: hash}, nil
+	if started.AssetSource == AssetSourceExternal && started.Assets != "" {
+		return externalResolvedAssets(d, run, started.Assets), nil
+	}
+	loader, _ := effectiveAssetLoader(d.assetBundle, "")
+	return Assets{Run: run, Embedded: loader != nil, def: d, loader: loader}, nil
+}
+
+func externalResolvedAssets(d *Def, run RunID, overrideDir string) Assets {
+	layout := defBundleLayout(d)
+	rootDir := layout.overrideFor(d.assetBundle, overrideDir)
+	roots := map[string]string{d.name: rootDir}
+	for _, slot := range layout.slots {
+		if slot.bundle != nil && slot.bundle.def != nil {
+			roots[slot.bundle.def.name] = layout.overrideFor(slot.bundle, overrideDir)
+		}
+	}
+	return Assets{
+		Root:     rootDir,
+		Roots:    roots,
+		Run:      run,
+		Embedded: false,
+		def:      d,
+		loader:   diskOverrideLoader{dir: rootDir},
+	}
 }
 
 // assetsDef is the registered definition named name, else, for "", the first
@@ -189,75 +193,28 @@ func selectRun(stateDir string) (RunID, error) {
 	return "", fmt.Errorf("several runs in %s (%s); pass --run-id or --assets", stateDir, strings.Join(runs, ", "))
 }
 
-// Read is the content of the asset rel names under Root, read through Root
-// confined: a link whose target leaves Root is never followed. For a pinned
-// run the asset must be one the definition references, and the definition
-// with every asset read now (through confined roots, rel as these very bytes)
-// must hash as the run recorded: the bytes returned are the bytes checked, so
-// a verb never runs bytes the run did not pin.
+// Read returns the bytes of asset rel from the embedded AssetSet or confined
+// --assets override directory.
 func (a Assets) Read(rel string) ([]byte, error) {
 	if !filepath.IsLocal(rel) {
 		return nil, fmt.Errorf("asset %q: the path must stay within the asset root", rel)
 	}
-	roots := map[string]*os.Root{}
-	defer func() {
-		for _, r := range roots {
-			r.Close()
-		}
-	}()
-	openRoot := func(dir string) (*os.Root, error) {
-		if r, ok := roots[dir]; ok {
-			return r, nil
-		}
-		r, err := os.OpenRoot(dir)
-		if err != nil {
-			return nil, err
-		}
-		roots[dir] = r
-		return r, nil
+	if a.loader == nil {
+		return nil, errors.New("no assets: the definition declares no Assets(embed.FS)")
 	}
-	root, err := openRoot(a.Root)
-	if err != nil {
-		return nil, &AssetReadError{Failures: []AssetReadFailure{{Root: a.Root, Rel: rel, Err: err}}}
-	}
-	data, err := readConfined(root, rel)
+	data, err := a.loader.ReadFile(rel)
 	if err != nil {
 		if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
 			return nil, &AssetReadError{Failures: []AssetReadFailure{{Root: a.Root, Rel: rel, Err: err}}}
 		}
 		return nil, fmt.Errorf("asset %q: %w", rel, err)
 	}
-	if !a.Pinned {
-		return data, nil
-	}
-	open := func(dir string) assetFS {
-		r, err := openRoot(dir)
-		if err != nil {
-			return failedAssets{err}
-		}
-		fsys := confinedAssets{r}
-		if dir == a.Root {
-			return servedAsset{confinedAssets: fsys, rel: rel, data: data}
-		}
-		return fsys
-	}
-	got, herr := definitionHashAssetsInChecked(a.def, a.Roots, open)
-	if herr != nil {
-		return nil, herr
-	}
-	if !a.references(rel, open) {
-		return nil, fmt.Errorf("asset %q is not pinned by run %s: its definition never references it", rel, a.Run)
-	}
-	if got != a.hash {
-		return nil, fmt.Errorf("asset %q: run %s pinned other bytes (or another definition) than this binary sees under %s; adopt the run first (resume --adopt)", rel, a.Run, a.Root)
-	}
 	return data, nil
 }
 
-// Materialize writes Read's verified bytes to a new private file (mode 0500,
-// in the system temporary directory) and returns its path, for a verb that
-// must hand a path to a program. The asset's own path is never returned: the
-// file there may change after the check. The caller removes the file.
+// Materialize writes Read's bytes to a new private file (mode 0500, in the
+// system temporary directory) and returns its path, for a verb that must hand
+// a path to a program. The caller removes the file.
 func (a Assets) Materialize(rel string) (string, error) {
 	data, err := a.Read(rel)
 	if err != nil {
@@ -304,63 +261,8 @@ type confinedAssets struct{ r *os.Root }
 func (c confinedAssets) Stat(name string) (os.FileInfo, error) { return c.r.Stat(name) }
 func (c confinedAssets) ReadFile(name string) ([]byte, error)  { return readConfined(c.r, name) }
 
-// servedAsset is confinedAssets answering rel with the bytes Read serves.
-type servedAsset struct {
-	confinedAssets
-	rel  string
-	data []byte
-}
-
-func (s servedAsset) Stat(name string) (os.FileInfo, error) {
-	if name == s.rel {
-		return capturedFile{name: filepath.Base(name), size: int64(len(s.data))}, nil
-	}
-	return s.confinedAssets.Stat(name)
-}
-
-func (s servedAsset) ReadFile(name string) ([]byte, error) {
-	if name == s.rel {
-		return s.data, nil
-	}
-	return s.confinedAssets.ReadFile(name)
-}
-
 // failedAssets is a root that could not be opened: every read fails.
 type failedAssets struct{ err error }
 
 func (f failedAssets) Stat(string) (os.FileInfo, error) { return nil, f.err }
 func (f failedAssets) ReadFile(string) ([]byte, error)  { return nil, f.err }
-
-// references reports whether a definition whose root is a.Root references
-// rel as an asset.
-func (a Assets) references(rel string, open func(string) assetFS) bool {
-	found := false
-	var walk func(DefView, string)
-	walk = func(v DefView, prefix string) {
-		key := prefix + v.Name
-		if a.Roots[key] == a.Root {
-			contents, _ := assetContentsIn(a.Root, v.States, open(a.Root))
-			if _, ok := contents[rel]; ok {
-				found = true
-			}
-		}
-		for _, child := range v.Children {
-			walk(child, key+"/")
-		}
-	}
-	walk(inspectStructure(a.def), "")
-	return found
-}
-
-// capturedFile is the metadata of the bytes Read captured: a regular file.
-type capturedFile struct {
-	name string
-	size int64
-}
-
-func (f capturedFile) Name() string       { return f.name }
-func (f capturedFile) Size() int64        { return f.size }
-func (f capturedFile) Mode() os.FileMode  { return 0o444 }
-func (f capturedFile) ModTime() time.Time { return time.Time{} }
-func (f capturedFile) IsDir() bool        { return false }
-func (f capturedFile) Sys() any           { return nil }

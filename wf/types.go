@@ -33,7 +33,7 @@ import (
 // Extend by: adding states through the typed handle constructors; a new
 // nested workflow is a new constructor returning a *Def.
 type Def struct {
-	assets             string
+	assetBundle        *assetBundle
 	work               string // Describe: what the definition's units do, for the bootstrap and briefs
 	name               string
 	version            int
@@ -253,14 +253,6 @@ func (d *Def) sealDefaults() {
 
 // New starts a definition with the given name.
 func New(name string) *Def { return &Def{name: name} }
-
-// Assets declares the binary-resolved root of this definition's prompt and
-// script files. Children inherit it unless they declare their own root.
-// Only referenced files contribute to the hash; the installation path does not.
-func (d *Def) Assets(dir string) *Def {
-	d.assets = dir
-	return d
-}
 
 // Name returns the definition name.
 func (d *Def) Name() string { return d.name }

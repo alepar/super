@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -420,6 +421,11 @@ type inputDesc struct {
 	// ObservedAs: the observation read at issue and its render of the value.
 	obs    *ObservationDesc
 	render func(json.RawMessage) (string, error)
+	// BoundAssetFile / BoundAssetDir sealed handle metadata for Def.Lint().
+	assetBound   bool
+	assetBundle  *assetBundle
+	assetRel     string
+	assetWantDir bool
 }
 
 // Input is a sealed typed input reference for prompts: a Param, an
@@ -653,6 +659,8 @@ func Forked() Input { return forkedInput{} }
 // rendered beside the state.
 type Prompt struct {
 	path, text string
+	asset      *AssetFile  // PromptTemplate / PromptTemplateFor / PromptFile handle
+	assetCands []AssetFile // PromptFor sealed candidate handles
 	inputs     []Input
 	template   *templateSpec
 	candidates []string              // PromptFor: declared references, as written
@@ -660,27 +668,44 @@ type Prompt struct {
 	sel        func(item any) string // PromptFor: the erased selector; only the Engine runs it
 }
 
-// PromptFor selects the prompt per item from a declared candidate list. Each
-// candidate is a PromptRef. Render prints "one of <a> | <b> (by item)", the hash
+// PromptFor selects the prompt per item from a declared list of sealed
+// AssetFile candidates. Render prints "one of <a> | <b> (by item)", the hash
 // covers the list and RulePromptCandidates checks it; the walk never runs sel.
 // The agent's definition must be a Typed[I, R] child with the same I (lint,
 // RuleBuild). The executor runs sel on the child input when it issues the
 // instruction; a reference outside the candidates is not used (see Executor,
 // Declared obligations).
-func PromptFor[I any](sel func(item I) string, candidates []string, inputs ...Input) Prompt {
-	p := Prompt{inputs: inputs, candidates: append([]string{}, candidates...), item: reflect.TypeFor[I]()}
+func PromptFor[I any](sel func(item I) AssetFile, candidates []AssetFile, inputs ...Input) Prompt {
+	cands := make([]string, len(candidates))
+	for i, c := range candidates {
+		cands[i] = c.promptRef()
+	}
+	p := Prompt{
+		assetCands: slices.Clone(candidates),
+		inputs:     inputs,
+		candidates: cands,
+		item:       reflect.TypeFor[I](),
+	}
 	if sel != nil {
-		p.sel = func(item any) string { return sel(item.(I)) }
+		p.sel = func(item any) string { return sel(item.(I)).promptRef() }
 	}
 	return p
 }
 
-// PromptFile references a prompt template file and its typed inputs.
-func PromptFile(path string, inputs ...Input) Prompt { return Prompt{path: path, inputs: inputs} }
+// PromptFile references a sealed embedded prompt file and its typed inputs.
+// Passing an AssetFile obtained from (*Def).Assets ensures the prompt is
+// compiled into the binary rather than loaded from an external checkout.
+func PromptFile(file AssetFile, inputs ...Input) Prompt {
+	f := file
+	return Prompt{path: f.promptRef(), asset: &f, inputs: inputs}
+}
 
 // PromptText is an inline prompt template and its typed inputs.
-func PromptText(template string, inputs ...Input) Prompt {
-	return Prompt{text: template, inputs: inputs}
+// Taking an unexported stringConstant parameter (following google/safehtml and
+// google/go-safeweb/safesql) allows compile-time string literals and untyped
+// const expressions while rejecting runtime strings such as os.ReadFile output.
+func PromptText(template stringConstant, inputs ...Input) Prompt {
+	return Prompt{text: string(template), inputs: inputs}
 }
 
 // Check validates a submitted output; its name appears in the refusal shown to

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 func promptHashDef(body string) *wf.Def {
@@ -18,7 +19,7 @@ func promptHashDef(body string) *wf.Def {
 	end := wf.NewTerminal[pfEnd](d, wf.Success)
 	d.OnFailure(wf.Blocked, end)
 	edge := a.To(end, "done")
-	a.Spec(wf.PromptText(body), wf.Retry(wf.Const(1), edge))
+	a.Spec(wftest.PromptText(body), wf.Retry(wf.Const(1), edge))
 	a.Then(edge)
 	return d
 }

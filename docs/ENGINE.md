@@ -1558,10 +1558,41 @@ unit's decision and can take pure transitions. Pending effects, snapshots,
 and downstream commands wait for coordinator advancement. Direct Executor
 calls continue driving after these decisions.
 
-### Typed prompt templates
+### Compile-time embedded assets and typed prompt templates
 
-Use `wf.PromptTemplate("{assets}/review.tmpl.md", inputs...)` in an agent's
-`Spec` to load a checked Markdown template from the definition's asset root.
+Workflow definitions bind shipped prompts, templates, scripts, and reference
+directories at compile time via `assets := d.Assets(embedFS, "subdir")`
+(accepting concrete `embed.FS` and returning a sealed `wf.AssetSet` value).
+Children inherit their parent's `AssetSet` unless they declare their own.
+Address files and directories through sealed handles:
+
+- `wf.PromptTemplate(assets.File("review.tmpl.md"), inputs...)` and
+  `wf.PromptTemplateFor(selector, assets.File("review.tmpl.md"), sections, inputs...)`
+  load checked Markdown templates directly from memory (no disk extraction).
+- `wf.PromptFile(assets.File("prompt.md"), inputs...)` (with optional
+  `.JSONPointer("/path")`) and `wf.PromptFor(selector, []wf.AssetFile{...}, inputs...)`
+  read prompt files directly from memory.
+- `wf.PromptText("literal ...", inputs...)` accepts only a compile-time string
+  constant (`stringConstant`), rejecting runtime `string` variables such as
+  `os.ReadFile` output at compile time.
+- `wf.BoundAssetFile(name, assets.File("..."))` and
+  `wf.BoundAssetDir(name, assets.Dir("..."))` bind embedded files or directories
+  as typed `Path` template inputs; `assets.File("...").Ref()` /
+  `assets.Dir("...").Ref()` return `{assets}/<rel>` for `shell.Run` and
+  `wf.NewCommand`. When a state binds `{assets}`, the engine lazily materializes
+  referenced non-template assets under `<RunDir>/assets/<digest>/` (`0500`
+  files, `0700` dirs); prompt-only definitions materialize nothing.
+
+`Def.Hash()` hashes only the definition's structure and contracts (excluding
+raw asset bytes), so wording edits and `--assets <dir>` iterations never
+trigger `ErrDefChanged`; per-state file, template-include, and recursive
+directory (`dir-sha256:...`) digests remain tracked in `StateIDs` for
+`dev rewind --to unchanged`. For local prompt iteration, run
+`<bin> assets extract --out <dir>` and pass `--assets <dir>` (which runs in
+warning mode and emits a stderr notice).
+
+Use `wf.PromptTemplate(assets.File("review.tmpl.md"), inputs...)` in an agent's
+`Spec` to load a checked Markdown template from the definition's embedded assets.
 Pass input references the agent can resolve, with `wf.As` to supply their
 template names. `{{name}}` binds an input and `{{name.field}}` selects a JSON
 field. Free text from an upstream output belongs on its own line. The engine
@@ -1594,10 +1625,10 @@ Placement rules by kind:
 | Engine slots (`{{@contract}}`, `{{@submission}}`, `{{@artifacts}}`, `{{@inputs}}`), `{{> include}}` | Top-level standalone line outside code | Engine-rendered block |
 
 An include such as `{{> review/common}}` reads `review/common.tmpl.md` under the
-same root. `{{> review/common#scope}}` includes the declared `scope` section.
-The definition hash includes files reached by these includes. Use
+same `AssetSet`. `{{> review/common#scope}}` includes the declared `scope` section.
+Per-state rewind identities (`StateIDs`) cover files reached by these includes. Use
 `.Section("scope")` for a fixed section or
-`wf.PromptTemplateFor(selector, file, sections, inputs...)` to select from a
+`wf.PromptTemplateFor(selector, assets.File("review.tmpl.md"), sections, inputs...)` to select from a
 declared list for each typed child item. Static checks cover every candidate.
 A paged run delivers the rendered template as text, with a data block that
 fits no page in a file. Typed templates reject the deprecated `wf.Reference`
@@ -1656,7 +1687,8 @@ A named workflow binary exposes three offline inspection commands.
 `check` validates template declarations and literal values in `BoundPath`,
 `BoundCommit` and `BoundBranch`. Values with scope placeholders resolve and
 validate at issue. `list` shows source files, includes, sections, input kinds,
-and named model families. Both accept `--assets` to check an alternate root.
+and named model families. Both accept `--assets <dir>` to check an external
+override directory in warning mode.
 To preview a per-item template, pass a declared `--section`. To preview a
 model variant, pass a concrete ID with `--model`. The preview uses
 `#otherwise` for an omitted ID, unknown ID or harness-specific alias.

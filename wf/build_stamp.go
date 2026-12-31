@@ -1,11 +1,16 @@
 package wf
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 )
 
 // JournalFormat is the journal format this engine writes. Run creation
@@ -252,6 +257,73 @@ func (b BuildStamp) differs(other BuildStamp) string {
 		d = append(d, fmt.Sprintf("journal format %d", other.JournalFormat))
 	}
 	return strings.Join(d, "; ")
+}
+
+// readExecutableHash computes the SHA-256 hex digest of the running
+// executable; tests replace it.
+var (
+	readExecutableHash = defaultExecutableHash
+	execHashOnce       sync.Once
+	execHashCached     string
+)
+
+func defaultExecutableHash() string {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return ""
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func currentBinarySHA256() string {
+	if readExecutableHash == nil {
+		return ""
+	}
+	// When tests replace readExecutableHash, bypass the process cache.
+	if fmt.Sprintf("%p", readExecutableHash) != fmt.Sprintf("%p", defaultExecutableHash) {
+		return readExecutableHash()
+	}
+	execHashOnce.Do(func() {
+		execHashCached = defaultExecutableHash()
+	})
+	return execHashCached
+}
+
+// buildDivergence compares a run's recorded build stamp (and, on dirty
+// working trees, its BinarySHA256) against the running binary.
+func buildDivergence(started *RunStartedData) string {
+	if started == nil || started.Build == nil {
+		return ""
+	}
+	cur := currentBuild()
+	if why := started.Build.differs(cur); why != "" {
+		return why
+	}
+	dirty := (started.Build.Workflow.Modified != nil && *started.Build.Workflow.Modified) ||
+		(cur.Workflow.Modified != nil && *cur.Workflow.Modified)
+	if dirty && started.BinarySHA256 != "" {
+		if curSHA := currentBinarySHA256(); curSHA != "" && curSHA != started.BinarySHA256 {
+			want := started.BinarySHA256
+			if len(want) > 12 {
+				want = want[:12]
+			}
+			got := curSHA
+			if len(got) > 12 {
+				got = got[:12]
+			}
+			return "binary sha256 changed on modified working tree (" + want + " -> " + got + ")"
+		}
+	}
+	return ""
 }
 
 // ErrNewerFormat marks a durable artifact written in a format newer than

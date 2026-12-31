@@ -7,6 +7,7 @@ import (
 
 	ha "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 // Every agent prompt the engine issues opens with the rules for the run,
@@ -41,7 +42,7 @@ func TestEveryIssuedAgentPromptStartsWithTheRules(t *testing.T) {
 // A paged prompt starts with the rules, wrapped to the width like any other
 // text, ahead of the task, and carries them once.
 func TestAPagedPromptStartsWithTheRules(t *testing.T) {
-	d, _ := simple("rules-paged", wf.PromptText("First constraint.\n"+strings.Repeat("long instruction. ", 1400)+"\nLast constraint."))
+	d, _ := simple("rules-paged", wftest.PromptText("First constraint.\n"+strings.Repeat("long instruction. ", 1400)+"\nLast constraint."))
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{PagedPrompts: true})
 	run, ins := handOneUnit(t, h, d)
 	if err := h.e.Started(run, ins.Name, claim("child")); err != nil {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/alepar/super/shell"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -171,10 +172,11 @@ func continuationDef(k continuation) *wf.Def {
 		return d
 	}
 	if k.prompt != "" || k.use == "prompt" || k.use == "bound" || k.use == "shell-bound" {
+		assets := wftest.MemAssets(d, nil)
 		brief := wf.NewAgent[ccBrief, string](d)
 		next := offer.To(brief, "next")
 		offer.Route(func(string, wf.Ctx) wf.Edge[ccOffer] { return next }, next)
-		p := wf.PromptFile(k.prompt)
+		p := wf.PromptFile(assets.File(k.prompt))
 		if k.use == "prompt" {
 			p = wf.PromptText("brief", wf.NewArtifact[string](offer, "notes", k.artifact))
 		}
@@ -231,6 +233,9 @@ func continueFork(t *testing.T, k continuation, print func(ws, sourceState strin
 	d := continuationDef(k)
 	opts := wf.EngineOptions{Defs: []*wf.Def{d}, Workspace: ws, StateRoot: state, Snapshots: true,
 		RunDir: func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) }}
+	if k.prompt != "" {
+		opts.Assets = ws
+	}
 	e := wf.NewEngine(wf.FileJournal(state), reg, opts).(*wf.Engine)
 	run, err := e.Run(d, nil, nil)
 	if err != nil {
@@ -254,6 +259,9 @@ func continueFork(t *testing.T, k continuation, print func(ws, sourceState strin
 		k.prepare(fork.Workspace, ws)
 	}
 	opts.Workspace, opts.StateRoot = fork.Workspace, fork.StateDir
+	if k.prompt != "" {
+		opts.Assets = fork.Workspace
+	}
 	opts.RunDir = func(r wf.RunID) string { return filepath.Join(fork.StateDir, "runs", string(r)) }
 	fe := wf.NewEngine(wf.FileJournal(fork.StateDir), reg, opts)
 	before := len(sh.runs)
@@ -473,7 +481,7 @@ func TestForkRefusesALinkIntoTheSource(t *testing.T) {
 		k     continuation
 		field string
 	}{
-		"prompt file": {continuation{prompt: "{workspace}/brief.md", prepare: link("brief.md")}, "prompt file"},
+		"prompt file": {continuation{prompt: "brief.md", prepare: link("brief.md")}, "prompt file"},
 		"artifact":    {continuation{artifact: "{workspace}/notes.md", use: "read", prepare: link("notes.md")}, "artifact notes"},
 	} {
 		t.Run(name, func(t *testing.T) {

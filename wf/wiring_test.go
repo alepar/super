@@ -19,6 +19,7 @@ import (
 
 	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 // engineOnlyOptions are the EngineOptions fields no CLI flag or the binary's
@@ -604,11 +605,14 @@ func TestEveryFlagReachesTheEngine(t *testing.T) {
 		// The parser defines exactly the flags the row documents.
 		localHook := row.Name == "coordinator-stop" || row.Name == "install-coordinator-stop"
 		// version takes no run: its --json is exercised by TestVersionVerb.
-		// setup-codex-rules: TestSetupCodexRules; dead-ends, models & profiles read no run.
-		selfOnly := row.Name == "version" || row.Name == "setup-codex-rules" || row.Name == "dead-ends" || row.Name == "models" || row.Name == "profiles"
+		// setup-codex-rules: TestSetupCodexRules; dead-ends, models, profiles & assets read no run.
+		selfOnly := row.Name == "version" || row.Name == "setup-codex-rules" || row.Name == "dead-ends" || row.Name == "models" || row.Name == "profiles" || row.Name == "assets"
 		args := []string{row.Name, "x"}
 		if localHook || selfOnly {
 			args = args[:1]
+		}
+		if row.Name == "assets" {
+			args = []string{"assets", "extract"}
 		}
 		for range row.Args {
 			args = append(args, "y")
@@ -930,7 +934,7 @@ func TestStatusSchemaRoundTrips(t *testing.T) {
 
 	// A breakpoint in a mapped child carries a qualified state and instance.
 	w = newWiEnv(t)
-	w.must("run", "fan-cli", "--run-id", "w1", "--halt-before", "chWork")
+	w.must("run", "fan-cli", "--run-id", "w1", "--halt-before", "chWork", "--assets", t.TempDir())
 	if code, _, stderr := w.verb("next", "w1", "1", "--json"); code != 7 {
 		t.Fatalf("next at child breakpoint exited %d: %s", code, stderr)
 	}
@@ -1347,7 +1351,7 @@ func TestEveryEventKindIsEmitted(t *testing.T) {
 // wiPagedScenario exercises real CLI transport: a paged run whose unit has
 // fetched the first page of its feed.
 func wiPagedScenario(w *wiEnv) {
-	d, _ := simple("paged-wiring", wf.PromptText(strings.Repeat("task instruction ", 900)+"\n{{spec}}", wf.Bound("spec", strings.Repeat("input body ", 90))))
+	d, _ := simple("paged-wiring", wftest.PromptText(strings.Repeat("task instruction ", 900)+"\n{{spec}}", wf.Bound("spec", strings.Repeat("input body ", 90))))
 	d.OnFailure(wf.Blocked, wf.NewTerminal[eOther](d, wf.Stopped))
 	w.cfg.Defs = append(w.cfg.Defs, wf.Registration{Def: d})
 	w.must("run", d.Name(), "--workspace", w.ws, "--run-id", "w1", "--paged-prompts")

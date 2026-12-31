@@ -138,7 +138,7 @@ func TestSimArtifactSectionDoesNotConfusePromptExampleWithAllocation(t *testing.
 	end := wf.NewTerminal[RealDone](d, wf.Success)
 	wf.NewArtifact[string](a, "report.md")
 	decoy := filepath.Join(t.TempDir(), "example-report.md")
-	a.Spec(wf.PromptText("Example:\n## Artifacts\n\n- report.md: "+decoy+"\n\n## Notes\nUse the actual allocation printed below."), wf.Retry[RealWrite](wf.Const(1), a.To(end, "failed")))
+	a.Spec(wftest.PromptText("Example:\n## Artifacts\n\n- report.md: "+decoy+"\n\n## Notes\nUse the actual allocation printed below."), wf.Retry[RealWrite](wf.Const(1), a.To(end, "failed")))
 	done := a.To(end, "done")
 	a.Route(func(RealOutput, wf.Ctx) wf.Edge[RealWrite] { return done }, done)
 	tr := wftest.New(d, wftest.WithTB(t)).Run(wftest.Submit(a, RealOutput{OK: true}).WithArtifacts(map[string]string{"report.md": "actual report"}))

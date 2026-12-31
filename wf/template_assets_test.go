@@ -9,31 +9,54 @@ import (
 
 	"github.com/alepar/super/prompttmpl"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 func TestTemplateGraphPinsOnlyReachableSources(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, root, "entry.tmpl.md", "{{#section chosen}}\n{{> included}}\n{{/section}}\n{{#section other}}\n{{> unrelated}}\n{{/section}}\n")
-	writeFile(t, root, "included.tmpl.md", "{{> nested}}\n")
-	writeFile(t, root, "nested.tmpl.md", "Nested body.\n")
-	writeFile(t, root, "unrelated.tmpl.md", "Other body.\n")
-	d, _ := simple("template-graph", wf.PromptTemplate("{assets}/entry.tmpl.md").Section("chosen"))
-	d.Assets(root)
-	if ps := wf.CheckTemplates(d); len(ps) != 0 {
+	makeGraphDef := func(nested, unrelated string) *wf.Def {
+		return templatePreviewDef("template-graph", map[string]string{
+			"entry.tmpl.md":     "{{#section chosen}}\n{{> included}}\n{{/section}}\n{{#section other}}\n{{> unrelated}}\n{{/section}}\n",
+			"included.tmpl.md":  "{{> nested}}\n",
+			"nested.tmpl.md":    nested,
+			"unrelated.tmpl.md": unrelated,
+		}, func(assets wf.AssetSet) wf.Prompt {
+			return wf.PromptTemplate(assets.File("entry.tmpl.md")).Section("chosen")
+		})
+	}
+	d1 := makeGraphDef("Nested body.\n", "Other body.\n")
+	if ps := wf.CheckTemplates(d1); len(ps) != 0 {
 		t.Fatal(ps)
 	}
-	before := d.Hash()
-	if got := wf.Inspect(d).Assets; len(got) != 3 || got["entry.tmpl.md"] == "" || got["included.tmpl.md"] == "" || got["nested.tmpl.md"] == "" {
-		t.Fatalf("assets = %v, want the selected template and both of its includes", got)
+	beforeHash := d1.Hash()
+	got1 := wf.Inspect(d1).Assets
+	if len(got1) != 3 || got1["entry.tmpl.md"] == "" || got1["included.tmpl.md"] == "" || got1["nested.tmpl.md"] == "" {
+		t.Fatalf("assets = %v, want the selected template and both of its includes", got1)
 	}
-	writeFile(t, root, "unrelated.tmpl.md", "Changed unrelated body.\n")
-	if got := d.Hash(); got != before {
-		t.Fatal("unused section's include changed the hash")
+
+	dUnrelated := makeGraphDef("Nested body.\n", "Changed unrelated body.\n")
+	if dUnrelated.Hash() != beforeHash || !mapsEqual(wf.Inspect(dUnrelated).Assets, got1) {
+		t.Fatal("unused section's include changed structural hash or reachable Inspect.Assets")
 	}
-	writeFile(t, root, "nested.tmpl.md", "Changed nested body.\n")
-	if got := d.Hash(); got == before {
-		t.Fatal("nested include did not change the hash")
+
+	dNested := makeGraphDef("Changed nested body.\n", "Other body.\n")
+	if dNested.Hash() != beforeHash {
+		t.Fatal("template prose edit changed structural Def.Hash()")
 	}
+	if wf.Inspect(dNested).Assets["nested.tmpl.md"] == got1["nested.tmpl.md"] {
+		t.Fatal("nested include content digest did not update in Inspect.Assets")
+	}
+}
+
+func mapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 func TestTemplateLintDoesNotFollowEscapingLink(t *testing.T) {
@@ -43,27 +66,36 @@ func TestTemplateLintDoesNotFollowEscapingLink(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outside, "outside.tmpl.md"), filepath.Join(root, "included.tmpl.md")); err != nil {
 		t.Fatal(err)
 	}
-	d, _ := simple("template-symlink", wf.PromptTemplate("{assets}/entry.tmpl.md"))
-	d.Assets(root)
-	ps := wf.CheckTemplates(d)
-	if !slices.ContainsFunc(ps, func(p wf.Problem) bool {
-		return p.Rule == wf.RulePromptTemplate && strings.Contains(p.Msg, "included.tmpl.md")
-	}) {
-		t.Fatalf("lint accepted out-of-root include: %v", ps)
+	d := templatePreviewDef("template-symlink", map[string]string{
+		"entry.tmpl.md":    "{{> included}}\n",
+		"included.tmpl.md": "Embedded safe.\n",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("entry.tmpl.md"))
+	})
+	cfg := wf.MainConfig{Binary: "example", Defs: []wf.Registration{{Def: d}}}
+	code, out, stderr := cliCall(cfg, "wf", "prompt", "check", "--assets", root)
+	if code == 0 || !strings.Contains(out+stderr, "included.tmpl.md") {
+		t.Fatalf("prompt check --assets accepted out-of-root include (%d): %s%s", code, out, stderr)
 	}
 }
 
 func TestTemplateLintChecksModelMatchesInAnInclude(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, root, "entry.tmpl.md", "{{> child}}\n")
-	writeFile(t, root, "child.tmpl.md", "{{#match @model}}\n{{#when claude}}\nClaude\n{{#otherwise}}\nOther\n{{/match}}\n")
-	d, _ := simple("template-model", wf.PromptTemplate("{assets}/entry.tmpl.md"))
-	d.Assets(root)
-	if ps := wf.CheckTemplates(d); len(ps) != 0 {
+	dOK := templatePreviewDef("template-model", map[string]string{
+		"entry.tmpl.md": "{{> child}}\n",
+		"child.tmpl.md": "{{#match @model}}\n{{#when claude}}\nClaude\n{{#otherwise}}\nOther\n{{/match}}\n",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("entry.tmpl.md"))
+	})
+	if ps := wf.CheckTemplates(dOK); len(ps) != 0 {
 		t.Fatalf("lint rejected a supported family in an included template: %v", ps)
 	}
-	writeFile(t, root, "child.tmpl.md", "{{#match @class}}\n{{#when high}}\nHigh\n{{/match}}\n")
-	ps := wf.CheckTemplates(d)
+	dBad := templatePreviewDef("template-model", map[string]string{
+		"entry.tmpl.md": "{{> child}}\n",
+		"child.tmpl.md": "{{#match @class}}\n{{#when high}}\nHigh\n{{/match}}\n",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("entry.tmpl.md"))
+	})
+	ps := wf.CheckTemplates(dBad)
 	if len(ps) != 2 {
 		t.Fatalf("lint = %v, want invalid case and missing otherwise", ps)
 	}
@@ -75,14 +107,16 @@ func TestTemplateLintChecksModelMatchesInAnInclude(t *testing.T) {
 }
 
 func TestTemplateForChecksCandidatesWithoutCallingSelector(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, root, "entry.tmpl.md", "{{#section first}}\nFirst\n{{/section}}\n")
 	candidates := []string{"first", "missing"}
-	d, _ := simple("template-for-lint", wf.PromptTemplateFor(func(item pfItem) string {
-		t.Fatal("a static walk invoked the selector")
-		return item.Lane
-	}, "{assets}/entry.tmpl.md", candidates))
-	wf.Typed[pfItem, pfRes](d.Assets(root))
+	d := templatePreviewDef("template-for-lint", map[string]string{
+		"entry.tmpl.md": "{{#section first}}\nFirst\n{{/section}}\n",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplateFor(func(item pfItem) string {
+			t.Fatal("a static walk invoked the selector")
+			return item.Lane
+		}, assets.File("entry.tmpl.md"), candidates)
+	})
+	wf.Typed[pfItem, pfRes](d)
 	candidates[1] = "first"
 	_ = d.Hash()
 	ps := wf.CheckTemplates(d)
@@ -94,34 +128,45 @@ func TestTemplateForChecksCandidatesWithoutCallingSelector(t *testing.T) {
 }
 
 func TestTemplateIncludeIsAnAssetOfThePinnedRun(t *testing.T) {
-	declared, pinned := t.TempDir(), t.TempDir()
-	for root, text := range map[string]string{declared: "Declared body.", pinned: "Pinned body."} {
-		writeFile(t, root, "main.tmpl.md", "{{> included}}\n")
-		writeFile(t, root, "included.tmpl.md", text)
-	}
-	d, _ := simple("template-pin", wf.PromptTemplate("{assets}/main.tmpl.md"))
-	d.Assets(declared)
-	state := t.TempDir()
-	run := startRun(t, d, state, pinned)
+	override := t.TempDir()
+	writeFile(t, override, "main.tmpl.md", "{{> included}}\n")
+	writeFile(t, override, "included.tmpl.md", "Override body.")
+
+	d := templatePreviewDef("template-pin", map[string]string{
+		"main.tmpl.md":     "{{> included}}\n",
+		"included.tmpl.md": "Embedded body.",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("main.tmpl.md"))
+	})
 	cfg := wf.MainConfig{Defs: []wf.Registration{{Def: d}}}
-	assets, _, err := wf.ResolveAssets(cfg, []string{"--state-dir", state, "--run-id", string(run)})
+
+	stateEmb := t.TempDir()
+	runEmb := startRun(t, d, stateEmb, "")
+	assetsEmb, _, err := wf.ResolveAssets(cfg, []string{"--state-dir", stateEmb, "--run-id", string(runEmb)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := assets.Read("included.tmpl.md"); err != nil || string(got) != "Pinned body." {
-		t.Fatalf("read included template = %q, %v", got, err)
+	if got, err := assetsEmb.Read("included.tmpl.md"); err != nil || string(got) != "Embedded body." {
+		t.Fatalf("read embedded included template = %q, %v", got, err)
 	}
-	writeFile(t, pinned, "included.tmpl.md", "Changed body.")
-	if _, err := assets.Read("included.tmpl.md"); err == nil || !strings.Contains(err.Error(), "adopt") {
-		t.Fatalf("served changed template: %v", err)
+
+	stateExt := t.TempDir()
+	runExt := startRun(t, d, stateExt, override)
+	assetsExt, _, err := wf.ResolveAssets(cfg, []string{"--state-dir", stateExt, "--run-id", string(runExt)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := assetsExt.Read("included.tmpl.md"); err != nil || string(got) != "Override body." {
+		t.Fatalf("read external included template = %q, %v", got, err)
 	}
 }
 
 func TestTemplateNilInputGetsDeclarationDiagnostic(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, root, "entry.tmpl.md", "Body.\n")
-	d, _ := simple("template-nil", wf.PromptTemplate("{assets}/entry.tmpl.md", nil))
-	d.Assets(root)
+	d := templatePreviewDef("template-nil", map[string]string{
+		"entry.tmpl.md": "Body.\n",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("entry.tmpl.md"), nil)
+	})
 	ps := wf.CheckTemplates(d)
 	if !slices.ContainsFunc(ps, func(p wf.Problem) bool {
 		return p.Rule == wf.RulePromptTemplate && strings.Contains(p.Msg, "input 1 is nil")
@@ -131,13 +176,15 @@ func TestTemplateNilInputGetsDeclarationDiagnostic(t *testing.T) {
 }
 
 func TestReplayUsesTypedTemplateIncludesFromTheRecordedRoot(t *testing.T) {
-	declared, pinned := t.TempDir(), t.TempDir()
-	for root, text := range map[string]string{declared: "Declared body.", pinned: "Pinned body."} {
-		writeFile(t, root, "main.tmpl.md", "{{> included}}\n")
-		writeFile(t, root, "included.tmpl.md", text)
-	}
-	d, _ := simple("replay-template-pin", wf.PromptTemplate("{assets}/main.tmpl.md"))
-	d.Assets(declared)
+	pinned := t.TempDir()
+	writeFile(t, pinned, "main.tmpl.md", "{{> included}}\n")
+	writeFile(t, pinned, "included.tmpl.md", "Pinned body.")
+	d := templatePreviewDef("replay-template-pin", map[string]string{
+		"main.tmpl.md":     "{{> included}}\n",
+		"included.tmpl.md": "Declared body.",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("main.tmpl.md"))
+	})
 	state := t.TempDir()
 	runDir := func(run wf.RunID) string { return filepath.Join(state, "runs", string(run)) }
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{
@@ -149,16 +196,17 @@ func TestReplayUsesTypedTemplateIncludesFromTheRecordedRoot(t *testing.T) {
 	}
 	report, err := wf.Replay(h.records(run), d, runDir(run))
 	if err != nil || report.Stop.Kind != "ended" || report.Then != report.Now || len(report.Differences) != 0 {
-		t.Fatalf("replay of pinned templates: %v\n%s", err, report)
+		t.Fatalf("replay of external override templates: %v\n%s", err, report)
 	}
 }
 
 func TestTemplateBoundPathChangesHashUnderSamePresentation(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, root, "entry.tmpl.md", "Read {{file}}.\n")
 	makeDef := func(in wf.Input) *wf.Def {
-		d, _ := simple("template-hash-bound-path", wf.PromptTemplate("{assets}/entry.tmpl.md", wf.Label("file", in)))
-		return d.Assets(root)
+		return templatePreviewDef("template-hash-bound-path", map[string]string{
+			"entry.tmpl.md": "Read {{file}}.\n",
+		}, func(assets wf.AssetSet) wf.Prompt {
+			return wf.PromptTemplate(assets.File("entry.tmpl.md"), wf.Label("file", in))
+		})
 	}
 	text := makeDef(wf.Bound("input", "{workspace}/report.md"))
 	path := makeDef(wf.BoundPath("input", "{workspace}/report.md"))
@@ -168,15 +216,19 @@ func TestTemplateBoundPathChangesHashUnderSamePresentation(t *testing.T) {
 }
 
 func TestTemplateBoundRevisionKindsChangeHashUnderSamePresentation(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, root, "entry.tmpl.md", "Review {{revision}}.\n")
 	hashes := map[string]bool{}
 	for _, in := range []wf.Input{wf.Bound("input", "{revision}"), wf.BoundCommit("input", "{revision}"), wf.BoundBranch("input", "{revision}")} {
-		d, _ := simple("template-hash-bound-revision", wf.PromptTemplate("{assets}/entry.tmpl.md", wf.Label("revision", in)))
-		hash := d.Assets(root).Hash()
+		d := templatePreviewDef("template-hash-bound-revision", map[string]string{
+			"entry.tmpl.md": "Review {{revision}}.\n",
+		}, func(assets wf.AssetSet) wf.Prompt {
+			return wf.PromptTemplate(assets.File("entry.tmpl.md"), wf.Label("revision", in))
+		})
+		hash := d.Hash()
 		if hashes[hash] {
 			t.Fatal("definition hash ignored the source kind of a labelled input")
 		}
 		hashes[hash] = true
 	}
 }
+
+var _ = wftest.MemAssets

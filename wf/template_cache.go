@@ -70,7 +70,7 @@ var (
 
 func isDiskBackedAssetFS(fsys assetFS) bool {
 	switch fsys.(type) {
-	case hostAssets, confinedAssets:
+	case hostAssets, confinedAssets, diskOverrideLoader:
 		return true
 	default:
 		return false

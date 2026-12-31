@@ -2,13 +2,15 @@ package wf_test
 
 import (
 	"encoding/json"
-	gitadapter "github.com/alepar/super/git"
-	"github.com/alepar/super/wf"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	gitadapter "github.com/alepar/super/git"
+	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type snapshotStart struct{}
@@ -24,7 +26,7 @@ func snapshotDefPrompt(prompt string) *wf.Def {
 	done := wf.NewTerminal[snapshotDone](d, wf.Success)
 	stop := wf.NewTerminal[snapshotStop](d, wf.Stopped)
 	d.OnFailure(wf.Blocked, stop)
-	a.Spec(wf.PromptText(prompt), wf.Retry[snapshotStart](wf.Const(1), a.To(done, "stop")))
+	a.Spec(wftest.PromptText(prompt), wf.Retry[snapshotStart](wf.Const(1), a.To(done, "stop")))
 	edge := a.To(done, "done")
 	a.Route(func(string, wf.Ctx) wf.Edge[snapshotStart] { return edge }, edge)
 	return d

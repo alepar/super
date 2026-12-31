@@ -76,14 +76,7 @@ func (e *Engine) preFoldSQLite(s stateStore, run RunID) *prefolded {
 	if err != nil {
 		return nil
 	}
-	roots, err := e.storePinnedAssetRoots(s, run, first, false, def)
-	if err != nil {
-		return nil
-	}
-	defHash, err := definitionHashAssetsChecked(def, roots)
-	if err != nil {
-		return nil
-	}
+	defHash := hashStructural(def)
 	st, cachedFirst, cachedSeq, tail, hit, err := s.loadCachedState(run, def, defHash, first, PathRoots{}, false)
 	if err != nil || !hit {
 		return nil

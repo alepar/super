@@ -12,14 +12,12 @@ import (
 )
 
 func TestTemplateIssuedAndFetchedFromTypedSource(t *testing.T) {
-	root := t.TempDir()
 	const brief = "A prior result.\n## Another sentence.\n{{@submission}}"
-	if err := os.WriteFile(filepath.Join(root, "entry.tmpl.md"), []byte(
-		"Review the brief.\n\n{{brief}}\n\n{{@contract form=types}}\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	d, _ := simple("template-live", wf.PromptTemplate("{assets}/entry.tmpl.md", wf.Untrusted("brief", wf.Bound("brief", brief))))
-	d.Assets(root)
+	d := templatePreviewDef("template-live", map[string]string{
+		"entry.tmpl.md": "Review the brief.\n\n{{brief}}\n\n{{@contract form=types}}\n",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("entry.tmpl.md"), wf.Untrusted("brief", wf.Bound("brief", brief)))
+	})
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{})
 	run, ins := handOneUnit(t, h, d)
 	records := h.kind(run, wf.JournalInstructionIssued)
@@ -50,18 +48,15 @@ func TestTemplateIssuedAndFetchedFromTypedSource(t *testing.T) {
 }
 
 func TestTemplateBoundPathIsIssuedAndFetched(t *testing.T) {
-	assets := t.TempDir()
-	if err := os.WriteFile(filepath.Join(assets, "entry.tmpl.md"), []byte(
-		"Read the workspace at {{run_dir}}.\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	workspace := filepath.Join(t.TempDir(), strings.Repeat("x", 201)+"`2026")
-	if err := os.Mkdir(workspace, 0700); err != nil {
+	if err := os.Mkdir(workspace, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	d, _ := simple("template-bound-path", wf.PromptTemplate("{assets}/entry.tmpl.md",
-		wf.BoundPath("run_dir", "{workspace}")))
-	d.Assets(assets)
+	d := templatePreviewDef("template-bound-path", map[string]string{
+		"entry.tmpl.md": "Read the workspace at {{run_dir}}.\n",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("entry.tmpl.md"), wf.BoundPath("run_dir", "{workspace}"))
+	})
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{Workspace: workspace})
 	run, ins := handOneUnit(t, h, d)
 	records := h.kind(run, wf.JournalInstructionIssued)
@@ -91,11 +86,12 @@ func TestTemplateBoundPathIsIssuedAndFetched(t *testing.T) {
 }
 
 func TestTemplateBoundRevisionsAreIssuedAsCodeSpans(t *testing.T) {
-	assets := t.TempDir()
-	writeFile(t, assets, "entry.tmpl.md", "Branch\n{{branch}}\nCommit\n{{commit}}\nRead {{path}}.\n")
-	d, _ := simple("template-bound-revisions", wf.PromptTemplate("{assets}/entry.tmpl.md",
-		wf.BoundBranch("branch", "{topic}"), wf.BoundCommit("commit", "{head}"), wf.BoundPath("path", "work/report")))
-	d.Assets(assets)
+	d := templatePreviewDef("template-bound-revisions", map[string]string{
+		"entry.tmpl.md": "Branch\n{{branch}}\nCommit\n{{commit}}\nRead {{path}}.\n",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("entry.tmpl.md"),
+			wf.BoundBranch("branch", "{topic}"), wf.BoundCommit("commit", "{head}"), wf.BoundPath("path", "work/report"))
+	})
 	if problems := wf.CheckTemplates(d); len(problems) != 0 {
 		t.Fatalf("check rejected lone revision values: %v", problems)
 	}
@@ -115,8 +111,6 @@ func TestTemplateBoundRevisionsAreIssuedAsCodeSpans(t *testing.T) {
 }
 
 func TestTemplateBoundRevisionsRefuseMalformedValuesAtIssue(t *testing.T) {
-	assets := t.TempDir()
-	writeFile(t, assets, "entry.tmpl.md", "{{@json value}}\n")
 	for _, tc := range []struct {
 		name  string
 		bind  func(string, string) wf.Input
@@ -128,9 +122,12 @@ func TestTemplateBoundRevisionsRefuseMalformedValuesAtIssue(t *testing.T) {
 		{"empty branch", wf.BoundBranch, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, _ := simple("template-bound-revision-refusal", wf.PromptTemplate("{assets}/entry.tmpl.md",
-				wf.JSONInput("value", tc.bind("value", "{revision}"))))
-			d.Assets(assets)
+			d := templatePreviewDef("template-bound-revision-refusal", map[string]string{
+				"entry.tmpl.md": "{{@json value}}\n",
+			}, func(assets wf.AssetSet) wf.Prompt {
+				return wf.PromptTemplate(assets.File("entry.tmpl.md"),
+					wf.JSONInput("value", tc.bind("value", "{revision}")))
+			})
 			h := newHarness(t, d, nil)
 			run := h.run(d, map[string]string{"revision": tc.value})
 			_ = h.next(run)

@@ -233,11 +233,13 @@ func (c *cycle) appendMigration(def *Def, data MigratedData) error {
 		}
 	}
 	if data.StateIDs == nil {
-		roots := data.AssetRoots
-		if roots == nil {
-			roots = c.selectedAssetRoots(def)
+		overrideDir := ""
+		if data.AssetSource == AssetSourceExternal {
+			overrideDir = data.Assets
+		} else if data.AssetSource == "" {
+			overrideDir = c.effectiveOverrideAssets()
 		}
-		data.StateIDs = stateIDs(def, roots)
+		data.StateIDs = stateIDs(def, overrideDir)
 	}
 	if err := c.emitAs("", "", 0, JournalMigrated, 0, data); err != nil {
 		return err

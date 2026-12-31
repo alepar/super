@@ -54,8 +54,12 @@ func (c *cycle) promptShapeHash(in *instance, body string) string {
 	}
 	add(c.workspace(), "{workspace}")
 	add(c.workdir(in), "{workdir}")
-	if root, ok := c.scope(in).lookup("assets"); ok {
-		add(root, "{assets}")
+	if override := c.effectiveOverrideAssetsFor(in); override != "" {
+		add(override, "{assets}")
+	} else if owner := c.instanceAssetDef(in); owner != nil && owner.assetBundle != nil && c.materializedAssets != nil {
+		if dir := c.materializedAssets[owner.assetBundle]; dir != "" {
+			add(dir, "{assets}")
+		}
 	}
 	if dir := c.resultDir(); dir != "" {
 		abs, err := filepath.Abs(dir)

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -17,7 +18,7 @@ func boundDef(name, prompt string, ins ...wf.Input) *wf.Def {
 	d.Param("dir")
 	a := wf.NewAgent[bdAgent, bdOut](d)
 	done, bad := twoTerminals(d)
-	a.Spec(wf.PromptText(prompt, ins...), wf.Retry[bdAgent](wf.Const(2), a.To(bad, "x")))
+	a.Spec(wftest.PromptText(prompt, ins...), wf.Retry[bdAgent](wf.Const(2), a.To(bad, "x")))
 	next := a.To(done, "done")
 	a.Route(func(bdOut, wf.Ctx) wf.Edge[bdAgent] { return next }, next)
 	return d

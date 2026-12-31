@@ -6,30 +6,38 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/alepar/super/prompttmpl"
 )
 
 func TestTemplateStateIDsRecordSharedIncludesPerState(t *testing.T) {
 	root := t.TempDir()
-	for name, text := range map[string]string{
+	files := map[string]string{
 		"first.tmpl.md":  "{{> shared}}\n",
 		"second.tmpl.md": "{{> shared}}\n",
 		"shared.tmpl.md": "Original.\n",
-	} {
+	}
+	for name, text := range files {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(text), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	d := New("template-state-ids").Assets(root)
+	d := New("template-state-ids")
+	assets := testAssets(d, files)
 	a := NewAgent[riA, string](d)
 	b := NewAgent[riDone, string](d)
-	a.Spec(PromptTemplate("{assets}/first.tmpl.md"), Retry(Const(1), a.To(b, "next")))
-	b.Spec(PromptTemplate("{assets}/second.tmpl.md"), Retry(Const(1), b.To(a, "done")))
+	a.Spec(PromptTemplate(assets.File("first.tmpl.md")), Retry(Const(1), a.To(b, "next")))
+	b.Spec(PromptTemplate(assets.File("second.tmpl.md")), Retry(Const(1), b.To(a, "done")))
 
-	before := stateIDs(d, nil)
+	structHash := d.Hash()
+	before := stateIDs(d, root)
 	if err := os.WriteFile(filepath.Join(root, "shared.tmpl.md"), []byte("Changed.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	after := stateIDs(d, nil)
+	if d.Hash() != structHash {
+		t.Fatal("structural Hash() changed when shared template include prose changed")
+	}
+	after := stateIDs(d, root)
 	if len(before) != 2 || len(after) != 2 {
 		t.Fatalf("state IDs = %v and %v, want two states each", before, after)
 	}
@@ -42,50 +50,61 @@ func TestTemplateStateIDsRecordSharedIncludesPerState(t *testing.T) {
 
 func TestTemplateHashUsesTheSourcesCapturedForRender(t *testing.T) {
 	root := t.TempDir()
-	for name, text := range map[string]string{
+	files := map[string]string{
 		"entry.tmpl.md":    "{{> included}}\n",
 		"included.tmpl.md": "Original.\n",
-	} {
+	}
+	for name, text := range files {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(text), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	d := New("template-capture").Assets(root)
+	d := New("template-capture")
+	assetsSet := testAssets(d, files)
 	a := NewAgent[riA, string](d)
 	done := NewTerminal[riDone](d, Success)
-	a.Spec(PromptTemplate("{assets}/entry.tmpl.md"), Retry(Const(1), a.To(done, "done")))
+	a.Spec(PromptTemplate(assetsSet.File("entry.tmpl.md")), Retry(Const(1), a.To(done, "done")))
 
 	pinned := d.Hash()
 	assets, closeRoot := templateAssetFiles(root, hostAssets(root))
 	defer closeRoot()
-	if _, err := loadTemplate(a.n, assets); err != nil {
+	first, err := loadTemplate(a.n, assets)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "included.tmpl.md"), []byte("Changed.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := d.Hash(); got == pinned {
-		t.Fatal("changed include still has the pinned hash")
+	if got := d.Hash(); got != pinned {
+		t.Fatalf("structural hash changed after template edit: got %s, want %s", got, pinned)
 	}
-	got := definitionHashAssetsIn(d, nil, func(dir string) assetFS {
-		return templateAssetView{assetFS: hostAssets(dir), templates: assets}
-	})
-	if got != pinned {
-		t.Fatalf("captured template hash = %s, want %s", got, pinned)
+	second, err := loadTemplate(a.n, assets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.sources["included.tmpl.md"] != first.sources["included.tmpl.md"] || second.sources["included.tmpl.md"] != "Original.\n" {
+		t.Fatalf("captured template assets re-read changed disk bytes: %q", second.sources["included.tmpl.md"])
 	}
 }
 
 func templateAssetCycle(root string) (*cycle, *instance, *node) {
-	d := New("template-cycle").Assets(root)
+	d := New("template-cycle")
+	assets := testAssets(d, map[string]string{
+		"entry.tmpl.md":    "{{> included}}\n",
+		"included.tmpl.md": "Embedded.\n",
+	})
 	a := NewAgent[riA, string](d)
 	done := NewTerminal[riDone](d, Success)
-	a.Spec(PromptTemplate("{assets}/entry.tmpl.md"), Retry(Const(1), a.To(done, "done")))
-	c := &cycle{e: &Engine{}, st: &runState{def: d, hash: d.Hash(), started: &RunStartedData{}}}
+	a.Spec(PromptTemplate(assets.File("entry.tmpl.md")), Retry(Const(1), a.To(done, "done")))
+	c := &cycle{
+		e:  &Engine{opts: EngineOptions{Assets: root}},
+		st: &runState{def: d, hash: d.Hash(), started: &RunStartedData{AssetSource: AssetSourceExternal, Assets: root}},
+	}
 	return c, &instance{def: d}, a.n
 }
 
 func TestChangedTemplateLoadErrorReturnsDefinitionChange(t *testing.T) {
-	for _, change := range []string{"missing include", "invalid source"} {
+	for _, change := range []string{"valid edit", "missing include", "invalid source"} {
 		t.Run(change, func(t *testing.T) {
 			root := t.TempDir()
 			entry := filepath.Join(root, "entry.tmpl.md")
@@ -97,21 +116,38 @@ func TestChangedTemplateLoadErrorReturnsDefinitionChange(t *testing.T) {
 				t.Fatal(err)
 			}
 			c, in, n := templateAssetCycle(root)
-			if change == "missing include" {
+			switch change {
+			case "valid edit":
+				if err := os.WriteFile(included, []byte("Updated in warning mode.\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				tmpl, err := c.checkedTemplate(in, n)
+				if err != nil {
+					t.Fatalf("valid template edit under --assets returned error: %v", err)
+				}
+				if tmpl.sources["included.tmpl.md"] != "Updated in warning mode.\n" {
+					t.Fatalf("sources = %v, want updated include", tmpl.sources)
+				}
+				return
+			case "missing include":
 				if err := os.Remove(included); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := os.WriteFile(entry, []byte("{{unclosed"), 0o644); err != nil {
-				t.Fatal(err)
+			case "invalid source":
+				if err := os.WriteFile(entry, []byte("{{unclosed"), 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
 			_, err := c.checkedTemplate(in, n)
-			if change == "missing include" {
-				var are *AssetReadError
-				if !errors.As(err, &are) || !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrDefChanged) {
-					t.Fatalf("missing include error = %v, want *AssetReadError wrapping ErrNotExist (not ErrDefChanged)", err)
-				}
-			} else if !errors.Is(err, ErrDefChanged) {
-				t.Fatalf("load error = %v, want ErrDefChanged", err)
+			if err == nil {
+				t.Fatalf("%s: expected error from checkedTemplate, got nil", change)
+			}
+			if errors.Is(err, ErrDefChanged) {
+				t.Fatalf("%s: checkedTemplate returned ErrDefChanged (%v); --assets template errors must not report definition hash mismatch", change, err)
+			}
+			var diag prompttmpl.Diagnostic
+			if !errors.As(err, &diag) {
+				t.Fatalf("%s: error = %T (%v), want prompttmpl.Diagnostic", change, err, err)
 			}
 		})
 	}

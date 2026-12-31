@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -415,11 +416,8 @@ func TestLostAttemptPreambleForAllocatedArtifactsAndTypedTemplates(t *testing.T)
 	})
 
 	t.Run("typed_template_with_both_notes_file_and_optional_artifact", func(t *testing.T) {
-		assets := t.TempDir()
-		if err := os.WriteFile(filepath.Join(assets, "work.tmpl.md"), []byte("Inspect carefully.\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		d := wf.New("tmpl-notes-and-alloc")
+		assets := wftest.MemAssets(d, map[string]string{"work.tmpl.md": "Inspect carefully.\n"})
 		work := wf.NewAgent[nfWork, nfOut](d)
 		done := wf.NewTerminal[nfDone](d, wf.Success)
 		stop := wf.NewTerminal[nfStop](d, wf.Stopped)
@@ -427,10 +425,9 @@ func TestLostAttemptPreambleForAllocatedArtifactsAndTypedTemplates(t *testing.T)
 		d.OnFailure(wf.Unavailable, stop)
 
 		wf.NewArtifact[string](work, "report.md").Optional()
-		work.Spec(wf.PromptTemplate("{assets}/work.tmpl.md"), wf.Retry[nfWork](wf.Const(2), work.To(stop, "x")))
+		work.Spec(wf.PromptTemplate(assets.File("work.tmpl.md")), wf.Retry[nfWork](wf.Const(2), work.To(stop, "x")))
 		work.Dispatch(wf.NotesFile("scratch.md"))
 		work.Then(work.To(done, "ok"))
-		d.Assets(assets)
 
 		state, ws := t.TempDir(), t.TempDir()
 		h := newHarnessOpts(t, d, nil, wf.EngineOptions{

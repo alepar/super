@@ -3,13 +3,12 @@ package wf_test
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -128,12 +127,10 @@ func TestLastRefusalInputInTemplateAndText(t *testing.T) {
 
 			var prompt wf.Prompt
 			if mode == "template" {
-				assetsDir := t.TempDir()
-				if err := os.WriteFile(filepath.Join(assetsDir, "retry.tmpl.md"), []byte("Work.\n\n{{#if present lastRefusal}}\nPrior refusals:\n\n{{#each lastRefusal as reason}}\n{{reason}}\n\n{{/each}}\n{{else}}\nFirst attempt.\n{{/if}}\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				d.Assets(assetsDir)
-				prompt = wf.PromptTemplate("{assets}/retry.tmpl.md", wf.LastRefusal())
+				assets := wftest.MemAssets(d, map[string]string{
+					"retry.tmpl.md": "Work.\n\n{{#if present lastRefusal}}\nPrior refusals:\n\n{{#each lastRefusal as reason}}\n{{reason}}\n\n{{/each}}\n{{else}}\nFirst attempt.\n{{/if}}\n",
+				})
+				prompt = wf.PromptTemplate(assets.File("retry.tmpl.md"), wf.LastRefusal())
 			} else {
 				prompt = wf.PromptText("Work.\n{{lastRefusal}}", wf.LastRefusal())
 			}

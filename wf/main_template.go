@@ -106,15 +106,21 @@ func (c *cli) promptTemplateCommand(verb string, args []string) int {
 	if err != nil {
 		return c.failf(exitUsage, "%s: %v", name, err)
 	}
+	overrideDir := effectiveAssetsDir(f.assets)
+	if overrideDir != "" {
+		c.warnExternalAssets(overrideDir)
+	}
 	var states []previewTemplateState
 	for _, d := range defs {
-		states = previewTemplateStates(states, inspectStructure(d), d, assetRoots(d, f.assets), "")
+		rootView := inspectStructure(d)
+		layout := viewBundleLayout(rootView)
+		states = previewTemplateStates(states, rootView, d, layout, overrideDir)
 	}
 	switch verb {
 	case "check":
 		var problems = []Problem{}
 		for _, d := range defs {
-			problems = append(problems, checkTemplatesAt(d, assetRoots(d, f.assets))...)
+			problems = append(problems, checkTemplatesAt(d, overrideDir)...)
 		}
 		code := c.printJSON(struct {
 			Checked  int       `json:"checked"`
@@ -150,22 +156,22 @@ func (c *cli) promptTemplateDefs(name string) ([]*Def, error) {
 }
 
 type previewTemplateState struct {
-	node *node
-	run  *Def
-	path string
-	root string
+	node        *node
+	run         *Def
+	path        string
+	bundle      *assetBundle
+	overrideDir string
 }
 
-func previewTemplateStates(out []previewTemplateState, view DefView, run *Def, roots map[string]string, prefix string) []previewTemplateState {
-	key := prefix + view.Name
-	root := roots[key]
+func previewTemplateStates(out []previewTemplateState, view DefView, run *Def, layout bundleLayout, overrideDir string) []previewTemplateState {
+	scopedOverride := layout.overrideFor(view.assetBundle, overrideDir)
 	for _, state := range view.States {
 		if agent, ok := state.node.kind.(*agentKind); ok && agent.prompt.template != nil {
-			out = append(out, previewTemplateState{node: state.node, run: run, path: state.Path, root: root})
+			out = append(out, previewTemplateState{node: state.node, run: run, path: state.Path, bundle: view.assetBundle, overrideDir: scopedOverride})
 		}
 	}
 	for _, child := range view.Children {
-		out = previewTemplateStates(out, child, run, roots, key+"/")
+		out = previewTemplateStates(out, child, run, layout, overrideDir)
 	}
 	return out
 }
@@ -174,7 +180,8 @@ func (s previewTemplateState) load() (*checkedTemplate, error) {
 	if err := templateOptionScope(s.node, s.run); err != nil {
 		return nil, err
 	}
-	return loadTemplateAt(s.node, s.root)
+	loader, root := effectiveAssetLoader(s.bundle, s.overrideDir)
+	return loadTemplateFrom(s.node, loader, root)
 }
 
 type templateInputInfo struct {

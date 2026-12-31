@@ -3,34 +3,58 @@ package wf_test
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type aOut2 struct{ Score int }
 
+func adoptAssetDef(name, embeddedPrompt string) *wf.Def {
+	d := wf.New(name)
+	var assets wf.AssetSet
+	if embeddedPrompt != "" {
+		assets = wftest.MemAssets(d, map[string]string{"p.md": embeddedPrompt})
+	} else {
+		assets = wftest.MemAssets(d, map[string]string{})
+	}
+	a := wf.NewAgent[pfA, string](d)
+	end := wf.NewTerminal[pfEnd](d, wf.Success)
+	d.OnFailure(wf.Blocked, end)
+	edge := a.To(end, "done")
+	a.Spec(wf.PromptFile(assets.File("p.md")), wf.Retry(wf.Const(1), edge))
+	a.Then(edge)
+	return d
+}
+
 func TestAdoptRefusesAmbiguousLegacyAssetRoot(t *testing.T) {
-	v1 := migDef(false)
-	v1.Param("skillsRoot")
-	h := newHarnessOpts(t, v1, nil, wf.EngineOptions{RunID: "assets-legacy"})
-	run := h.run(v1, map[string]string{"skillsRoot": t.TempDir()})
+	v1 := adoptAssetDef("mig-assets", "v1 embedded")
+	h := newHarnessOpts(t, v1, nil, wf.EngineOptions{RunID: "assets-missing"})
+	run := h.run(v1, nil)
 	h.next(run)
-	fixed := adoptDef("new prompt", false, false).Assets(t.TempDir())
-	e := wf.NewEngine(h.j, h.reg, wf.EngineOptions{Defs: []*wf.Def{fixed}, Adopt: true})
-	if _, err := e.Next(run, ""); err == nil || !strings.Contains(err.Error(), "--assets") {
-		t.Fatalf("ambiguous old root accepted: %v", err)
+
+	missing := adoptAssetDef("mig-assets", "")
+	e := wf.NewEngine(h.j, h.reg, wf.EngineOptions{Defs: []*wf.Def{missing}, Adopt: true})
+	if _, err := e.Next(run, ""); !errors.Is(err, wf.ErrDefChanged) || !strings.Contains(err.Error(), "p.md") {
+		t.Fatalf("adoption missing embedded asset accepted: %v", err)
 	}
 }
 
 func TestLegacyAssetChoiceIsJournaledEvenWithoutHashChange(t *testing.T) {
-	d := promptHashDef("root {{skillsRoot}}")
-	d.Param("skillsRoot")
+	d := adoptAssetDef("recording", "embedded prompt")
 	oldRoot, newRoot := t.TempDir(), t.TempDir()
-	h := newHarnessOpts(t, d, nil, wf.EngineOptions{RunID: "legacy-choice"})
-	run := h.run(d, map[string]string{"skillsRoot": oldRoot})
+	if err := os.WriteFile(filepath.Join(oldRoot, "p.md"), []byte("root "+oldRoot), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(newRoot, "p.md"), []byte("root "+newRoot), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarnessOpts(t, d, nil, wf.EngineOptions{RunID: "legacy-choice", Assets: oldRoot})
+	run := h.run(d, nil)
 	h.next(run)
 	t.Chdir(filepath.Dir(newRoot))
 	e := wf.NewEngine(h.j, h.reg, wf.EngineOptions{Defs: []*wf.Def{d}, Adopt: true, Assets: filepath.Base(newRoot)}).(*wf.Engine)
@@ -43,7 +67,7 @@ func TestLegacyAssetChoiceIsJournaledEvenWithoutHashChange(t *testing.T) {
 	}
 	var data wf.MigratedData
 	_ = json.Unmarshal(recs[0].Data, &data)
-	if data.Assets != newRoot || data.FromHash != data.ToHash {
+	if data.AssetSource != wf.AssetSourceExternal || data.Assets != newRoot || data.FromHash != data.ToHash {
 		t.Fatalf("wrong asset choice record: %+v", data)
 	}
 	e = wf.NewEngine(h.j, h.reg, wf.EngineOptions{Defs: []*wf.Def{d}}).(*wf.Engine)
@@ -70,7 +94,7 @@ func adoptDef(prompt string, otherOut, endFirst bool) *wf.Def {
 		if end == nil {
 			end = wf.NewTerminal[mEnd](d, wf.Success)
 		}
-		a.Spec(wf.PromptText(prompt), wf.Retry[mOld](wf.Const(2), a.To(end, "x")))
+		a.Spec(wftest.PromptText(prompt), wf.Retry[mOld](wf.Const(2), a.To(end, "x")))
 		next := a.To(end, "done")
 		a.Route(func(aOut2, wf.Ctx) wf.Edge[mOld] { return next }, next)
 		return d
@@ -79,7 +103,7 @@ func adoptDef(prompt string, otherOut, endFirst bool) *wf.Def {
 	if end == nil {
 		end = wf.NewTerminal[mEnd](d, wf.Success)
 	}
-	a.Spec(wf.PromptText(prompt), wf.Retry[mOld](wf.Const(2), a.To(end, "x")))
+	a.Spec(wftest.PromptText(prompt), wf.Retry[mOld](wf.Const(2), a.To(end, "x")))
 	next := a.To(end, "done")
 	a.Route(func(eOut, wf.Ctx) wf.Edge[mOld] { return next }, next)
 	return d
@@ -318,14 +342,18 @@ func TestAgentResumeAdoptOfAStoppedRunAppendsNothing(t *testing.T) {
 }
 
 func TestDeclaredMigrationJournalsAssetChoice(t *testing.T) {
-	old := promptHashDef("old {{skillsRoot}}")
-	old.Param("skillsRoot")
-	next := promptHashDef("new {{skillsRoot}}")
-	next.Param("skillsRoot")
+	old := adoptAssetDef("recording", "embedded v1").Version(1)
+	next := adoptAssetDef("recording", "embedded v2").Version(2)
 	next.Migrations(wf.Migration{FromHash: old.Hash(), ToHash: next.Hash()})
 	oldRoot, newRoot := t.TempDir(), t.TempDir()
-	h := newHarnessOpts(t, old, nil, wf.EngineOptions{RunID: "migration-assets"})
-	run := h.run(old, map[string]string{"skillsRoot": oldRoot})
+	if err := os.WriteFile(filepath.Join(oldRoot, "p.md"), []byte("old "+oldRoot), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(newRoot, "p.md"), []byte("new "+newRoot), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarnessOpts(t, old, nil, wf.EngineOptions{RunID: "migration-assets", Assets: oldRoot})
+	run := h.run(old, nil)
 	h.next(run)
 	e := wf.NewEngine(h.j, h.reg, wf.EngineOptions{Defs: []*wf.Def{next}, Adopt: true, Assets: newRoot}).(*wf.Engine)
 	if err := e.Resume(run); err != nil {
@@ -339,7 +367,7 @@ func TestDeclaredMigrationJournalsAssetChoice(t *testing.T) {
 	if err := json.Unmarshal(recs[0].Data, &data); err != nil {
 		t.Fatal(err)
 	}
-	if data.Assets != newRoot {
+	if data.AssetSource != wf.AssetSourceExternal || data.Assets != newRoot {
 		t.Errorf("migration lost explicit assets: %+v", data)
 	}
 	e = wf.NewEngine(h.j, h.reg, wf.EngineOptions{Defs: []*wf.Def{next}}).(*wf.Engine)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -68,6 +69,9 @@ func itemChild() Child[wItem, wRes] {
 // validDef exercises every kind; it must lint clean.
 func validDef() *Def {
 	d := New("valid").Version(2)
+	assets := d.bindAssets(fstest.MapFS{
+		"prompts/write.md": &fstest.MapFile{Data: []byte("Write {{epic}}.\n")},
+	})
 	epic := d.Param("epic")
 	rounds := d.Counter("rounds")
 	merge := d.Lock("merge", LockRun)
@@ -88,7 +92,7 @@ func validDef() *Def {
 
 	toRun := write.To(run, "written")
 	giveUp := write.To(stop, "gave up")
-	write.Spec(PromptFile("prompts/write.md", epic),
+	write.Spec(PromptFile(assets.File("prompts/write.md"), epic),
 		Retry(Const(3).Plus(Count(rounds)), giveUp),
 		Checkf("has verdict", func(wOut, Ctx) error { return nil }))
 	write.RouteCases(Cases(func(o wOut) wVerdict { return o.V }, verdicts,
@@ -342,24 +346,30 @@ func TestMainSubcommands(t *testing.T) {
 
 func TestOwnArtifactIsAValidPromptInput(t *testing.T) {
 	d := New("own")
+	assets := d.bindAssets(fstest.MapFS{
+		"p.md": &fstest.MapFile{Data: []byte("prompt\n")},
+	})
 	a := NewAgent[wWrite, string](d)
 	end := NewTerminal[wFin](d, Success)
 	d.OnFailure(Blocked, end)
 	spec := NewArtifact[string](a, "spec", "spec.md")
 	out := a.To(end, "done")
-	a.Spec(PromptFile("p.md", spec), Retry(Const(1), out))
+	a.Spec(PromptFile(assets.File("p.md"), spec), Retry(Const(1), out))
 	a.Route(func(string, Ctx) Edge[wWrite] { return out }, out)
 	if ps := d.Lint(); len(ps) != 0 {
 		t.Fatalf("problems: %v", ps)
 	}
 	// and an artifact produced only downstream is still unresolved
 	d2 := New("late")
+	assets2 := d2.bindAssets(fstest.MapFS{
+		"p.md": &fstest.MapFile{Data: []byte("prompt\n")},
+	})
 	b := NewAgent[wWrite, string](d2)
 	c := NewAgent[wRun, string](d2)
 	e2 := NewTerminal[wFin](d2, Success)
 	late := NewArtifact[string](c, "late", "late.md")
 	bc, ce := b.To(c, "next"), c.To(e2, "done")
-	b.Spec(PromptFile("p.md", late), Retry(Const(1), bc))
+	b.Spec(PromptFile(assets2.File("p.md"), late), Retry(Const(1), bc))
 	b.Route(func(string, Ctx) Edge[wWrite] { return bc }, bc)
 	c.Spec(PromptText("c"), Retry(Const(1), ce))
 	c.Route(func(string, Ctx) Edge[wRun] { return ce }, ce)

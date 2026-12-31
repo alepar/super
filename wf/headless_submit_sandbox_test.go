@@ -15,6 +15,7 @@ import (
 
 	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -83,13 +84,10 @@ func buildHSSDef(t *testing.T, name string, useTemplate bool, family wf.Family, 
 	d.OnFailure(wf.Unavailable, stop)
 
 	if useTemplate {
-		assets := t.TempDir()
-		tmpl := "Inspect the repository and report readiness.\n"
-		if err := os.WriteFile(filepath.Join(assets, "task.tmpl.md"), []byte(tmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		d.Assets(assets)
-		a.Spec(wf.PromptTemplate("{assets}/task.tmpl.md", extraInputs...), wf.Retry[hssAsk](wf.Const(1), a.To(stop, "gave up")))
+		assets := wftest.MemAssets(d, map[string]string{
+			"task.tmpl.md": "Inspect the repository and report readiness.\n",
+		})
+		a.Spec(wf.PromptTemplate(assets.File("task.tmpl.md"), extraInputs...), wf.Retry[hssAsk](wf.Const(1), a.To(stop, "gave up")))
 	} else {
 		a.Spec(wf.PromptText("Inspect the repository and report readiness.", extraInputs...), wf.Retry[hssAsk](wf.Const(1), a.To(stop, "gave up")))
 	}
@@ -335,11 +333,6 @@ func TestReadOnlyClaudeHeadlessForkedAndFileSubmission(t *testing.T) {
 			modeName = "PromptTemplate"
 		}
 		t.Run(modeName, func(t *testing.T) {
-			assets := t.TempDir()
-			if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED_VARIANT{{else}}FRESH_VARIANT{{/if}}\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-
 			makeDef := func(childHarness string) *wf.Def {
 				d := wf.New("hss-fork")
 				scout := wf.NewAgent[hssAsk, hssReply](d)
@@ -354,8 +347,10 @@ func TestReadOnlyClaudeHeadlessForkedAndFileSubmission(t *testing.T) {
 				scout.Then(scout.To(rev, "next"))
 
 				if useTemplate {
-					d.Assets(assets)
-					rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[hssAsk2](wf.Const(1), rev.To(stop, "x")))
+					assets := wftest.MemAssets(d, map[string]string{
+						"rev.tmpl.md": "{{#if FORKED}}FORKED_VARIANT{{else}}FRESH_VARIANT{{/if}}\n",
+					})
+					rev.Spec(wf.PromptTemplate(assets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[hssAsk2](wf.Const(1), rev.To(stop, "x")))
 				} else {
 					rev.Spec(wf.PromptText("Review forked={{FORKED}}.", wf.Forked()), wf.Retry[hssAsk2](wf.Const(1), rev.To(stop, "x")))
 				}

@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 func TestPathParamsNormalizeAndResolve(t *testing.T) {
@@ -274,16 +275,15 @@ func TestOptionalPathParamNormalizeResolveLintAndTemplate(t *testing.T) {
 	}
 
 	// PromptTemplate binds OptionalPath as optional Path: absent when "", present when set.
-	assetsDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(assetsDir, "opt.tmpl.md"), []byte("{{#if present spec}}Spec: {{spec}}{{else}}No spec{{/if}}"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	tmplDef := New("opt-path-tmpl").Assets(assetsDir)
+	tmplDef := New("opt-path-tmpl")
+	assets := tmplDef.bindAssets(fstest.MapFS{
+		"opt.tmpl.md": &fstest.MapFile{Data: []byte("{{#if present spec}}Spec: {{spec}}{{else}}No spec{{/if}}")},
+	})
 	p := tmplDef.Param("spec").OptionalPath(WorkspaceRelative)
 	a := NewAgent[optPathAgent, string](tmplDef)
 	tDone := NewTerminal[runPathDone](tmplDef, Success)
 	tmplDef.OnFailure(Blocked, tDone)
-	a.Spec(PromptTemplate("{assets}/opt.tmpl.md", p), Retry(Const(1), a.To(tDone, "done")))
+	a.Spec(PromptTemplate(assets.File("opt.tmpl.md"), p), Retry(Const(1), a.To(tDone, "done")))
 	a.Then(a.To(tDone, "ok"))
 	if ps := tmplDef.Lint(); len(ps) != 0 {
 		t.Fatalf("PromptTemplate with OptionalPath linted: %v", ps)

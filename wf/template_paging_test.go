@@ -10,6 +10,7 @@ import (
 
 	ha "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 const (
@@ -61,7 +62,7 @@ func TestPagedDataBlockThatFitsStaysFenced(t *testing.T) {
 	const fence = "````"
 	block := dataLabel + "\n\n" + fence + "\n" + strings.Repeat(dataRow+"\n", 40) + fence
 	source := "Read the supplied data.\n\n" + strings.Repeat("Some guidance before the data. ", 80) + "\n\n" + block + "\n\nContinue after the data."
-	d, _ := simple("paged-data-fits", wf.PromptText(source))
+	d, _ := simple("paged-data-fits", wftest.PromptText(source))
 	all, files := pagedData(t, d)
 	if strings.Count(all, block+"\n") != 1 || strings.Count(all, dataRow) != 40 {
 		t.Fatalf("the data block was changed or cut across pages:\n%s", all)
@@ -78,19 +79,19 @@ func TestPagedDataBlockThatFitsNoPageGoesToAFile(t *testing.T) {
 	const fence = "````"
 	rows := strings.Repeat(dataRow+"\n", 450)
 	source := "Read the supplied data.\n\n" + dataLabel + "\n\n" + fence + "\n" + rows + fence + "\n\nContinue after the data."
-	d, _ := simple("paged-data-spills", wf.PromptText(source))
+	d, _ := simple("paged-data-spills", wftest.PromptText(source))
 	checkDataFile(t, d, strings.TrimSuffix(rows, "\n"), ".txt")
 }
 
 // The same for a typed template's untrusted value, whose fence is as long
 // as its longest backtick run needs: the file holds the value itself.
 func TestPagedTemplateDataGoesToAFileRaw(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, root, "data.tmpl.md", "Read the supplied data.\n\n{{data}}\n\nContinue after the data.")
 	data := strings.Repeat(dataRow+"\n", 450) + strings.Repeat("`", ha.PromptEnvelopeFor("", nil).Columns+30)
-	prompt := wf.PromptTemplate("{assets}/data.tmpl.md", wf.Untrusted("data", wf.Bound("data", data)))
-	d, _ := simple("paged-typed-template-data", prompt)
-	d.Assets(root)
+	d := templatePreviewDef("paged-typed-template-data", map[string]string{
+		"data.tmpl.md": "Read the supplied data.\n\n{{data}}\n\nContinue after the data.",
+	}, func(assets wf.AssetSet) wf.Prompt {
+		return wf.PromptTemplate(assets.File("data.tmpl.md"), wf.Untrusted("data", wf.Bound("data", data)))
+	})
 	checkDataFile(t, d, data, ".txt")
 }
 
@@ -156,16 +157,16 @@ type wideContractOut struct {
 
 func wideContractDef(t *testing.T, form wf.ContractForm) *wf.Def {
 	t.Helper()
-	root := t.TempDir()
-	writeFile(t, root, "wide.tmpl.md", "Produce the full output.\n\n{{@contract}}\n\n{{@submission}}\n")
 	d := wf.New("wide-contract")
 	d.ContractForm(form)
-	d.Assets(root)
+	assets := wftest.MemAssets(d, map[string]string{
+		"wide.tmpl.md": "Produce the full output.\n\n{{@contract}}\n\n{{@submission}}\n",
+	})
 	a := wf.NewAgent[wideContractState, wideContractOut](d)
 	done := wf.NewTerminal[wideContractDone](d, wf.Success)
 	d.OnFailure(wf.Blocked, done)
 	toDone := a.To(done, "done")
-	a.Spec(wf.PromptTemplate("{assets}/wide.tmpl.md"), wf.Retry[wideContractState](wf.Const(1), toDone))
+	a.Spec(wf.PromptTemplate(assets.File("wide.tmpl.md")), wf.Retry[wideContractState](wf.Const(1), toDone))
 	a.Then(toDone)
 	return d
 }

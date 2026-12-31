@@ -4,11 +4,15 @@
 package gatedchain
 
 import (
+	"embed"
 	"fmt"
 
 	"github.com/alepar/super/fsx"
 	"github.com/alepar/super/wf"
 )
+
+//go:embed assets
+var rawAssets embed.FS
 
 // State marker types; the state names derive from them.
 type (
@@ -41,6 +45,7 @@ var outlineSchema = fsx.Schema{Name: "outline", Path: "schemas/outline.schema.js
 // Definition builds the chain. wf.Main registration lives in cmd/workflow.
 func Definition() *wf.Def {
 	d := wf.New("gatedchain").Version(1)
+	assets := d.Assets(rawAssets, "assets")
 	topic := d.Param("topic")
 	d.RunKey(topic)
 	vetExits := wf.NewEnum(d, "vet-exit", vetOK, vetFailed)
@@ -54,7 +59,7 @@ func Definition() *wf.Def {
 
 	// The schema is checked by the executor (an Observation), not by a closure
 	// that shells out; the check only reads the declared result.
-	draft.Spec(wf.PromptFile("prompts/draft-outline.md", topic),
+	draft.Spec(wf.PromptFile(assets.File("draft-outline.md"), topic),
 		wf.Retry[Draft](wf.Const(2), draft.To(schemaBad, "outline fails schema twice")).
 			OnClass(wf.Blocked, draft.To(schemaBad, "blocked")),
 		wf.Checkf("outline matches schema", func(o Outline, c wf.Ctx) error {

@@ -570,7 +570,7 @@ exec "$@" feature-goal-check {goal-check-command} {artifact.goal_test.go} (in {i
 gatedchain v1 — 6 states, start: Draft
 
 ▶ Draft              agent → Outline
-      prompt: prompts/draft-outline.md
+      prompt: {assets}/draft-outline.md
       inputs: param topic
       checks: outline matches schema
       observes: fsx.schema_check path="{run}/outline.json" schema=fsx.Schema{Name: "outline", Path: "schemas/outline.schema.json"}
@@ -1535,7 +1535,7 @@ dispatch sha256:b3c2c686f7c1720b
 escalation sha256:5545634d29c31bdb
 fanout sha256:b6a7563019c40566
 feature sha256:8a4b9c74d205baa9
-gatedchain sha256:decdbb9adc68355c
+gatedchain sha256:5cf28a4cfd0512b7
 mcpgw-demo sha256:3a3f3bbd129c6f9f
 noprogress sha256:e4fdf066f33c68a1
 orchestrator sha256:0c28f4c9146fc87a
@@ -1593,6 +1593,7 @@ ok  	github.com/alepar/super/harness
 ok  	github.com/alepar/super/harness/agytest
 ?   	github.com/alepar/super/internal/foldcheck	[no test files]
 ?   	github.com/alepar/super/internal/harnessfixture	[no test files]
+?   	github.com/alepar/super/internal/raw	[no test files]
 ok  	github.com/alepar/super/internal/safefs
 ?   	github.com/alepar/super/internal/testgit	[no test files]
 ok  	github.com/alepar/super/mcpgw

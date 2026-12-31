@@ -3,8 +3,6 @@ package wf_test
 import (
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -12,6 +10,7 @@ import (
 
 	"github.com/alepar/super/examples/router"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 // State marker types for the engine tests.
@@ -202,10 +201,11 @@ func TestWithCopyIsACandidate(t *testing.T) {
 
 func TestPromptOffCandidatesBlocked(t *testing.T) {
 	d := wf.New("poff")
+	assets := wftest.MemAssets(d, map[string]string{"prompts/a.md": "a", "prompts/b.md": "b"})
 	wf.Typed[eItem, eRes](d)
 	a := wf.NewAgent[eA, eOut](d)
 	done, bad := twoTerminals(d)
-	a.Spec(wf.PromptFor(func(eItem) string { return "prompts/nope.md" }, []string{"prompts/a.md", "prompts/b.md"}),
+	a.Spec(wf.PromptFor(func(eItem) wf.AssetFile { return assets.File("prompts/nope.md") }, []wf.AssetFile{assets.File("prompts/a.md"), assets.File("prompts/b.md")}),
 		wf.Retry[eA](wf.Const(2), a.To(bad, "x")))
 	next := a.To(done, "done")
 	a.Route(func(eOut, wf.Ctx) wf.Edge[eA] { return next }, next)
@@ -224,18 +224,16 @@ func TestPromptOffCandidatesBlocked(t *testing.T) {
 
 func TestInstructionHintsAndPromptFor(t *testing.T) {
 	ws := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(ws, "prompts"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ws, "prompts", "a.md"), []byte("Review the {{topic}} work."), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	d := wf.New("hints")
+	assets := wftest.MemAssets(d, map[string]string{
+		"prompts/a.md": "Review the {{topic}} work.",
+		"prompts/b.md": "Other prompt.",
+	})
 	wf.Typed[eItem, eRes](d)
 	topic := d.Param("topic")
 	a := wf.NewAgent[eA, eOut](d)
 	done, bad := twoTerminals(d)
-	a.Spec(wf.PromptFor(func(eItem) string { return "prompts/a.md" }, []string{"prompts/a.md", "prompts/b.md"}, topic),
+	a.Spec(wf.PromptFor(func(eItem) wf.AssetFile { return assets.File("prompts/a.md") }, []wf.AssetFile{assets.File("prompts/a.md"), assets.File("prompts/b.md")}, topic),
 		wf.Retry[eA](wf.Const(2), a.To(bad, "x")))
 	a.Dispatch(wf.Model("opus"), wf.Effort("high"), wf.AgentType("reviewer"))
 	next := a.To(done, "done")
@@ -832,11 +830,12 @@ func TestComputeOutOfCasesStaysBlocked(t *testing.T) {
 
 func TestPromptRefRecordsWithoutRunDirBlocksNamingRunDir(t *testing.T) {
 	d := wf.New("precs")
+	assets := wftest.MemAssets(d, nil)
 	wf.Typed[eItem, eRes](d)
 	a := wf.NewAgent[eA, eOut](d)
 	done, bad := twoTerminals(d)
-	ref := "{records}/prompt.md"
-	a.Spec(wf.PromptFor(func(eItem) string { return ref }, []string{ref}),
+	ref := assets.File("{records}/prompt.md")
+	a.Spec(wf.PromptFor(func(eItem) wf.AssetFile { return ref }, []wf.AssetFile{ref}),
 		wf.Retry[eA](wf.Const(2), a.To(bad, "x")))
 	next := a.To(done, "done")
 	a.Route(func(eOut, wf.Ctx) wf.Edge[eA] { return next }, next)

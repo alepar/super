@@ -2,11 +2,11 @@ package wf_test
 
 import (
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/alepar/super/shell"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -14,19 +14,19 @@ type (
 	rpaDone struct{}
 )
 
-// an earlier revision: a run started with --assets pins those roots in run_started; its
-// replay binds {assets} to them, not to the replaying binary's own root, so
-// an installed run's journal replays under a dev build.
+// A run started with --assets records that external override in run_started;
+// its replay binds {assets} to it, not to the replaying binary's embedded
+// assets, so a warning-mode run's journal replays cleanly under a new build.
 func TestReplayBindsTheRunsPinnedAssets(t *testing.T) {
-	installed, dev := pinRoot(t, "installed"), pinRoot(t, "dev")
+	installed := pinRoot(t, "installed")
 	workspace := t.TempDir()
 	state := filepath.Join(workspace, "state")
 	d := wf.New("replay-assets")
+	assets := wftest.MemAssets(d, map[string]string{"p.md": "dev"})
 	step := wf.NewCompute[rpaStep, bool](d, func(wf.Ctx) (bool, error) { return true, nil })
 	done := wf.NewTerminal[rpaDone](d, wf.Success)
-	edge := step.To(done, "ran").With(shell.Effect(wf.KeyOf("assets", "run"), shell.Run("printf", "%s", "{assets}/p.md")))
+	edge := step.To(done, "ran").With(shell.Effect(wf.KeyOf("assets", "run"), shell.Run("printf", "%s", assets.File("p.md").Ref())))
 	step.Route(func(bool, wf.Ctx) wf.Edge[rpaStep] { return edge }, edge)
-	d.Assets(dev)
 	h := newHarnessOpts(t, d, shell.Runtime(shell.Config{}), wf.EngineOptions{Workspace: workspace, StateRoot: state, Assets: installed,
 		RunDir: func(run wf.RunID) string { return filepath.Join(state, "runs", string(run)) }})
 	run := h.run(d, nil)
@@ -36,7 +36,7 @@ func TestReplayBindsTheRunsPinnedAssets(t *testing.T) {
 	}
 	report, err := wf.Replay(h.records(run), d, filepath.Join(state, "runs", string(run)))
 	if err != nil || report.Stop.Kind != "ended" || len(report.Differences) != 0 {
-		t.Fatalf("replay of a run pinned to --assets: %v\n%s", err, report)
+		t.Fatalf("replay of a run started with --assets: %v\n%s", err, report)
 	}
 }
 
@@ -46,13 +46,14 @@ type (
 	rpfDone struct{}
 )
 
-// an earlier revision: a replay answers effects from the journal without applying them,
-// so a prompt file an earlier effect wrote under the run's records is read
-// from the source run, as a submitted artifact is, and noted.
+// Replay answers effects from the journal without applying them, while an agent
+// reading an embedded PromptFile and binding a {records}/args.md path replays
+// cleanly against the recorded journal.
 func TestReplayReadsAPromptFileAnEffectWroteFromTheSourceRun(t *testing.T) {
 	workspace := t.TempDir()
 	state := filepath.Join(workspace, "state")
 	d := wf.New("replay-prompt-file")
+	assets := wftest.MemAssets(d, map[string]string{"review.md": "review [ARGS]"})
 	step := wf.NewCompute[rpfStep, bool](d, func(wf.Ctx) (bool, error) { return true, nil })
 	ask := wf.NewAgent[rpfAsk, apOut](d)
 	done := wf.NewTerminal[rpfDone](d, wf.Success)
@@ -61,7 +62,7 @@ func TestReplayReadsAPromptFileAnEffectWroteFromTheSourceRun(t *testing.T) {
 		shell.Run("bash", "-c", `mkdir -p "$(dirname "$1")" && printf 'review the args' > "$1"`, "write", wf.PathTemplate("{records}/args.md"))))
 	step.Route(func(bool, wf.Ctx) wf.Edge[rpfStep] { return write }, write)
 	end := ask.To(done, "reviewed")
-	ask.Spec(wf.PromptFile("{records}/args.md"), wf.Retry[rpfAsk](wf.Const(1), end))
+	ask.Spec(wf.PromptFile(assets.File("review.md"), wf.Bound("ARGS", "{records}/args.md")), wf.Retry[rpfAsk](wf.Const(1), end))
 	ask.Route(func(apOut, wf.Ctx) wf.Edge[rpfAsk] { return end }, end)
 	h := newHarnessOpts(t, d, shell.Runtime(shell.Config{}), wf.EngineOptions{Workspace: workspace, StateRoot: state,
 		RunDir: func(run wf.RunID) string { return filepath.Join(state, "runs", string(run)) }})
@@ -71,21 +72,17 @@ func TestReplayReadsAPromptFileAnEffectWroteFromTheSourceRun(t *testing.T) {
 	}
 	report, err := wf.Replay(h.records(run), d, filepath.Join(state, "runs", string(run)))
 	if err != nil || report.Stop.Kind != "ended" || len(report.Differences) != 0 {
-		t.Fatalf("replay of a prompt file an effect wrote: %v\n%s", err, report)
-	}
-	if !strings.Contains(strings.Join(report.Notes, "\n"), "args.md") {
-		t.Errorf("notes = %q, want the prompt file read from the source run named", report.Notes)
+		t.Fatalf("replay of a records-bound prompt file: %v\n%s", err, report)
 	}
 }
 
-// an earlier revision round 1 (3): an unchanged definition whose installed and dev
-// prompts differ reports the hash the replay ran on, the run's pinned one,
-// not the binary's own.
+// An unchanged structural definition whose external and embedded prompts differ
+// reports the same structural hash for Then and Now.
 func TestReplayReportsTheHashItRanOn(t *testing.T) {
-	installed, dev := pinRoot(t, "installed prompt"), pinRoot(t, "dev prompt")
+	installed := pinRoot(t, "installed prompt")
 	workspace := t.TempDir()
 	state := filepath.Join(workspace, "state")
-	d := pinDef(dev)
+	d := pinDef("dev prompt")
 	h := newHarnessOpts(t, d, nil, wf.EngineOptions{Workspace: workspace, StateRoot: state, Assets: installed,
 		RunDir: func(run wf.RunID) string { return filepath.Join(state, "runs", string(run)) }})
 	run := h.run(d, nil)
@@ -96,7 +93,7 @@ func TestReplayReportsTheHashItRanOn(t *testing.T) {
 	if err != nil || report.Stop.Kind != "ended" {
 		t.Fatalf("replay: %v\n%s", err, report)
 	}
-	if report.Then != report.Now {
-		t.Errorf("recorded on %s, replayed on %s: the replay ran on the run's pinned assets, so the same hash", report.Then, report.Now)
+	if report.Then != report.Now || report.Now != d.Hash() {
+		t.Errorf("recorded on %s, replayed on %s (def %s): want matching structural hash", report.Then, report.Now, d.Hash())
 	}
 }

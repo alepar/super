@@ -2000,7 +2000,7 @@ coordinator's next `next` shows where the run went.
 | exit 2 | usage | bad flags, unknown subcommand, unknown definition, missing required param, malformed --model-map, lint failure, or a host preflight refusal (stderr `refused: <check>: <cause>` then `fix: <remedy>`) |
 | exit 3 | unknown-run | no journal for the run id |
 | exit 4 | rejected | stale or superseded token, an answer outside the Enum, or no such open gate or effect |
-| exit 5 | refused | output malformed or refused: done spends the attempt (a fresh one is issued while retry remains, else the state takes its failure route); validate records nothing, and the child fixes its output and validates again. No file at the allocated output: the first such done keeps the attempt open, and the child writes the file and runs done again; a second on the same attempt spends it. A child verb (`prompt`, `validate`, `done`, `failed`) passed a mismatched `--assets` also exits 5 with the attempt open; omit `--assets`, since the journal already pins the run's asset roots |
+| exit 5 | refused | output malformed or refused: done spends the attempt (a fresh one is issued while retry remains, else the state takes its failure route); validate records nothing, and the child fixes its output and validates again. No file at the allocated output: the first such done keeps the attempt open, and the child writes the file and runs done again; a second on the same attempt spends it |
 | exit 6 | infrastructure | journal or definition-hash error, or a call that became busy after it had already recorded something (it names what, and the command to run next) |
 | exit 7 | ended | wf next found the run ended (its single ended instruction names the terminal, outcome and cause) or stopped (its single stopped instruction): the loop ends |
 | exit 8 | check-failed | check found structural lint, calibration, simulation or coverage problems |
@@ -2190,10 +2190,19 @@ Inspection verbs run over the registered definitions and need no run:
 `workflow version [--json]` prints this binary's build stamp: the source of the
 engine and of the workflow (version, revision, modified flag, each marked `vcs`,
 `module`, `declared` or unknown), the Go toolchain and target, and the
-journal format. Every run records the stamp of the binary that created it in
-`run_started`. `status --full` prints it on a `build:` line, and adds `this
-binary differs: <what>` when another build reads the run. That line is a note
-for people, not a refusal.
+journal format. Every run records the stamp of the binary that created it (and
+its executable SHA-256) in `run_started`. `status --full` prints it on a
+`build:` line, and adds `this binary differs: <what>` when another build reads
+the run; driving verbs also warn on stderr when the binary's build stamp or
+dirty-tree executable hash diverges mid-run. That warning is informational,
+not a refusal.
+
+`workflow assets extract [--def <name>] --out <dir> [--force]`
+extracts a definition's compile-time embedded prompts, scripts, and asset
+directories to `<dir>` for local iteration. Passing `--assets <dir>` on run or
+driving verbs overrides embedded assets in warning mode (edits are not
+hash-pinned, and `status` reports `assets: external (<dir>)` instead of
+`assets: embedded`).
 
 The generic CLI verb `workflow check <definition>` runs structural lint,
 check-example calibration and deterministic simulation without a model.

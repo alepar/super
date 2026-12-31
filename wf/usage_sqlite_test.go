@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/alepar/super/harness"
@@ -1007,25 +1008,23 @@ func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 
 	type scoutStep struct{}
 	const seedTmpl = "{{#if FORKED}}Your lane is {{lane}}.{{else}}Review lane {{lane}}.{{/if}}\n"
-	assets := t.TempDir()
-	if err := os.WriteFile(filepath.Join(assets, "lane.tmpl.md"), []byte(seedTmpl), 0o600); err != nil {
-		t.Fatal(err)
-	}
 
 	child := New("seed-child")
+	childAssets := child.bindAssets(fstest.MapFS{
+		"lane.tmpl.md": &fstest.MapFile{Data: []byte(seedTmpl)},
+	})
 	ca := NewAgent[childStep, ans](child)
 	ca.n.labels = []string{"shared-lbl"}
 	okT := NewTerminal[childOK](child, Success)
 	Yield(okT, func(Ctx) ans { return ans{OK: true} })
 	stopT := NewTerminal[childStop](child, Stopped)
 	ca.Spec(
-		PromptTemplate("{assets}/lane.tmpl.md", Forked(), Label("lane", Bound("lane", "security"))),
+		PromptTemplate(childAssets.File("lane.tmpl.md"), Forked(), Label("lane", Bound("lane", "security"))),
 		Retry[childStep](Const(1), ca.To(stopT, "exhausted")),
 	)
 	toOK := ca.To(okT, "ok")
 	ca.Route(func(ans, Ctx) Edge[childStep] { return toOK }, toOK)
 	ca.Dispatch(ModelTier(TierLight), OnFamily(FamilyNamed("claude")))
-	child.Assets(assets)
 
 	def := New("seed-usage").Labels("common-root")
 	scout := NewAgent[scoutStep, ans](def)
@@ -1041,7 +1040,6 @@ func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 	scout.Dispatch(ModelTier(TierTop), OnFamily(FamilyNamed("claude")))
 	m.Dispatch(ForkFrom(scout))
 	m.Join(AllOK(), m.To(done, "done"), m.To(stopped, "partial"))
-	def.Assets(assets)
 
 	binDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\n"), 0o755); err != nil {

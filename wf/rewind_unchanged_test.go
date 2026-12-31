@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -21,10 +22,11 @@ type (
 
 // ruKnobs are the ways ruDef's versions differ.
 type ruKnobs struct {
-	reviewPrompt string
-	approveLabel string
-	acceptBad    bool   // the route's body: a closure-only change
-	needsParam   string // the review prompt binds this param
+	reviewPrompt    string
+	reviewAssetBody string // when non-empty, uses embedded PromptFile instead of inline PromptText
+	approveLabel    string
+	acceptBad       bool   // the route's body: a closure-only change
+	needsParam      string // the review prompt binds this param
 }
 
 // ruDef is a drafter and a reviewer whose route approves "good" (and "bad"
@@ -50,7 +52,12 @@ func ruDef(k ruKnobs) *wf.Def {
 		inputs = append(inputs, wf.As("extra", d.Param(k.needsParam)))
 		prompt += " {{extra}}"
 	}
-	review.Spec(wf.PromptText(prompt, inputs...), wf.Retry(wf.Const(1), review.To(stop, "review gave up")))
+	if k.reviewAssetBody != "" {
+		assets := wftest.MemAssets(d, map[string]string{"review.md": k.reviewAssetBody})
+		review.Spec(wf.PromptFile(assets.File("review.md"), inputs...), wf.Retry(wf.Const(1), review.To(stop, "review gave up")))
+	} else {
+		review.Spec(wftest.PromptText(prompt, inputs...), wf.Retry(wf.Const(1), review.To(stop, "review gave up")))
+	}
 	ok := review.To(done, k.approveLabel)
 	no := review.To(stop, "rejected").Ends(wf.Stopped, "the reviewer rejects the draft")
 	accept := k.acceptBad
@@ -110,17 +117,24 @@ func carryOn(t *testing.T, h *harness, v2 *wf.Def, fork wf.RunID, state, answer 
 
 func TestRewindUnchangedCutsBeforeTheFirstChangedState(t *testing.T) {
 	for _, c := range []struct {
-		name string
-		v2   ruKnobs
-		why  string
+		name     string
+		v1       ruKnobs
+		v2       ruKnobs
+		sameHash bool
+		why      string
 	}{
-		{"prompt edit", ruKnobs{reviewPrompt: "review carefully {{d}}"}, "prompt"},
-		{"edge edit", ruKnobs{approveLabel: "accepted"}, "edges"},
+		{name: "prompt edit", v2: ruKnobs{reviewPrompt: "review carefully {{d}}"}, why: "prompt"},
+		{name: "embedded asset edit", v1: ruKnobs{reviewAssetBody: "review {{d}}"}, v2: ruKnobs{reviewAssetBody: "review carefully {{d}}"}, sameHash: true, why: "prompt"},
+		{name: "edge edit", v2: ruKnobs{approveLabel: "accepted"}, why: "edges"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			h := ruStopped(t, ruDef(ruKnobs{}))
+			v1 := ruDef(c.v1)
+			h := ruStopped(t, v1)
 			run := ruRunID(t, h)
 			v2 := ruDef(c.v2)
+			if c.sameHash && v1.Hash() != v2.Hash() {
+				t.Fatalf("expected asset prose edit to keep structural Hash() equal: %s vs %s", v1.Hash(), v2.Hash())
+			}
 			rep, err := ruEngine(h, v2, false).RewindUnchanged(run, nil, "")
 			if err != nil {
 				t.Fatal(err)

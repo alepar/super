@@ -13,6 +13,7 @@ import (
 
 	ha "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type modelClassAgent struct{}
@@ -105,17 +106,13 @@ func TestModelClassInputInPromptTemplate(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			d := wf.New("model-class-" + tc.name)
-			assetsDir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(assetsDir, "work.tmpl.md"), []byte(tmpl), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			d.Assets(assetsDir)
+			assets := wftest.MemAssets(d, map[string]string{"work.tmpl.md": tmpl})
 
 			a := wf.NewAgent[modelClassAgent, string](d)
 			done, bad := twoTerminals(d)
 			d.OnFailure(wf.Blocked, bad)
 			a.Spec(
-				wf.PromptTemplate("{assets}/work.tmpl.md", wf.ModelClass()),
+				wf.PromptTemplate(assets.File("work.tmpl.md"), wf.ModelClass()),
 				wf.Retry[modelClassAgent](wf.Const(1), a.To(bad, "exhausted")),
 			)
 			a.Dispatch(wf.ModelTier(tc.tier))
@@ -173,16 +170,14 @@ func TestModelClassInputInPromptTextAndLintRejection(t *testing.T) {
 
 	t.Run("LintRejectsUnknownEnumCase", func(t *testing.T) {
 		d := wf.New("model-class-bad-enum")
-		assetsDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(assetsDir, "bad.tmpl.md"), []byte("{{#if MODEL_CLASS is bogus}}\nx\n{{/if}}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		d.Assets(assetsDir)
+		assets := wftest.MemAssets(d, map[string]string{
+			"bad.tmpl.md": "{{#if MODEL_CLASS is bogus}}\nx\n{{/if}}\n",
+		})
 		a := wf.NewAgent[modelClassAgent, string](d)
 		done, bad := twoTerminals(d)
 		d.OnFailure(wf.Blocked, bad)
 		a.Spec(
-			wf.PromptTemplate("{assets}/bad.tmpl.md", wf.ModelClass()),
+			wf.PromptTemplate(assets.File("bad.tmpl.md"), wf.ModelClass()),
 			wf.Retry[modelClassAgent](wf.Const(1), a.To(bad, "exhausted")),
 		)
 		a.Then(a.To(done, "ok"))
@@ -208,18 +203,17 @@ CLASS=unknown
 
 func modelClassDef(t *testing.T, name string, useTemplate, bindClass bool) (*wf.Def, string) {
 	t.Helper()
+	d := wf.New(name)
 	var spec wf.Prompt
-	var assetsDir string
 	if useTemplate {
-		assetsDir = t.TempDir()
 		src := "Plain template.\n"
-		inputs := []wf.Input(nil)
+		var inputs []wf.Input
 		if bindClass {
 			src = modelClassBranchTemplate
 			inputs = []wf.Input{wf.ModelClass()}
 		}
-		writeFile(t, assetsDir, "work.tmpl.md", src)
-		spec = wf.PromptTemplate("{assets}/work.tmpl.md", inputs...)
+		assets := wftest.MemAssets(d, map[string]string{"work.tmpl.md": src})
+		spec = wf.PromptTemplate(assets.File("work.tmpl.md"), inputs...)
 	} else {
 		if bindClass {
 			spec = wf.PromptText("CLASS={{MODEL_CLASS}}", wf.ModelClass())
@@ -227,11 +221,12 @@ func modelClassDef(t *testing.T, name string, useTemplate, bindClass bool) (*wf.
 			spec = wf.PromptText("Plain text.")
 		}
 	}
-	d, a := simple(name, spec)
+	a := wf.NewAgent[eA, eOut](d)
+	done, bad := twoTerminals(d)
+	a.Spec(spec, wf.Retry[eA](wf.Const(2), a.To(bad, "gave up")))
+	next := a.To(done, "done")
+	a.Route(func(eOut, wf.Ctx) wf.Edge[eA] { return next }, next)
 	a.Dispatch(wf.ModelTier(wf.TierStandard))
-	if assetsDir != "" {
-		d.Assets(assetsDir)
-	}
 	return d, "eA"
 }
 
@@ -676,18 +671,15 @@ type (
 )
 
 func TestControlInputsNeverLeakIntoInputsBlock(t *testing.T) {
-	buildTemplateForRoot := func(t *testing.T, name, tmpl string, inputs ...wf.Input) (*wf.Def, string) {
+	buildTemplateForRoot := func(t *testing.T, name, tmpl string, inputs ...wf.Input) *wf.Def {
 		t.Helper()
-		assetsDir := t.TempDir()
-		writeFile(t, assetsDir, "multi.tmpl.md", tmpl)
-
 		child := wf.New(name + "-child")
-		child.Assets(assetsDir)
+		cAssets := wftest.MemAssets(child, map[string]string{"multi.tmpl.md": tmpl})
 		a := wf.NewAgent[mcSecAgent, mcSecOut](child)
 		cDone, cBad := twoTerminals(child)
 		child.OnFailure(wf.Blocked, cBad)
 		a.Spec(
-			wf.PromptTemplateFor(func(it mcSecItem) string { return it.Section }, "{assets}/multi.tmpl.md", []string{"secA", "secB"}, inputs...),
+			wf.PromptTemplateFor(func(it mcSecItem) string { return it.Section }, cAssets.File("multi.tmpl.md"), []string{"secA", "secB"}, inputs...),
 			wf.Retry[mcSecAgent](wf.Const(1), a.To(cBad, "exhausted")),
 		)
 		a.Dispatch(wf.ModelTier(wf.TierLight))
@@ -697,14 +689,13 @@ func TestControlInputsNeverLeakIntoInputsBlock(t *testing.T) {
 		typedChild := wf.Typed[mcSecItem, mcSecOut](child)
 
 		root := wf.New(name)
-		root.Assets(assetsDir)
 		m := wf.NewMap[mcSecRoot](root, wf.FromValues(
 			mcSecItem{Section: "secA", Topic: "alpha"},
 			mcSecItem{Section: "secB", Topic: "beta"},
 		), func(it mcSecItem) string { return it.Section }, typedChild)
 		rDone, rBad := twoTerminals(root)
 		m.Join(wf.AllOK(), m.To(rDone, "met"), m.To(rBad, "partial"))
-		return root, assetsDir
+		return root
 	}
 
 	t.Run("PromptTemplateFor without @inputs", func(t *testing.T) {
@@ -721,7 +712,7 @@ FORKED_BRANCH
 Plain section for {{item.Topic}}.
 {{/section}}
 `
-		d, _ := buildTemplateForRoot(t, "mc-no-inputs", tmpl,
+		d := buildTemplateForRoot(t, "mc-no-inputs", tmpl,
 			wf.As("item", wf.ChildInput()),
 			wf.ModelClass(),
 			wf.Forked(),
@@ -808,7 +799,7 @@ Plain section for {{item.Topic}}.
 {{@inputs}}
 {{/section}}
 `
-		d, _ := buildTemplateForRoot(t, "mc-with-inputs", tmpl,
+		d := buildTemplateForRoot(t, "mc-with-inputs", tmpl,
 			wf.As("item", wf.ChildInput()),
 			wf.AuthorText("extra", wf.Bound("extra", "domain-note")),
 			wf.As("mc", wf.ModelClass()),
@@ -837,22 +828,22 @@ Plain section for {{item.Topic}}.
 	})
 
 	t.Run("Legacy PromptFor omits unreferenced ModelClass and Forked", func(t *testing.T) {
-		assetsDir := t.TempDir()
-		writeFile(t, assetsDir, "a.md", "Candidate A: class={{MODEL_CLASS}} forked={{FORKED}} extra={{extra}}\n")
-		writeFile(t, assetsDir, "b.md", "Candidate B only.\n")
-
 		child := wf.New("mc-legacy-child")
-		child.Assets(assetsDir)
+		cAssets := wftest.MemAssets(child, map[string]string{
+			"a.md": "Candidate A: class={{MODEL_CLASS}} forked={{FORKED}} extra={{extra}}\n",
+			"b.md": "Candidate B only.\n",
+		})
+		candAFile, candBFile := cAssets.File("a.md"), cAssets.File("b.md")
 		a := wf.NewAgent[mcSecAgent, mcSecOut](child)
 		cDone, cBad := twoTerminals(child)
 		child.OnFailure(wf.Blocked, cBad)
 		a.Spec(
-			wf.PromptFor(func(it mcSecItem) string {
+			wf.PromptFor(func(it mcSecItem) wf.AssetFile {
 				if it.Section == "secA" {
-					return "{assets}/a.md"
+					return candAFile
 				}
-				return "{assets}/b.md"
-			}, []string{"{assets}/a.md", "{assets}/b.md"},
+				return candBFile
+			}, []wf.AssetFile{candAFile, candBFile},
 				wf.Bound("extra", "domain-note"),
 				wf.ModelClass(),
 				wf.Forked(),
@@ -866,7 +857,6 @@ Plain section for {{item.Topic}}.
 		typedChild := wf.Typed[mcSecItem, mcSecOut](child)
 
 		root := wf.New("mc-legacy-root")
-		root.Assets(assetsDir)
 		m := wf.NewMap[mcSecRoot](root, wf.FromValues(
 			mcSecItem{Section: "secA"},
 			mcSecItem{Section: "secB"},

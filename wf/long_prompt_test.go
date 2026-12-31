@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 // sizedAgentDef is one agent whose prompt is text, then a terminal.
@@ -18,7 +19,7 @@ func sizedAgentDef(name, text string) *wf.Def {
 	done := wf.NewTerminal[clDone](d, wf.Success)
 	gaveUp := wf.NewTerminal[clGaveUp](d, wf.Stopped)
 	d.OnFailure(wf.Blocked, gaveUp)
-	a.Spec(wf.PromptText(text), wf.Retry[clAsk](wf.Const(2), a.To(gaveUp, "gave up")))
+	a.Spec(wftest.PromptText(text), wf.Retry[clAsk](wf.Const(2), a.To(gaveUp, "gave up")))
 	next := a.To(done, "ok")
 	a.Route(func(clAnswer, wf.Ctx) wf.Edge[clAsk] { return next }, next)
 	return d
@@ -145,7 +146,7 @@ func TestPromptJSONCarriesFullPromptAndInputs(t *testing.T) {
 	done := wf.NewTerminal[clDone](d, wf.Success)
 	gaveUp := wf.NewTerminal[clGaveUp](d, wf.Stopped)
 	d.OnFailure(wf.Blocked, gaveUp)
-	a.Spec(wf.PromptText(strings.Repeat("Judge carefully.\n", 600)+"Work in [WT].", wf.Bound("WT", "/wt/{run}")),
+	a.Spec(wftest.PromptText(strings.Repeat("Judge carefully.\n", 600)+"Work in [WT].", wf.Bound("WT", "/wt/{run}")),
 		wf.Retry[clAsk](wf.Const(2), a.To(gaveUp, "gave up")))
 	next := a.To(done, "ok")
 	a.Route(func(clAnswer, wf.Ctx) wf.Edge[clAsk] { return next }, next)

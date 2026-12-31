@@ -18,6 +18,7 @@ import (
 
 	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -431,37 +432,30 @@ func TestForkFromSameModelDirectForkEphemeralAndForkedFlag(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("single-shot children need a process-group listing")
 	}
-	assets := t.TempDir()
 	const childTmpl = `{{#if FORKED}}
 FORKED-DELTA-CONTEXT for {{item}}.
 {{else}}
 FULL-STANDALONE-CONTEXT for {{item}}.
 {{/if}}
 `
-	if err := os.WriteFile(filepath.Join(assets, "review.tmpl.md"), []byte(childTmpl), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(assets, "plain.tmpl.md"), []byte("Scout work.\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	cd := wf.New("rev-item")
+	cAssets := wftest.MemAssets(cd, map[string]string{"review.tmpl.md": childTmpl})
 	rev := wf.NewAgent[ffReview, ffOut](cd)
 	cok := wf.NewTerminal[ffDone](cd, wf.Success)
 	cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
 	cd.OnFailure(wf.Blocked, cstop)
 	cd.OnFailure(wf.Unavailable, cstop)
 	rev.Spec(
-		wf.PromptTemplate("{assets}/review.tmpl.md", wf.Forked(), wf.Label("item", wf.ChildInput())),
+		wf.PromptTemplate(cAssets.File("review.tmpl.md"), wf.Forked(), wf.Label("item", wf.ChildInput())),
 		wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")),
 	)
 	rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
 	rev.Then(rev.To(cok, "ok"))
 	wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
 	wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
-	cd.Assets(assets)
 
 	def := wf.New("ff-same-model")
+	pAssets := wftest.MemAssets(def, map[string]string{"plain.tmpl.md": "Scout work.\n"})
 	pre := wf.NewAgent[ffPreScout, ffOut](def)
 	scout := wf.NewAgent[ffScout, ffOut](def)
 	fan := wf.NewMap[ffMap](def, wf.FromValues("lane-a", "lane-b", "lane-c"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
@@ -470,17 +464,16 @@ FULL-STANDALONE-CONTEXT for {{item}}.
 	def.OnFailure(wf.Blocked, stop)
 	def.OnFailure(wf.Unavailable, stop)
 
-	pre.Spec(wf.PromptTemplate("{assets}/plain.tmpl.md"), wf.Retry[ffPreScout](wf.Const(1), pre.To(stop, "x")))
+	pre.Spec(wf.PromptTemplate(pAssets.File("plain.tmpl.md")), wf.Retry[ffPreScout](wf.Const(1), pre.To(stop, "x")))
 	pre.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
 	pre.Then(pre.To(scout, "to-scout"))
 
-	scout.Spec(wf.PromptTemplate("{assets}/plain.tmpl.md"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+	scout.Spec(wf.PromptTemplate(pAssets.File("plain.tmpl.md")), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
 	scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(pre))
 	scout.Then(scout.To(fan, "to-fan"))
 
 	fan.Dispatch(wf.ForkFrom(scout))
 	fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
-	def.Assets(assets)
 
 	if ps := def.Lint(); len(ps) != 0 {
 		t.Fatalf("Lint: %v", ps)
@@ -897,32 +890,26 @@ func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
 
 	runCase := func(t *testing.T, childHarness string, items []string, forkMin int, failBridge bool) (*ffScriptedProc, string, wf.RunID, *wf.Engine, *wf.RunDriver) {
 		t.Helper()
-		assets := t.TempDir()
 		const childTmpl = `{{#if FORKED}}FORKED-BODY {{item}}{{else}}FRESH-BODY {{item}}{{/if}}` + "\n"
-		if err := os.WriteFile(filepath.Join(assets, "child.tmpl.md"), []byte(childTmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout.\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 
 		cd := wf.New("xm-item")
+		cAssets := wftest.MemAssets(cd, map[string]string{"child.tmpl.md": childTmpl})
 		rev := wf.NewAgent[ffReview, ffOut](cd)
 		cok := wf.NewTerminal[ffDone](cd, wf.Success)
 		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
 		cd.OnFailure(wf.Blocked, cstop)
 		cd.OnFailure(wf.Unavailable, cstop)
 		rev.Spec(
-			wf.PromptTemplate("{assets}/child.tmpl.md", wf.Forked(), wf.Label("item", wf.ChildInput())),
+			wf.PromptTemplate(cAssets.File("child.tmpl.md"), wf.Forked(), wf.Label("item", wf.ChildInput())),
 			wf.Retry[ffReview](wf.Const(2), rev.To(cstop, "x")),
 		)
 		rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed(childHarness)))
 		rev.Then(rev.To(cok, "ok"))
 		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
 		wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
-		cd.Assets(assets)
 
 		def := wf.New("ff-xmodel-" + childHarness)
+		pAssets := wftest.MemAssets(def, map[string]string{"scout.tmpl.md": "Scout.\n"})
 		scout := wf.NewAgent[ffScout, ffOut](def)
 		fan := wf.NewMap[ffMap](def, wf.FromValues(items...), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
 		done := wf.NewTerminal[ffDone](def, wf.Success)
@@ -930,13 +917,12 @@ func TestForkFromCrossModelBridgeDirectBelowMinAndRetryFallback(t *testing.T) {
 		def.OnFailure(wf.Blocked, stop)
 		def.OnFailure(wf.Unavailable, stop)
 
-		scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Spec(wf.PromptTemplate(pAssets.File("scout.tmpl.md")), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
 		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed(childHarness)))
 		scout.Then(scout.To(fan, "fan"))
 
 		fan.Dispatch(wf.ForkFrom(scout))
 		fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
-		def.Assets(assets)
 
 		coordHarness := "claude"
 		if childHarness == "claude" {
@@ -1117,11 +1103,8 @@ func TestForkFromDrainsRunningUpstreamOutsideLock(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("single-shot children need a process-group listing")
 	}
-	assets := t.TempDir()
-	if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED{{else}}FRESH{{/if}}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	d := wf.New("ff-drain")
+	assets := wftest.MemAssets(d, map[string]string{"rev.tmpl.md": "{{#if FORKED}}FORKED{{else}}FRESH{{/if}}\n"})
 	scout := wf.NewAgent[ffScout, ffOut](d)
 	rev := wf.NewAgent[ffReview, ffOut](d)
 	done := wf.NewTerminal[ffDone](d, wf.Success)
@@ -1133,10 +1116,9 @@ func TestForkFromDrainsRunningUpstreamOutsideLock(t *testing.T) {
 	scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
 	scout.Then(scout.To(rev, "next"))
 
-	rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+	rev.Spec(wf.PromptTemplate(assets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
 	rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
 	rev.Then(rev.To(done, "done"))
-	d.Assets(assets)
 
 	state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
 	proc := newFFProc()
@@ -1219,14 +1201,12 @@ func TestForkFromGracefulFallbacks(t *testing.T) {
 	}
 
 	t.Run("cross_harness_and_codex_writable_and_home_mismatch_and_done_when", func(t *testing.T) {
-		assets := t.TempDir()
-		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED{{else}}FRESH{{/if}}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		const revTmpl = "{{#if FORKED}}FORKED{{else}}FRESH{{/if}}\n"
 
 		// 1. Cross-harness: claude Scout -> codex Review -> fresh launch, FORKED=false.
 		{
 			d := wf.New("ff-xh")
+			assets := wftest.MemAssets(d, map[string]string{"rev.tmpl.md": revTmpl})
 			scout := wf.NewAgent[ffScout, ffOut](d)
 			rev := wf.NewAgent[ffReview, ffOut](d)
 			done := wf.NewTerminal[ffDone](d, wf.Success)
@@ -1236,10 +1216,9 @@ func TestForkFromGracefulFallbacks(t *testing.T) {
 			scout.Spec(wf.PromptText("s"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
 			scout.Dispatch(wf.OnFamily(wf.FamilyNamed("claude")))
 			scout.Then(scout.To(rev, "next"))
-			rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+			rev.Spec(wf.PromptTemplate(assets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
 			rev.Dispatch(wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
 			rev.Then(rev.To(done, "done"))
-			d.Assets(assets)
 
 			state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
 			proc := newFFProc()
@@ -1268,6 +1247,7 @@ func TestForkFromGracefulFallbacks(t *testing.T) {
 		// 2. Codex Writable child (WritableFork=true) forks with -C ws --add-dir state; Home mismatch falls back to fresh.
 		for _, writable := range []bool{true, false} {
 			d := wf.New("ff-cx-fb")
+			assets := wftest.MemAssets(d, map[string]string{"rev.tmpl.md": revTmpl})
 			scout := wf.NewAgent[ffScout, ffOut](d)
 			rev := wf.NewAgent[ffReview, ffOut](d)
 			done := wf.NewTerminal[ffDone](d, wf.Success)
@@ -1277,14 +1257,13 @@ func TestForkFromGracefulFallbacks(t *testing.T) {
 			scout.Spec(wf.PromptText("s"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
 			scout.Dispatch(wf.OnFamily(wf.FamilyNamed("codex")))
 			scout.Then(scout.To(rev, "next"))
-			rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+			rev.Spec(wf.PromptTemplate(assets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
 			opts := []wf.DispatchOption{wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout)}
 			if writable {
 				opts = append(opts, wf.Writable())
 			}
 			rev.Dispatch(opts...)
 			rev.Then(rev.To(done, "done"))
-			d.Assets(assets)
 
 			state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
 			proc := newFFProc()
@@ -1331,6 +1310,7 @@ func TestForkFromGracefulFallbacks(t *testing.T) {
 			}
 
 			d := wf.New("ff-donewhen")
+			assets := wftest.MemAssets(d, map[string]string{"rev.tmpl.md": revTmpl})
 			round := d.Counter("round")
 			scout := wf.NewAgent[ffScout, ffOut](d)
 			rev := wf.NewAgent[ffReview, ffOut](d)
@@ -1344,7 +1324,7 @@ func TestForkFromGracefulFallbacks(t *testing.T) {
 			scout.Dispatch(wf.OnFamily(wf.FamilyNamed("claude")))
 			scout.Then(scout.To(rev, "next"))
 
-			rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+			rev.Spec(wf.PromptTemplate(assets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
 			rev.Dispatch(wf.OnFamily(wf.FamilyNamed("claude")), wf.ForkFrom(scout))
 			back := rev.To(scout, "again").With(round.Inc())
 			toDone := rev.To(done, "done")
@@ -1354,7 +1334,6 @@ func TestForkFromGracefulFallbacks(t *testing.T) {
 				}
 				return toDone
 			}, back, toDone)
-			d.Assets(assets)
 
 			state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
 			proc := newFFProc()
@@ -1735,18 +1714,15 @@ func TestOlderCodexWithoutForkSubcommandFallsBackToFreshExec(t *testing.T) {
 	}
 
 	t.Run("shared_template_falls_back_to_fresh_inline_without_seeding_or_pausing", func(t *testing.T) {
-		assets := t.TempDir()
 		const tmpl = "SHARED-RULES-BLOCK\nWorker item {{item}}.\n"
-		if err := os.WriteFile(filepath.Join(assets, "work.tmpl.md"), []byte(tmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		cd := wf.New("old-cx-item")
+		cAssets := wftest.MemAssets(cd, map[string]string{"work.tmpl.md": tmpl})
 		rev := wf.NewAgent[ffReview, ffOut](cd)
 		cok := wf.NewTerminal[ffDone](cd, wf.Success)
 		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
 		cd.OnFailure(wf.Blocked, cstop)
 		cd.OnFailure(wf.Unavailable, cstop)
-		rev.Spec(wf.PromptTemplate("{assets}/work.tmpl.md", wf.Label("item", wf.ChildInput())), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+		rev.Spec(wf.PromptTemplate(cAssets.File("work.tmpl.md"), wf.Label("item", wf.ChildInput())), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
 		rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("codex")))
 		rev.Then(rev.To(cok, "ok"))
 		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
@@ -1759,7 +1735,6 @@ func TestOlderCodexWithoutForkSubcommandFallsBackToFreshExec(t *testing.T) {
 		d.OnFailure(wf.Blocked, stop)
 		d.OnFailure(wf.Unavailable, stop)
 		fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
-		d.Assets(assets)
 
 		state, ws, bin := t.TempDir(), t.TempDir(), makeOlderCodexBin(t)
 		proc := newFFProc()
@@ -1806,11 +1781,8 @@ func TestOlderCodexWithoutForkSubcommandFallsBackToFreshExec(t *testing.T) {
 	})
 
 	t.Run("fork_from_falls_back_to_fresh_exec_and_forked_false", func(t *testing.T) {
-		assets := t.TempDir()
-		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED-ONLY{{else}}FRESH-FALLBACK{{/if}}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		d := wf.New("old-cx-forkfrom")
+		assets := wftest.MemAssets(d, map[string]string{"rev.tmpl.md": "{{#if FORKED}}FORKED-ONLY{{else}}FRESH-FALLBACK{{/if}}\n"})
 		scout := wf.NewAgent[ffScout, ffOut](d)
 		rev := wf.NewAgent[ffReview, ffOut](d)
 		done := wf.NewTerminal[ffDone](d, wf.Success)
@@ -1820,10 +1792,9 @@ func TestOlderCodexWithoutForkSubcommandFallsBackToFreshExec(t *testing.T) {
 		scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
 		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
 		scout.Then(scout.To(rev, "next"))
-		rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+		rev.Spec(wf.PromptTemplate(assets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
 		rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
 		rev.Then(rev.To(done, "done"))
-		d.Assets(assets)
 
 		state, ws, bin := t.TempDir(), t.TempDir(), makeOlderCodexBin(t)
 		proc := newFFProc()
@@ -1905,11 +1876,8 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 	}
 
 	t.Run("same_model_fork_hit_keeps_forking_enabled_in_wave_2", func(t *testing.T) {
-		assets := t.TempDir()
-		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED-DELTA{{else}}FRESH-FULL{{/if}}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		d := wf.New("parity-hit")
+		assets := wftest.MemAssets(d, map[string]string{"rev.tmpl.md": "{{#if FORKED}}FORKED-DELTA{{else}}FRESH-FULL{{/if}}\n"})
 		scout := wf.NewAgent[ffScout, ffOut](d)
 		w1 := wf.NewAgent[ffWave1, ffOut](d)
 		w2 := wf.NewAgent[ffWave2, ffOut](d)
@@ -1920,13 +1888,12 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 		scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
 		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
 		scout.Then(scout.To(w1, "w1"))
-		w1.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffWave1](wf.Const(1), w1.To(stop, "x")))
+		w1.Spec(wf.PromptTemplate(assets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffWave1](wf.Const(1), w1.To(stop, "x")))
 		w1.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
 		w1.Then(w1.To(w2, "w2"))
-		w2.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffWave2](wf.Const(1), w2.To(stop, "x")))
+		w2.Spec(wf.PromptTemplate(assets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffWave2](wf.Const(1), w2.To(stop, "x")))
 		w2.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
 		w2.Then(w2.To(done, "done"))
-		d.Assets(assets)
 
 		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
 		proc := newFFProc()
@@ -1992,24 +1959,22 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 	})
 
 	t.Run("codex_post_subtraction_miss_rollover_guard_warning_only_keeps_forking_and_usage_since", func(t *testing.T) {
-		assets := t.TempDir()
-		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED-ONLY{{else}}FRESH-FALLBACK{{/if}}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		const revTmpl = "{{#if FORKED}}FORKED-ONLY{{else}}FRESH-FALLBACK{{/if}}\n"
 		cd := wf.New("cx-fb-item")
+		cAssets := wftest.MemAssets(cd, map[string]string{"rev.tmpl.md": revTmpl})
 		rev := wf.NewAgent[ffReview, ffOut](cd)
 		cok := wf.NewTerminal[ffDone](cd, wf.Success)
 		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
 		cd.OnFailure(wf.Blocked, cstop)
 		cd.OnFailure(wf.Unavailable, cstop)
-		rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+		rev.Spec(wf.PromptTemplate(cAssets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
 		rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
 		rev.Then(rev.To(cok, "ok"))
 		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
 		wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
-		cd.Assets(assets)
 
 		d := wf.New("cx-forkfrom-fallback")
+		dAssets := wftest.MemAssets(d, map[string]string{"rev.tmpl.md": revTmpl})
 		scout := wf.NewAgent[ffScout, ffOut](d)
 		w1 := wf.NewMap[ffWave1](d, wf.FromValues("a", "b", "c"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
 		w2 := wf.NewAgent[ffWave2, ffOut](d)
@@ -2022,10 +1987,9 @@ func TestForkCacheParityAndAutoFallback(t *testing.T) {
 		scout.Then(scout.To(w1, "w1"))
 		w1.Dispatch(wf.ForkFrom(scout))
 		w1.Join(wf.AllSettled(), w1.To(w2, "w2"), w1.To(stop, "stop"))
-		w2.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffWave2](wf.Const(1), w2.To(stop, "x")))
+		w2.Spec(wf.PromptTemplate(dAssets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffWave2](wf.Const(1), w2.To(stop, "x")))
 		w2.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
 		w2.Then(w2.To(done, "done"))
-		d.Assets(assets)
 
 		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
 		proc := newFFProc()
@@ -2447,28 +2411,24 @@ func TestForkFromSessionExistsVerification(t *testing.T) {
 
 	buildPairDef := func(t *testing.T, name, childHarness string, scoutTier, revTier wf.Tier) *wf.Def {
 		t.Helper()
-		assets := t.TempDir()
 		const tmpl = `{{#if FORKED}}FORKED-DELTA-CONTEXT{{else}}FULL-STANDALONE-CONTEXT{{/if}}` + "\n"
-		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte(tmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout.\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		d := wf.New(name)
+		assets := wftest.MemAssets(d, map[string]string{
+			"rev.tmpl.md":   tmpl,
+			"scout.tmpl.md": "Scout.\n",
+		})
 		scout := wf.NewAgent[ffScout, ffOut](d)
 		rev := wf.NewAgent[ffReview, ffOut](d)
 		done := wf.NewTerminal[ffDone](d, wf.Success)
 		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
 		d.OnFailure(wf.Blocked, stop)
 		d.OnFailure(wf.Unavailable, stop)
-		scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Spec(wf.PromptTemplate(assets.File("scout.tmpl.md")), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
 		scout.Dispatch(wf.ModelTier(scoutTier), wf.OnFamily(wf.FamilyNamed(childHarness)))
 		scout.Then(scout.To(rev, "next"))
-		rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+		rev.Spec(wf.PromptTemplate(assets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
 		rev.Dispatch(wf.ModelTier(revTier), wf.OnFamily(wf.FamilyNamed(childHarness)), wf.ForkFrom(scout))
 		rev.Then(rev.To(done, "ok"))
-		d.Assets(assets)
 		return d
 	}
 
@@ -2566,40 +2526,33 @@ func TestForkFromSessionExistsVerification(t *testing.T) {
 	})
 
 	t.Run("codex_missing_parent_rollout_skips_bridge_and_falls_back_fresh", func(t *testing.T) {
-		assets := t.TempDir()
 		const childTmpl = `{{#if FORKED}}FORKED-DELTA-CONTEXT{{else}}FULL-STANDALONE-CONTEXT{{/if}}` + "\n"
-		if err := os.WriteFile(filepath.Join(assets, "child.tmpl.md"), []byte(childTmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout.\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		cd := wf.New("cx-miss-item")
+		cAssets := wftest.MemAssets(cd, map[string]string{"child.tmpl.md": childTmpl})
 		rev := wf.NewAgent[ffReview, ffOut](cd)
 		cok := wf.NewTerminal[ffDone](cd, wf.Success)
 		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
 		cd.OnFailure(wf.Blocked, cstop)
 		cd.OnFailure(wf.Unavailable, cstop)
-		rev.Spec(wf.PromptTemplate("{assets}/child.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+		rev.Spec(wf.PromptTemplate(cAssets.File("child.tmpl.md"), wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
 		rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("codex")))
 		rev.Then(rev.To(cok, "ok"))
 		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
 		wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
-		cd.Assets(assets)
 
 		def := wf.New("ff-cx-missing")
+		pAssets := wftest.MemAssets(def, map[string]string{"scout.tmpl.md": "Scout.\n"})
 		scout := wf.NewAgent[ffScout, ffOut](def)
 		fan := wf.NewMap[ffMap](def, wf.FromValues("a", "b", "c"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
 		done := wf.NewTerminal[ffDone](def, wf.Success)
 		stop := wf.NewTerminal[ffStop](def, wf.Stopped)
 		def.OnFailure(wf.Blocked, stop)
 		def.OnFailure(wf.Unavailable, stop)
-		scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Spec(wf.PromptTemplate(pAssets.File("scout.tmpl.md")), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
 		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
 		scout.Then(scout.To(fan, "fan"))
 		fan.Dispatch(wf.ForkFrom(scout))
 		fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
-		def.Assets(assets)
 
 		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
 		codexDir, homeDir := t.TempDir(), t.TempDir()
@@ -2664,40 +2617,33 @@ func TestForkFromSessionExistsVerification(t *testing.T) {
 	})
 
 	t.Run("cross_model_missing_bridge_falls_back_to_existing_upstream", func(t *testing.T) {
-		assets := t.TempDir()
 		const childTmpl = `{{#if FORKED}}FORKED-DELTA-CONTEXT{{else}}FULL-STANDALONE-CONTEXT{{/if}}` + "\n"
-		if err := os.WriteFile(filepath.Join(assets, "child.tmpl.md"), []byte(childTmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout.\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		cd := wf.New("cx-br-item")
+		cAssets := wftest.MemAssets(cd, map[string]string{"child.tmpl.md": childTmpl})
 		rev := wf.NewAgent[ffReview, ffOut](cd)
 		cok := wf.NewTerminal[ffDone](cd, wf.Success)
 		cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
 		cd.OnFailure(wf.Blocked, cstop)
 		cd.OnFailure(wf.Unavailable, cstop)
-		rev.Spec(wf.PromptTemplate("{assets}/child.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+		rev.Spec(wf.PromptTemplate(cAssets.File("child.tmpl.md"), wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
 		rev.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("codex")))
 		rev.Then(rev.To(cok, "ok"))
 		wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
 		wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
-		cd.Assets(assets)
 
 		def := wf.New("ff-cx-bridge-miss")
+		pAssets := wftest.MemAssets(def, map[string]string{"scout.tmpl.md": "Scout.\n"})
 		scout := wf.NewAgent[ffScout, ffOut](def)
 		fan := wf.NewMap[ffMap](def, wf.FromValues("a", "b", "c"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
 		done := wf.NewTerminal[ffDone](def, wf.Success)
 		stop := wf.NewTerminal[ffStop](def, wf.Stopped)
 		def.OnFailure(wf.Blocked, stop)
 		def.OnFailure(wf.Unavailable, stop)
-		scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Spec(wf.PromptTemplate(pAssets.File("scout.tmpl.md")), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
 		scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
 		scout.Then(scout.To(fan, "fan"))
 		fan.Dispatch(wf.ForkFrom(scout))
 		fan.Join(wf.AllSettled(), fan.To(done, "done"), fan.To(stop, "partial"))
-		def.Assets(assets)
 
 		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
 		codexDir, homeDir := t.TempDir(), t.TempDir()
@@ -2816,19 +2762,16 @@ func TestForkFromSessionExistsVerification(t *testing.T) {
 	})
 
 	t.Run("retry_fork_missing_previous_attempt_session_falls_back_fresh", func(t *testing.T) {
-		assets := t.TempDir()
 		const tmpl = `{{#if FORKED}}FORKED-RETRY{{else}}FRESH-RETRY{{/if}}` + "\n"
-		if err := os.WriteFile(filepath.Join(assets, "work.tmpl.md"), []byte(tmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		d := wf.New("ff-retry-miss")
+		assets := wftest.MemAssets(d, map[string]string{"work.tmpl.md": tmpl})
 		w := wf.NewAgent[ffScout, ffOut](d)
 		done := wf.NewTerminal[ffDone](d, wf.Success)
 		stop := wf.NewTerminal[ffStop](d, wf.Stopped)
 		d.OnFailure(wf.Blocked, stop)
 		d.OnFailure(wf.Unavailable, stop)
 		w.Spec(
-			wf.PromptTemplate("{assets}/work.tmpl.md", wf.Forked()),
+			wf.PromptTemplate(assets.File("work.tmpl.md"), wf.Forked()),
 			wf.Retry[ffScout](wf.Const(2), w.To(stop, "x")),
 			wf.Checkf("nonempty", func(o ffOut, _ wf.Ctx) error {
 				if o.Summary == "" {
@@ -2839,7 +2782,6 @@ func TestForkFromSessionExistsVerification(t *testing.T) {
 		)
 		w.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("codex")))
 		w.Then(w.To(done, "ok"))
-		d.Assets(assets)
 
 		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
 		codexDir, homeDir := t.TempDir(), t.TempDir()
@@ -2935,11 +2877,8 @@ func TestCustomInjectedHeadlessProcessVerifiesSessionExistsByDefault(t *testing.
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("single-shot children need a process-group listing")
 	}
-	assets := t.TempDir()
-	if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED-CUSTOM{{else}}FRESH-CUSTOM{{/if}}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	d := wf.New("ff-custom-proc")
+	assets := wftest.MemAssets(d, map[string]string{"rev.tmpl.md": "{{#if FORKED}}FORKED-CUSTOM{{else}}FRESH-CUSTOM{{/if}}\n"})
 	scout := wf.NewAgent[ffScout, ffOut](d)
 	rev := wf.NewAgent[ffReview, ffOut](d)
 	done := wf.NewTerminal[ffDone](d, wf.Success)
@@ -2949,10 +2888,9 @@ func TestCustomInjectedHeadlessProcessVerifiesSessionExistsByDefault(t *testing.
 	scout.Spec(wf.PromptText("scout"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
 	scout.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
 	scout.Then(scout.To(rev, "next"))
-	rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
+	rev.Spec(wf.PromptTemplate(assets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(stop, "x")))
 	rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
 	rev.Then(rev.To(done, "ok"))
-	d.Assets(assets)
 
 	state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
 	codexDir, homeDir := t.TempDir(), t.TempDir()
@@ -3065,25 +3003,23 @@ func TestCodexMultiCallRolloutEnrichmentForkParity(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("single-shot children need a process-group listing")
 	}
-	assets := t.TempDir()
-	if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte("{{#if FORKED}}FORKED-ROLLOUT-CHILD{{else}}FRESH-ROLLOUT-CHILD{{/if}}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	const revTmpl = "{{#if FORKED}}FORKED-ROLLOUT-CHILD{{else}}FRESH-ROLLOUT-CHILD{{/if}}\n"
 
 	cd := wf.New("cx-rollout-item")
+	cAssets := wftest.MemAssets(cd, map[string]string{"rev.tmpl.md": revTmpl})
 	rev := wf.NewAgent[ffReview, ffOut](cd)
 	cok := wf.NewTerminal[ffDone](cd, wf.Success)
 	cstop := wf.NewTerminal[ffStop](cd, wf.Stopped)
 	cd.OnFailure(wf.Blocked, cstop)
 	cd.OnFailure(wf.Unavailable, cstop)
-	rev.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
+	rev.Spec(wf.PromptTemplate(cAssets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffReview](wf.Const(1), rev.To(cstop, "x")))
 	rev.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")))
 	rev.Then(rev.To(cok, "ok"))
 	wf.Yield(cok, func(wf.Ctx) ffOut { return ffOut{Summary: "ok"} })
 	wf.Yield(cstop, func(wf.Ctx) ffOut { return ffOut{} })
-	cd.Assets(assets)
 
 	d := wf.New("cx-multi-call-rollout-parity")
+	dAssets := wftest.MemAssets(d, map[string]string{"rev.tmpl.md": revTmpl})
 	scout := wf.NewAgent[ffScout, ffOut](d)
 	w1 := wf.NewMap[ffWave1](d, wf.FromValues("hit", "miss", "norollout"), func(s string) string { return s }, wf.Typed[string, ffOut](cd))
 	w2 := wf.NewAgent[ffWave2, ffOut](d)
@@ -3096,10 +3032,9 @@ func TestCodexMultiCallRolloutEnrichmentForkParity(t *testing.T) {
 	scout.Then(scout.To(w1, "w1"))
 	w1.Dispatch(wf.ForkFrom(scout))
 	w1.Join(wf.AllSettled(), w1.To(w2, "w2"), w1.To(stop, "stop"))
-	w2.Spec(wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()), wf.Retry[ffWave2](wf.Const(1), w2.To(stop, "x")))
+	w2.Spec(wf.PromptTemplate(dAssets.File("rev.tmpl.md"), wf.Forked()), wf.Retry[ffWave2](wf.Const(1), w2.To(stop, "x")))
 	w2.Dispatch(wf.ModelTier(wf.TierTop), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
 	w2.Then(w2.To(done, "done"))
-	d.Assets(assets)
 
 	state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
 	childCodexHome := t.TempDir()
@@ -3314,7 +3249,6 @@ func TestCodexMultiCallRolloutEnrichmentForkParity(t *testing.T) {
 		epScout.Then(epScout.To(epMap, "w1"))
 		epMap.Dispatch(wf.ForkFrom(epScout))
 		epMap.Join(wf.AllSettled(), epMap.To(epDone, "done"), epMap.To(epStop, "stop"))
-		epDef.Assets(assets)
 
 		epState, epWs := t.TempDir(), t.TempDir()
 		epHome := t.TempDir()
@@ -3432,14 +3366,10 @@ func TestRetryableCodexForkFromLeafLaunchesEphemeralAndReforksUpstreamOnRetry(t 
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assets := t.TempDir()
 			const judgeTmpl = "{{#if FORKED}}FORKED-FROM-SCOUT{{else}}COLD-STANDALONE{{/if}}\n\n{{@contract}}\n\n{{@submission}}\n"
-			if err := os.WriteFile(filepath.Join(assets, "judge.tmpl.md"), []byte(judgeTmpl), 0o600); err != nil {
-				t.Fatal(err)
-			}
 
 			d := wf.New("ff-ephemeral-retry-leaf")
-			d.Assets(assets)
+			assets := wftest.MemAssets(d, map[string]string{"judge.tmpl.md": judgeTmpl})
 			scout := wf.NewAgent[ffScout, ffOut](d)
 			judge := wf.NewAgent[ffReview, ffOut](d)
 			done := wf.NewTerminal[ffDone](d, wf.Success)
@@ -3454,7 +3384,7 @@ func TestRetryableCodexForkFromLeafLaunchesEphemeralAndReforksUpstreamOnRetry(t 
 			// judge is a retryable ForkFrom leaf (Attempts(2) with a verifier check).
 			judge.Dispatch(wf.ModelTier(wf.TierStrong), wf.OnFamily(wf.FamilyNamed("codex")), wf.ForkFrom(scout))
 			judge.Spec(
-				wf.PromptTemplate("{assets}/judge.tmpl.md", wf.Forked()),
+				wf.PromptTemplate(assets.File("judge.tmpl.md"), wf.Forked()),
 				wf.Attempts(2, judge.To(stop, "exhausted")),
 				wf.Checkf("require-verdict", func(out ffOut, _ wf.Ctx) error {
 					if out.Summary != "approved" {
@@ -3622,14 +3552,10 @@ func TestRetryableCodexForkFromLeafLaunchesEphemeralAndReforksUpstreamOnRetry(t 
 	}
 
 	t.Run("historical_claude_ephemeral_true_persisted_attempt1_still_retry_forks_prior_attempt", func(t *testing.T) {
-		assets := t.TempDir()
 		const judgeTmpl = "{{#if FORKED}}FORKED-FROM-CLAUDE{{else}}COLD-CLAUDE{{/if}}\n\n{{@contract}}\n\n{{@submission}}\n"
-		if err := os.WriteFile(filepath.Join(assets, "judge.tmpl.md"), []byte(judgeTmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
 
 		d := wf.New("ff-hist-cl-ephem-retry")
-		d.Assets(assets)
+		assets := wftest.MemAssets(d, map[string]string{"judge.tmpl.md": judgeTmpl})
 		scout := wf.NewAgent[ffScout, ffOut](d)
 		judge := wf.NewAgent[ffReview, ffOut](d)
 		done := wf.NewTerminal[ffDone](d, wf.Success)
@@ -3643,7 +3569,7 @@ func TestRetryableCodexForkFromLeafLaunchesEphemeralAndReforksUpstreamOnRetry(t 
 
 		judge.Dispatch(wf.ModelTier(wf.TierStrong), wf.OnFamily(wf.FamilyNamed("claude")), wf.ForkFrom(scout))
 		judge.Spec(
-			wf.PromptTemplate("{assets}/judge.tmpl.md", wf.Forked()),
+			wf.PromptTemplate(assets.File("judge.tmpl.md"), wf.Forked()),
 			wf.Attempts(2, judge.To(stop, "exhausted")),
 			wf.Checkf("require-verdict", func(out ffOut, _ wf.Ctx) error {
 				if out.Summary != "approved" {
@@ -3832,16 +3758,12 @@ func TestForkFromLabelRoutingMismatchFallbacks(t *testing.T) {
 
 	buildLabeledForkPair := func(t *testing.T, name string, retryAttempts int, rejectDraft bool) *wf.Def {
 		t.Helper()
-		assets := t.TempDir()
 		const revTmpl = `{{#if FORKED}}FORKED-REVIEW{{else}}FRESH-REVIEW{{/if}}` + "\n"
-		if err := os.WriteFile(filepath.Join(assets, "rev.tmpl.md"), []byte(revTmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(assets, "scout.tmpl.md"), []byte("Scout prompt.\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		d := wf.New(name)
-		d.Assets(assets)
+		assets := wftest.MemAssets(d, map[string]string{
+			"rev.tmpl.md":   revTmpl,
+			"scout.tmpl.md": "Scout prompt.\n",
+		})
 		scout := wf.NewAgent[ffScout, ffOut](d).Labels("scout")
 		rev := wf.NewAgent[ffReview, ffOut](d).Labels("review")
 		done := wf.NewTerminal[ffDone](d, wf.Success)
@@ -3849,7 +3771,7 @@ func TestForkFromLabelRoutingMismatchFallbacks(t *testing.T) {
 		d.OnFailure(wf.Blocked, stop)
 		d.OnFailure(wf.Unavailable, stop)
 
-		scout.Spec(wf.PromptTemplate("{assets}/scout.tmpl.md"), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Spec(wf.PromptTemplate(assets.File("scout.tmpl.md")), wf.Retry[ffScout](wf.Const(1), scout.To(stop, "x")))
 		scout.Dispatch(wf.ModelTier(wf.TierTop))
 		scout.Then(scout.To(rev, "to-rev"))
 
@@ -3863,7 +3785,7 @@ func TestForkFromLabelRoutingMismatchFallbacks(t *testing.T) {
 			}))
 		}
 		rev.Spec(
-			wf.PromptTemplate("{assets}/rev.tmpl.md", wf.Forked()),
+			wf.PromptTemplate(assets.File("rev.tmpl.md"), wf.Forked()),
 			wf.Retry[ffReview](wf.Const(retryAttempts), rev.To(stop, "x")),
 			checks...,
 		)

@@ -24,7 +24,7 @@ func cniChild(name, prompt string) Child[cniItem, cniRes] {
 	ask := NewAgent[cniAsk, cniOut](d)
 	done := NewTerminal[cniDone](d, Success)
 	d.OnFailure(Blocked, done)
-	ask.Spec(PromptText(prompt), Retry[cniAsk](Const(1), ask.To(done, "gave up")))
+	ask.Spec(testPromptText(prompt), Retry[cniAsk](Const(1), ask.To(done, "gave up")))
 	toDone := ask.To(done, "asked")
 	ask.Route(func(cniOut, Ctx) Edge[cniAsk] { return toDone }, toDone)
 	Yield(done, func(Ctx) cniRes { return cniRes{} })
@@ -316,17 +316,17 @@ func TestDuplicateChildNameLocationsAreHostStates(t *testing.T) {
 }
 
 // Two definitions that share a name and a structural hash but resolve
-// different asset roots differ: the run keys asset roots by the chain of
-// definition names, so one would read the other's prompts.
+// different AssetSet bundles differ: one would shadow the other's embedded
+// assets when keyed by definition name.
 func TestDuplicateChildNameDifferentAssetRootsRefused(t *testing.T) {
-	reviewer := func(dir string) Child[cniItem, cniRes] {
+	reviewer := func() Child[cniItem, cniRes] {
 		c := cniChild("reviewer", "review")
-		c.Def().Assets(dir)
+		testAssets(c.Def(), map[string]string{"prompt.md": "review"})
 		return c
 	}
-	a, b := t.TempDir(), t.TempDir()
-	d := cniSubs("asset-roots", reviewer(a), reviewer(b))
-	if reviewer(a).Def().Hash() != reviewer(b).Def().Hash() {
+	revA, revB := reviewer(), reviewer()
+	d := cniSubs("asset-roots", revA, revB)
+	if revA.Def().Hash() != revB.Def().Hash() {
 		t.Fatal("fixture: the two reviewers should hash equal")
 	}
 	found := false
@@ -338,16 +338,22 @@ func TestDuplicateChildNameDifferentAssetRootsRefused(t *testing.T) {
 	}
 	e := NewEngine(MemJournal(), NewAdapters(), EngineOptions{Defs: []*Def{d}}).(*Engine)
 	if _, err := e.Run(d, nil, nil); err == nil {
-		t.Error("Run accepted reviewers with different asset roots")
+		t.Error("Run accepted reviewers with different asset bundles")
 	}
-	same := cniSubs("asset-roots-same", reviewer(a), reviewer(a))
+	same := cniSubs("asset-roots-same", revA, revA)
 	if ps := same.Lint(); len(ps) != 0 {
-		t.Errorf("same asset root lint = %v, want none", ps)
+		t.Errorf("same asset bundle lint = %v, want none", ps)
 	}
-	// An inherited root counts: a child without its own root under parents
-	// with different roots differs too.
-	inherit := func(dir string) Child[cniItem, cniRes] {
-		p := New("holder").Assets(dir)
+	sameInherited := cniSubs("asset-roots-inherited-same", cniChild("reviewer", "review"), cniChild("reviewer", "review"))
+	testAssets(sameInherited, map[string]string{"prompt.md": "review"})
+	if ps := sameInherited.Lint(); len(ps) != 0 {
+		t.Errorf("shared inherited asset bundle lint = %v, want none", ps)
+	}
+	// An inherited AssetSet counts: a child without its own AssetSet under
+	// parents with different AssetSets differs too.
+	inherit := func() Child[cniItem, cniRes] {
+		p := New("holder")
+		testAssets(p, map[string]string{"prompt.md": "holder"})
 		s := NewSub[cniInner](p, cniChild("kid", "same"), func(Ctx) cniItem { return cniItem{} })
 		done := NewTerminal[cniDone](p, Success)
 		s.Exits(OnExit[cniDone](s.To(done, "inner done")))
@@ -355,11 +361,11 @@ func TestDuplicateChildNameDifferentAssetRootsRefused(t *testing.T) {
 		return Typed[cniItem, cniRes](p)
 	}
 	got := map[string]bool{}
-	for _, x := range childNameClashes(cniSubs("inherited", inherit(a), inherit(b))) {
+	for _, x := range childNameClashes(cniSubs("inherited", inherit(), inherit())) {
 		got[x.name] = true
 	}
 	if !got["holder"] || !got["kid"] {
-		t.Errorf("inherited-root clashes = %v, want holder and kid", got)
+		t.Errorf("inherited-bundle clashes = %v, want holder and kid", got)
 	}
 }
 

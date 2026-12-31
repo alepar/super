@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 type (
@@ -651,14 +652,10 @@ func TestStartEffortAndExplicitEscalateLadder(t *testing.T) {
 	})
 
 	t.Run("explicit_Escalate_preresolves_tiers_updates_ModelClass_and_honors_model_map", func(t *testing.T) {
-		assets := t.TempDir()
 		const tmpl = "Class is {{MODEL_CLASS}}.\n\n{{@contract}}\n\n{{@submission}}\n"
-		if err := os.WriteFile(filepath.Join(assets, "work.tmpl.md"), []byte(tmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
 
 		d := wf.New("esc-explicit-ladder")
-		d.Assets(assets)
+		assets := wftest.MemAssets(d, map[string]string{"work.tmpl.md": tmpl})
 		w := wf.NewAgent[escWork, escOut](d)
 		cx := wf.NewAgent[escScout, escOut](d)
 		done := wf.NewTerminal[escDone](d, wf.Success)
@@ -668,7 +665,7 @@ func TestStartEffortAndExplicitEscalateLadder(t *testing.T) {
 
 		// Notice: w declares NO ModelTier in Dispatch — all tiers live in Escalate!
 		w.Spec(
-			wf.PromptTemplate("{assets}/work.tmpl.md", wf.ModelClass()),
+			wf.PromptTemplate(assets.File("work.tmpl.md"), wf.ModelClass()),
 			wf.Attempts(4, w.To(stop, "x")).Escalate(
 				wf.EscalationStep{Tier: wf.TierLight, Effort: "low"},
 				wf.EscalationStep{Tier: wf.TierStandard},
@@ -824,14 +821,10 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 	})
 
 	t.Run("codex_inline_refusal_drains_prior_forks_escalated_ephemeral_and_subtracts_usage", func(t *testing.T) {
-		assets := t.TempDir()
 		const tmpl = "{{#if FORKED}}\nFORKED-RETRY-TURN\n{{else}}\nFRESH-FIRST-TURN\n{{/if}}\n\n{{@contract}}\n\n{{@submission}}\n"
-		if err := os.WriteFile(filepath.Join(assets, "retry.tmpl.md"), []byte(tmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
 
 		d := wf.New("esc-codex-inline-fork")
-		d.Assets(assets)
+		assets := wftest.MemAssets(d, map[string]string{"retry.tmpl.md": tmpl})
 		w := wf.NewAgent[escWork, escOut](d)
 		done := wf.NewTerminal[escDone](d, wf.Success)
 		stop := wf.NewTerminal[escStop](d, wf.Stopped)
@@ -839,7 +832,7 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 		d.OnFailure(wf.Unavailable, stop)
 
 		w.Dispatch(wf.ModelTier(wf.TierStandard), wf.OnFamily(wf.FamilyNamed("codex")))
-		w.Spec(wf.PromptTemplate("{assets}/retry.tmpl.md", wf.Forked()), wf.Attempts(3, w.To(stop, "x")).StartEffort("low"), chk)
+		w.Spec(wf.PromptTemplate(assets.File("retry.tmpl.md"), wf.Forked()), wf.Attempts(3, w.To(stop, "x")).StartEffort("low"), chk)
 		w.Then(w.To(done, "ok"))
 
 		state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)
@@ -1103,22 +1096,18 @@ func TestHeadlessRetryForkingInlineRefusalSendBackAndSafetyGates(t *testing.T) {
 	})
 
 	t.Run("claude_and_codex_writable_fork_with_shared_inline_and_cost_delta", func(t *testing.T) {
-		assets := t.TempDir()
 		const tmpl = "SHARED-IMPLEMENTER-SPEC\n\n{{@contract}}\n\n{{#if FORKED}}\nFORKED-FIX\n{{else}}\nFRESH-IMPL\n{{/if}}\n\n{{@submission}}\n"
-		if err := os.WriteFile(filepath.Join(assets, "impl.tmpl.md"), []byte(tmpl), 0o600); err != nil {
-			t.Fatal(err)
-		}
 
 		runWritable := func(targetHarness, coordHarness string) (*ffScriptedProc, *wf.Engine, wf.RunID) {
 			d := wf.New("esc-writable-" + targetHarness)
-			d.Assets(assets)
+			assets := wftest.MemAssets(d, map[string]string{"impl.tmpl.md": tmpl})
 			w := wf.NewAgent[escWork, escOut](d)
 			done := wf.NewTerminal[escDone](d, wf.Success)
 			stop := wf.NewTerminal[escStop](d, wf.Stopped)
 			d.OnFailure(wf.Blocked, stop)
 			d.OnFailure(wf.Unavailable, stop)
 			w.Dispatch(wf.ModelTier(wf.TierStrong), wf.Writable(), wf.OnFamily(wf.FamilyNamed(targetHarness)))
-			w.Spec(wf.PromptTemplate("{assets}/impl.tmpl.md", wf.Forked()), wf.Attempts(2, w.To(stop, "x")).StartEffort("low"), chk)
+			w.Spec(wf.PromptTemplate(assets.File("impl.tmpl.md"), wf.Forked()), wf.Attempts(2, w.To(stop, "x")).StartEffort("low"), chk)
 			w.Then(w.To(done, "ok"))
 
 			state, ws, bin := t.TempDir(), t.TempDir(), makeStubBins(t)

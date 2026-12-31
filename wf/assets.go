@@ -20,8 +20,7 @@ type assetFS interface {
 	ReadFile(name string) ([]byte, error)
 }
 
-// hostAssets reads assets under root as the host's paths, links followed:
-// the engine's own reads (lint, the definition hash).
+// hostAssets reads assets under root as the host's paths, links followed.
 type hostAssets string
 
 func (r hostAssets) Stat(name string) (os.FileInfo, error) {
@@ -43,9 +42,11 @@ func (r hostAssets) ReadFile(name string) ([]byte, error) {
 var hostAssetReadHook func(path string)
 
 // assetContents walks declarations, never directory entries or user closures.
-// Directory references bind normally but do not include their children.
-func assetContents(root string, states []StateView) (map[string]string, []Problem) {
-	return assetContentsIn(root, states, hostAssets(root))
+// Referenced directories are recursively hashed over their regular files.
+func assetContents(b *assetBundle, overrideDir string, states []StateView) (map[string]string, []Problem) {
+	loader, root := effectiveAssetLoader(b, overrideDir)
+	reads := readAssetRefs(root, assetRefs(states), loader, true)
+	return reads.contents, reads.problems
 }
 
 // assetContentsIn is assetContents reading through fsys.
@@ -54,9 +55,8 @@ func assetContentsIn(root string, states []StateView, fsys assetFS) (map[string]
 	return reads.contents, reads.problems
 }
 
-// stateAssetRefs is one state's asset references, in first-reference order
-// across the definition (a path another state referenced first is left
-// out), with the problems found collecting them.
+// stateAssetRefs is one state's asset references, deduplicated per state in
+// declaration order, with the problems found collecting them.
 type stateAssetRefs struct {
 	node     *node
 	path     string
@@ -66,11 +66,15 @@ type stateAssetRefs struct {
 }
 
 // assetRefs collects each state's asset references. It reads no file, so
-// its result depends on the definition alone.
+// its result depends on the definition alone. References are deduplicated per
+// state (not across the whole definition) so per-state identity hashes
+// (stateIDs / dev rewind --to unchanged) cover every state that reads a shared
+// asset; readAssetRefs still reads and hashes each unique asset path once per
+// definition.
 func assetRefs(states []StateView) []stateAssetRefs {
 	var out []stateAssetRefs
-	seen := map[string]bool{}
 	for _, s := range states {
+		seen := map[string]bool{}
 		sr := stateAssetRefs{node: s.node, path: s.Path}
 		var refs, texts []string
 		add := func(value string, prompt bool) {
@@ -78,11 +82,11 @@ func assetRefs(states []StateView) []stateAssetRefs {
 				value = tail
 			}
 			if strings.HasPrefix(value, "{assets}/") {
-				path := strings.TrimPrefix(value, "{assets}/")
+				p := strings.TrimPrefix(value, "{assets}/")
 				if prompt {
-					path, _, _ = strings.Cut(path, "#")
+					p, _, _ = strings.Cut(p, "#")
 				}
-				refs = append(refs, path)
+				refs = append(refs, p)
 			} else {
 				texts = append(texts, value)
 			}
@@ -103,6 +107,14 @@ func assetRefs(states []StateView) []stateAssetRefs {
 				if desc.kind == "bound" {
 					add(desc.tmpl, false)
 				}
+			}
+		}
+		if ck, ok := s.node.kind.(*commandKind); ok {
+			if ck.dir != "" {
+				add(ck.dir, false)
+			}
+			if ck.stdin != "" {
+				add(ck.stdin, false)
 			}
 		}
 		for _, arg := range s.Argv {
@@ -166,7 +178,7 @@ func assetRefs(states []StateView) []stateAssetRefs {
 }
 
 // AssetReadFailure records one declared workflow asset or asset root that
-// could not be opened or read from the filesystem.
+// could not be opened or read.
 type AssetReadFailure struct {
 	Root string
 	Rel  string // empty if the root directory itself failed to open
@@ -175,7 +187,7 @@ type AssetReadFailure struct {
 
 // AssetReadError reports that one or more declared workflow assets could not
 // be opened or read (for example EPERM in a sandbox or ENOENT after moving
-// an asset directory). It intentionally does NOT wrap ErrDefChanged.
+// an external --assets directory). It intentionally does NOT wrap ErrDefChanged.
 type AssetReadError struct {
 	Failures []AssetReadFailure
 }
@@ -213,9 +225,9 @@ func (e *AssetReadError) Error() string {
 	fix := "fix: verify the asset path is readable, or pass --assets <dir>"
 	switch {
 	case errors.Is(f.Err, fs.ErrPermission):
-		fix = "fix: grant read access to this asset directory, or pass --assets <readable-dir> (or resume --adopt --assets <readable-dir> for an existing run)"
+		fix = "fix: grant read access to this asset directory, or omit --assets to use embedded assets"
 	case errors.Is(f.Err, fs.ErrNotExist):
-		fix = "fix: restore the missing asset path, or pass --assets <dir> (or resume --adopt --assets <dir> for an existing run)"
+		fix = "fix: restore the missing asset path, or omit --assets to use embedded assets"
 	}
 	return fmt.Sprintf("asset read failed: %s: %v%s\n%s", target, f.Err, more, fix)
 }
@@ -227,20 +239,24 @@ type assetReads struct {
 	readErrs      []AssetReadFailure
 }
 
-// readAssetRefs reads each reference under root through fsys: a file's
-// content digest, "directory", or "unavailable" with a problem. The typed
-// template dependency graph is also available per state for state IDs.
+// readAssetRefs reads each reference through fsys: a file's content digest,
+// recursive directory content digest ("dir-sha256:..."), or "unavailable" with
+// a problem. The typed template dependency graph is also available per state
+// for state IDs.
 func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool) assetReads {
 	var reads assetReads
 	var templates assetFS
 	var rawTemplates assetFS
 	var recordedTemplateErr map[string]bool
 	diskBacked := isDiskBackedAssetFS(fsys)
+	loader, _ := fsys.(assetLoader)
 	for _, sr := range refs {
 		reads.problems = append(reads.problems, sr.problems...)
 		if sr.template {
 			if templates == nil {
-				if diskBacked {
+				if fsys == nil {
+					templates = failedAssets{err: errors.New("declare Assets(embed.FS)")}
+				} else if diskBacked {
 					if _, isConfined := fsys.(confinedAssets); isConfined {
 						rawTemplates = fsys
 					} else {
@@ -255,7 +271,7 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool)
 					defer closeRoot()
 				}
 			}
-			if diskBacked && !check {
+			if diskBacked && !check && root != "" {
 				if files, digests, ok := lookupCaptureTemplateCache(sr.node, root, rawTemplates); ok {
 					if reads.contents == nil {
 						reads.contents = map[string]string{}
@@ -273,14 +289,14 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool)
 			var t *checkedTemplate
 			var err error
 			if check {
-				if diskBacked {
+				if diskBacked && root != "" {
 					if cached, ok := lookupCheckedTemplateCache(sr.node, root, rawTemplates); ok {
 						t = cached
 					}
 				}
 				if t == nil {
 					t, err = loadTemplate(sr.node, templates)
-					if err == nil && diskBacked {
+					if err == nil && diskBacked && root != "" {
 						storeCheckedTemplateCache(sr.node, root, rawTemplates, t)
 					}
 				}
@@ -302,30 +318,28 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool)
 				reads.contents[file] = digest
 				stateDigests[file] = digest
 			}
-			if !check && err == nil && diskBacked {
+			if !check && err == nil && diskBacked && root != "" {
 				storeCaptureTemplateCache(sr.node, root, rawTemplates, t, stateDigests)
 			}
-			if root != "" {
-				if cta, ok := templates.(*cachedTemplateAssets); ok {
-					for _, name := range slices.Sorted(maps.Keys(cta.reads)) {
-						r := cta.reads[name]
-						if r.err == nil || recordedTemplateErr[name] {
-							continue
-						}
+			if cta, ok := templates.(*cachedTemplateAssets); ok {
+				for _, name := range slices.Sorted(maps.Keys(cta.reads)) {
+					r := cta.reads[name]
+					if r.err == nil || recordedTemplateErr[name] {
+						continue
+					}
+					if recordedTemplateErr == nil {
+						recordedTemplateErr = map[string]bool{}
+					}
+					recordedTemplateErr[name] = true
+					reads.readErrs = append(reads.readErrs, AssetReadFailure{Root: root, Rel: name, Err: r.err})
+				}
+				if len(cta.reads) == 0 {
+					if fa, ok := cta.assetFS.(failedAssets); ok && !recordedTemplateErr[""] {
 						if recordedTemplateErr == nil {
 							recordedTemplateErr = map[string]bool{}
 						}
-						recordedTemplateErr[name] = true
-						reads.readErrs = append(reads.readErrs, AssetReadFailure{Root: root, Rel: name, Err: r.err})
-					}
-					if len(cta.reads) == 0 {
-						if fa, ok := cta.assetFS.(failedAssets); ok && !recordedTemplateErr[""] {
-							if recordedTemplateErr == nil {
-								recordedTemplateErr = map[string]bool{}
-							}
-							recordedTemplateErr[""] = true
-							reads.readErrs = append(reads.readErrs, AssetReadFailure{Root: root, Err: fa.err})
-						}
+						recordedTemplateErr[""] = true
+						reads.readErrs = append(reads.readErrs, AssetReadFailure{Root: root, Err: fa.err})
 					}
 				}
 			}
@@ -342,8 +356,8 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool)
 			var err error
 			var fsReadAttempted bool
 			switch {
-			case root == "":
-				err = fmt.Errorf("declare Assets(root)")
+			case fsys == nil:
+				err = fmt.Errorf("declare Assets(embed.FS)")
 			case !filepath.IsLocal(rel):
 				err = fmt.Errorf("path must stay within the asset root")
 			default:
@@ -352,8 +366,16 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool)
 				info, err = fsys.Stat(rel)
 				if err == nil {
 					if info.IsDir() {
-						reads.contents[rel] = "directory"
-					} else if diskBacked {
+						if loader != nil {
+							var digest string
+							digest, err = hashAssetDir(loader, rel)
+							if err == nil {
+								reads.contents[rel] = digest
+							}
+						} else {
+							reads.contents[rel] = "directory"
+						}
+					} else if diskBacked && root != "" {
 						sk := statKeyOf(info)
 						if digest, ok := lookupAssetDigestCache(root, rel, sk); ok {
 							reads.contents[rel] = digest
@@ -390,11 +412,32 @@ func readAssetRefs(root string, refs []stateAssetRefs, fsys assetFS, check bool)
 }
 
 func ruleAssets(c *lintCtx) []Problem {
-	root := c.d.assets
-	for i := len(c.ancestors) - 1; root == "" && i >= 0; i-- {
-		root = c.ancestors[i].assets
+	return ruleAssetsAt(c, "")
+}
+
+func ruleAssetsAt(c *lintCtx, overrideDir string) []Problem {
+	bundle := effectiveAssetBundle(c.d, c.ancestors)
+	rootDef := c.d
+	if len(c.ancestors) > 0 {
+		rootDef = c.ancestors[0]
 	}
-	_, problems := assetContents(root, c.states)
+	scopedOverride := overrideDirForBundle(rootDef, bundle, overrideDir)
+	var problems []Problem
+	loader, _ := effectiveAssetLoader(bundle, scopedOverride)
+	for _, s := range c.states {
+		if k, ok := s.node.kind.(*agentKind); ok {
+			problems = append(problems, lintSealedPromptHandles(s.node, k.prompt, bundle, loader)...)
+			for _, in := range k.prompt.inputs {
+				desc := in.inputRef()
+				if !desc.assetBound {
+					continue
+				}
+				problems = append(problems, lintSealedBoundAsset(s.node, desc, bundle, loader)...)
+			}
+		}
+	}
+	_, readProblems := assetContents(bundle, scopedOverride, c.states)
+	problems = append(problems, readProblems...)
 	for _, p := range c.d.params {
 		if strings.EqualFold(p.name, "assets") {
 			problems = append(problems, Problem{Rule: RuleBuild, Msg: "assets is an engine binding, not a run parameter"})
@@ -406,170 +449,91 @@ func ruleAssets(c *lintCtx) []Problem {
 	return problems
 }
 
-func effectiveAssets(d *Def, override string) string {
-	root := override
-	if root == "" {
-		root = d.assets
-	}
-	if root == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		return root
-	}
-	return abs
-}
-
-// resolveWorkspaceAssets prefers a repo-local skills directory under workspace
-// (.agents/skills, then .claude/skills) over an empty or $HOME/global declared
-// asset root when --assets is omitted, provided the candidate satisfies d's
-// declared asset references.
-func resolveWorkspaceAssets(d *Def, workspace string) string {
-	if workspace == "" {
-		return ""
-	}
-	if d != nil && d.assets != "" && !isGlobalAssetRoot(d.assets) {
-		return ""
-	}
-	for _, rel := range []string{filepath.Join(".agents", "skills"), filepath.Join(".claude", "skills")} {
-		candidate := filepath.Join(workspace, rel)
-		info, err := os.Stat(candidate)
-		if err != nil || !info.IsDir() {
-			continue
+func lintSealedPromptHandles(n *node, p Prompt, bundle *assetBundle, loader assetLoader) []Problem {
+	var out []Problem
+	checkHandle := func(kind string, f AssetFile) {
+		if f.b == nil || f.rel == "" {
+			out = append(out, n.problem(RuleBuild, "%s requires a non-zero AssetFile from Def.Assets", kind))
+			return
 		}
-		abs := effectiveAssets(nil, candidate)
-		if d != nil && len(assetProblems(d, assetRoots(d, abs))) > 0 {
-			continue
+		if bundle != nil && f.b != bundle {
+			out = append(out, n.problem(RuleBuild, "%s asset %q belongs to a different AssetSet than definition %s", kind, f.rel, n.def.name))
+			return
 		}
-		return abs
-	}
-	return ""
-}
-
-// isGlobalAssetRoot reports whether root points under a user-global config/tool
-// directory ($HOME/.claude, $HOME/.codex, $HOME/.agents, $HOME/.gemini,
-// $HOME/.config, $HOME/.local) or standard system install prefixes rather than
-// an intentional project or test asset path.
-func isGlobalAssetRoot(root string) bool {
-	if root == "" {
-		return false
-	}
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		return false
-	}
-	abs = filepath.Clean(abs)
-	var homes []string
-	if h := os.Getenv("HOME"); h != "" {
-		if ha, err := filepath.Abs(h); err == nil {
-			homes = append(homes, filepath.Clean(ha))
-		}
-	}
-	if h, err := os.UserHomeDir(); err == nil && h != "" {
-		if ha, err := filepath.Abs(h); err == nil {
-			ha = filepath.Clean(ha)
-			if !slices.Contains(homes, ha) {
-				homes = append(homes, ha)
+		if loader != nil && p.template == nil {
+			info, err := loader.Stat(f.rel)
+			if err == nil && info.IsDir() {
+				out = append(out, n.problem(RuleBuild, "%s asset %q is a directory, not a regular file", kind, f.rel))
 			}
 		}
 	}
-	var bases []string
-	for _, home := range homes {
-		for _, sub := range []string{".claude", ".codex", ".agents", ".gemini", ".config", ".local"} {
-			bases = append(bases, filepath.Join(home, sub))
+	if p.asset != nil {
+		kind := "PromptFile"
+		if p.template != nil {
+			kind = "PromptTemplate"
+			if p.item != nil {
+				kind = "PromptTemplateFor"
+			}
 		}
+		checkHandle(kind, *p.asset)
 	}
-	bases = append(bases, "/usr", "/opt", "/etc")
-	for _, base := range bases {
-		if rel, err := filepath.Rel(base, abs); err == nil && filepath.IsLocal(rel) {
-			return true
-		}
+	for _, cand := range p.assetCands {
+		checkHandle("PromptFor", cand)
 	}
-	return false
+	return out
 }
 
-// lintServedAssets checks the selected root without mutating a definition shared by callers.
-func (d *Def) lintServedAssets(root string) []Problem {
-	return d.lintServedAssetRoots(assetRoots(d, root))
+func lintSealedBoundAsset(n *node, desc inputDesc, bundle *assetBundle, loader assetLoader) []Problem {
+	kind := "BoundAssetFile"
+	if desc.assetWantDir {
+		kind = "BoundAssetDir"
+	}
+	if desc.assetBundle == nil || desc.assetRel == "" {
+		return []Problem{n.problem(RuleBuild, "%s %q requires a non-zero handle from Def.Assets", kind, desc.name)}
+	}
+	if bundle != nil && desc.assetBundle != bundle {
+		return []Problem{n.problem(RuleBuild, "%s %q asset %q belongs to a different AssetSet than definition %s", kind, desc.name, desc.assetRel, n.def.name)}
+	}
+	if loader == nil {
+		return nil
+	}
+	info, err := loader.Stat(desc.assetRel)
+	if err != nil {
+		return nil // reported by readAssetRefs
+	}
+	if desc.assetWantDir && !info.IsDir() {
+		return []Problem{n.problem(RuleBuild, "%s %q asset %q is not a directory", kind, desc.name, desc.assetRel)}
+	}
+	if !desc.assetWantDir && info.IsDir() {
+		return []Problem{n.problem(RuleBuild, "%s %q asset %q is a directory, not a regular file", kind, desc.name, desc.assetRel)}
+	}
+	return nil
 }
 
-func (d *Def) lintServedAssetRoots(roots map[string]string) []Problem {
+// lintServedAssets checks the definition with an optional explicit --assets
+// override directory without mutating the shared definition.
+func (d *Def) lintServedAssets(overrideDir string) []Problem {
 	selected := append([]rule(nil), rules...)
 	selected[0] = func(c *lintCtx) []Problem {
-		names := make([]string, 0, len(c.ancestors)+1)
-		for _, ancestor := range c.ancestors {
-			names = append(names, ancestor.name)
-		}
-		names = append(names, c.d.name)
-		_, ps := assetContents(roots[strings.Join(names, "/")], c.states)
-		return ps
+		return ruleAssetsAt(c, overrideDir)
 	}
 	return append(lintDef(d, "", map[*Def]bool{}, selected, true), lintDef(d, "", map[*Def]bool{}, servedRules, false)...)
 }
 
-// assetRoots captures each definition's effective root, including inherited
-// roots. It preserves child definitions with independent asset declarations.
-func assetRoots(d *Def, override string) map[string]string {
-	roots := map[string]string{}
-	var walk func(DefView, string)
-	walk = func(v DefView, prefix string) {
-		key := prefix + v.Name
-		root := v.assetRoot
-		if override != "" {
-			root = override
-		}
-		if root != "" {
-			roots[key] = effectiveAssets(nil, root)
-		}
-		for _, child := range v.Children {
-			walk(child, key+"/")
-		}
-	}
-	walk(inspectStructure(d), "")
-	return nilIfEmpty(roots)
-}
-
-func pinnedAssetRoots(d *Def, started *RunStartedData) map[string]string {
-	roots := assetRoots(d, "")
-	if started == nil {
-		return roots
-	}
-	if roots == nil {
-		roots = map[string]string{}
-	}
-	for name, root := range started.AssetRoots {
-		roots[name] = root
-	}
-	// Legacy migrated records carry only the explicitly selected root.
-	if len(started.AssetRoots) == 0 && started.Assets != "" {
-		return assetRoots(d, started.Assets)
-	}
-	return nilIfEmpty(roots)
-}
-
-func (c *cycle) selectedAssetRoots(d *Def) map[string]string {
-	if c.e.opts.Assets != "" || c.st.started == nil {
-		return assetRoots(d, c.e.opts.Assets)
-	}
-	return pinnedAssetRoots(d, c.st.started)
-}
-
-// assetProblems is every asset d's states read that roots do not hold, as
-// definitionHashAssets walks them. Every definition is checked, one with no
-// root against the empty root, so a state reading {assets}/ there is a
-// problem too.
-func assetProblems(d *Def, roots map[string]string) []Problem {
+// assetProblems checks every asset d's states read using d's embedded AssetSet
+// or the explicit overrideDir.
+func assetProblems(d *Def, overrideDir string) []Problem {
 	var out []Problem
-	var walk func(DefView, string)
-	walk = func(v DefView, prefix string) {
-		key := prefix + v.Name
-		_, problems := assetContents(roots[key], v.States)
+	rootView := inspectStructure(d)
+	layout := viewBundleLayout(rootView)
+	var walk func(DefView)
+	walk = func(v DefView) {
+		_, problems := assetContents(v.assetBundle, layout.overrideFor(v.assetBundle, overrideDir), v.States)
 		out = append(out, problems...)
 		for _, child := range v.Children {
-			walk(child, key+"/")
+			walk(child)
 		}
 	}
-	walk(inspectStructure(d), "")
+	walk(rootView)
 	return out
 }

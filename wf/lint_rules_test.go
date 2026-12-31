@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 // Marker types for the per-rule fixtures.
@@ -166,12 +167,13 @@ var ruleCases = []struct {
 	}},
 	{wf.RulePromptTemplate, func() *wf.Def {
 		d, a, _, done := okDef("prompt-template")
-		a.Spec(wf.PromptTemplate("unrooted.tmpl.md"), wf.Retry(wf.Const(1), done))
+		assets := wftest.MemAssets(d, map[string]string{"bad.tmpl.md": "{{missing}}"})
+		a.Spec(wf.PromptTemplate(assets.File("bad.tmpl.md")), wf.Retry(wf.Const(1), done))
 		return d
 	}},
 	{wf.RulePromptCandidates, func() *wf.Def {
 		d, a, _, done := okDef("prompt-candidates")
-		a.Spec(wf.PromptFor(func(rItem) string { return "" }, nil), wf.Retry(wf.Const(1), done))
+		a.Spec(wf.PromptFor(func(rItem) wf.AssetFile { return wf.AssetFile{} }, nil), wf.Retry(wf.Const(1), done))
 		return d
 	}},
 	{wf.RuleCounterScope, func() *wf.Def {
@@ -392,7 +394,7 @@ var ruleCases = []struct {
 		a := wf.NewAgent[rA, string](d)
 		end := wf.NewTerminal[rEnd](d, wf.Success)
 		done := a.To(end, "done")
-		a.Spec(wf.PromptText("Follow it.\n\n```\n"+strings.Repeat("a line of a block too long for a page\n", 100)+"```"),
+		a.Spec(wftest.PromptText("Follow it.\n\n```\n"+strings.Repeat("a line of a block too long for a page\n", 100)+"```"),
 			wf.Retry(wf.Const(1), done).OnClass(wf.Blocked, a.To(end, "blocked")))
 		a.Route(func(string, wf.Ctx) wf.Edge[rA] { return done }, done)
 		return d

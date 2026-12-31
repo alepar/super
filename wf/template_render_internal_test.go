@@ -2,8 +2,6 @@ package wf
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -139,14 +137,14 @@ func TestTemplateInputsSlotUsesOnlyStaticallyUnusedValues(t *testing.T) {
 
 func TestComposedTemplateOptionsBelongToRunRoot(t *testing.T) {
 	type options struct{ Enabled bool }
-	root := New("template-root").Assets(t.TempDir())
-	if err := os.WriteFile(filepath.Join(root.assets, "entry.tmpl.md"), []byte("{{#if Enabled}}Enabled{{/if}}"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	root := New("template-root")
+	assets := testAssets(root, map[string]string{
+		"entry.tmpl.md": "{{#if Enabled}}Enabled{{/if}}",
+	})
 	child := New("template-child")
 	field := Field(Options[options](child), func(o *options) *bool { return &o.Enabled })
 	a := NewAgent[templateAssemblyState, templateAssemblyResult](child)
-	a.Spec(PromptTemplate("{assets}/entry.tmpl.md", field), RetryPolicy[templateAssemblyState]{})
+	a.Spec(PromptTemplate(assets.File("entry.tmpl.md"), field), RetryPolicy[templateAssemblyState]{})
 	NewSub[templateAssemblyState](root, Typed[struct{}, struct{}](child), func(Ctx) struct{} { return struct{}{} })
 	for _, issues := range [][]Problem{CheckTemplates(root), root.Lint()} {
 		found := false

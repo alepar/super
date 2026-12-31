@@ -101,6 +101,38 @@ func (r PromptRef) Resolve(params map[string]string, workspace string) (string, 
 	if pointer == "" {
 		return string(data), nil
 	}
+	return resolvePromptJSONPointer(path, data, pointer)
+}
+
+// resolveAssetFile reads a sealed AssetFile (rel and optional RFC 6901 JSON
+// pointer) directly from loader in memory after substituting {param}
+// placeholders.
+func resolveAssetFile(loader assetLoader, rel, pointer string, params map[string]string) (string, error) {
+	if loader == nil {
+		return "", fmt.Errorf("%w: definition declares no Assets(embed.FS)", ErrPromptNotFound)
+	}
+	boundRel, err := bindPlaceholders(rel, params)
+	if err != nil {
+		return "", err
+	}
+	boundPtr, err := bindPlaceholders(pointer, params)
+	if err != nil {
+		return "", err
+	}
+	data, err := loader.ReadFile(boundRel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("%w: %s", ErrPromptNotFound, boundRel)
+	}
+	if err != nil {
+		return "", err
+	}
+	if boundPtr == "" {
+		return string(data), nil
+	}
+	return resolvePromptJSONPointer(boundRel, data, boundPtr)
+}
+
+func resolvePromptJSONPointer(path string, data []byte, pointer string) (string, error) {
 	var doc any
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return "", fmt.Errorf("prompt %s: %w", path, err)

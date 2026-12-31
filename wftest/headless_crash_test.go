@@ -8,6 +8,7 @@ import (
 
 	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
+	"github.com/alepar/super/wftest"
 )
 
 // liveProc is a HeadlessProcess whose children start and stay alive: the
@@ -153,12 +154,12 @@ func (seedProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMes
 // seedRun is headlessRun for a cross-model ForkFrom step that seeds a bridge session.
 func seedRun(t *testing.T, crash bool) *drv {
 	starts := 0
-	state, assets := t.TempDir(), t.TempDir()
-	if err := os.WriteFile(filepath.Join(assets, "a.tmpl.md"), []byte("{{#if FORKED}}Delta.{{else}}Full.{{/if}}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	state := t.TempDir()
 	type crScout struct{}
 	d := wf.New("cr-seed").Version(1)
+	assets := wftest.MemAssets(d, map[string]string{
+		"a.tmpl.md": "{{#if FORKED}}Delta.{{else}}Full.{{/if}}\n",
+	})
 	scout := wf.NewAgent[crScout, crOut](d)
 	a := wf.NewAgent[crA, crOut](d)
 	done := wf.NewTerminal[crDone](d, wf.Success)
@@ -167,10 +168,9 @@ func seedRun(t *testing.T, crash bool) *drv {
 	scout.Route(func(crOut, wf.Ctx) wf.Edge[crScout] { return toA }, toA)
 	scout.Dispatch(wf.OnFamily(wf.FamilyNamed("claude")), wf.ModelTier(wf.TierTop))
 	next := a.To(done, "done")
-	a.Spec(wf.PromptTemplate("{assets}/a.tmpl.md", wf.Forked()), wf.Retry[crA](wf.Const(2), next))
+	a.Spec(wf.PromptTemplate(assets.File("a.tmpl.md"), wf.Forked()), wf.Retry[crA](wf.Const(2), next))
 	a.Route(func(crOut, wf.Ctx) wf.Edge[crA] { return next }, next)
 	a.Dispatch(wf.OnFamily(wf.FamilyNamed("claude")), wf.ModelTier(wf.TierLight), wf.ForkFrom(scout))
-	d.Assets(assets)
 	return newDrv(t, crash, d, nil, func(o *wf.EngineOptions) {
 		o.StateRoot = state
 		o.RunDir = func(run wf.RunID) string { return filepath.Join(state, "runs", string(run)) }
