@@ -1,0 +1,11 @@
+{
+  "author": {
+    "name": "super"
+  },
+  "description": "Author, drive, evaluate, and optimize Go agent workflows.",
+  "homepage": "https://github.com/alepar/super",
+  "license": "MIT OR Apache-2.0",
+  "name": "super",
+  "repository": "https://github.com/alepar/super",
+  "version": "0.53.0"
+}
