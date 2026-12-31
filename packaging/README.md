@@ -16,7 +16,7 @@ the marketplace directory at its absolute path while it is registered.
 Use the same source commit and version for both harnesses.
 
 ```sh
-python3 scripts/package-plugin.py --ref v0.52.1 --output "$PWD/plugin-release"
+python3 scripts/package-plugin.py --ref v0.53.0 --output "$PWD/plugin-release"
 marketplace="$PWD/plugin-release/marketplace"
 ```
 
@@ -62,7 +62,7 @@ GitHub installs only with the next release.
    `v<version>`, and `plugin-v<version>` atomically.
 
 ```sh
-version=0.52.1  # the released version
+version=0.53.0  # the released version
 python3 scripts/package-plugin.py --ref "v$version" --publish-ref
 git push --atomic origin main "v$version" "plugin-v$version"
 git ls-remote --tags origin "v$version" "plugin-v$version"

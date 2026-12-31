@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.53.0
+
+The Go module is `github.com/alepar/super` at tag `v0.53.0`. GitHub plugin installs use `plugin-v0.53.0`.
+
+### What changed
+
+- Workflow authors register compile-time assets with `Def.Assets(embed.FS, ...)` and use typed file and directory handles. Prompt text accepts compile-time constants. Embedded prompts render in memory, and file paths for subprocesses are materialized in the run directory on demand.
+- `assets extract` writes embedded bundles for local editing. `--assets <dir>` explicitly selects an external override and emits a warning. Multi-bundle definitions use the same layout for extraction and overrides. Run status reports the active asset source.
+- Workflow definition hashes cover structure. Per-state hashes still track the assets each state uses for unchanged-state rewind checks.
+
+### Upgrading
+
+- Replace string-path asset registration and file/template prompt arguments with embedded asset registration and typed handles. Replace dynamic prompt text with declared inputs to constant templates. Migrate checkout-based or auto-discovered skills to embedded assets.
+- Finish in-flight disk-backed runs with their original binary and assets. The rebuilt workflow can have a different definition hash, so check the explicit adoption or migration path before switching an existing run to it.
+
 ## v0.52.1
 
 The Go module is `github.com/alepar/super` at tag `v0.52.1`. GitHub plugin installs use `plugin-v0.52.1`.
