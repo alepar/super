@@ -1,0 +1,4 @@
+interface:
+  display_name: "Super Feedback"
+  short_description: "Report scrubbed engine and skill findings to alepar/super"
+  default_prompt: "Use $super-feedback to gather run diagnostics, analyze and scrub engine or skill findings, confirm verbatim, and file an issue to alepar/super."
