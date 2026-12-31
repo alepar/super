@@ -2,7 +2,11 @@
 
 package wf
 
-import "syscall"
+import (
+	"syscall"
+
+	"github.com/alepar/super/harness"
+)
 
 // headlessGroupVerified is false: this OS gives the supervisor no way to
 // list a process group, so it cannot say when a child's tool processes are
@@ -20,3 +24,6 @@ func sandboxedOS() string { return "" }
 
 // listGroupOS observes nothing here: a group that exists cannot be listed.
 func listGroupOS(int) (members, ok bool) { return false, false }
+
+// listLiveProcsOS observes nothing on this OS.
+func listLiveProcsOS() ([]harness.SupervisedProc, bool) { return nil, false }

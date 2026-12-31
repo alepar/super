@@ -261,10 +261,10 @@ func (p osProcess) SendMessage(ctx context.Context, h HeadlessStartedData, msg h
 		return harness.DriveMessageAck{}, err
 	}
 	if err != nil || st.Exited || st.Err != "" {
-		return harness.DriveMessageAck{ID: msg.ID, OK: false, Code: "ended", Error: "headless child is no longer running"}, nil
+		return harness.DriveMessageAck{ID: msg.ID, OK: false, Code: "ended", Undelivered: true, Error: "headless child is no longer running"}, nil
 	}
 	if !st.LiveMessage {
-		return harness.DriveMessageAck{ID: msg.ID, OK: false, Code: "unsupported", Error: "headless child does not support live messaging"}, nil
+		return harness.DriveMessageAck{ID: msg.ID, OK: false, Code: "unsupported", Undelivered: true, Error: "headless child does not support live messaging"}, nil
 	}
 	if !supervisorBeatsIn(root, h.Status) {
 		return harness.DriveMessageAck{ID: msg.ID, OK: false, Code: "unknown", Error: "headless supervisor heartbeat is stale"}, nil
@@ -309,9 +309,22 @@ func (p osProcess) SendMessage(ctx context.Context, h HeadlessStartedData, msg h
 		_ = ctlDir.Remove(ackName)
 		var ack harness.DriveMessageAck
 		if jerr := json.Unmarshal(rawAck, &ack); jerr != nil {
-			return harness.DriveMessageAck{}, false, jerr
+			return harness.DriveMessageAck{
+				ID:    msg.ID,
+				OK:    false,
+				Code:  "unknown",
+				Error: fmt.Sprintf("corrupt control acknowledgement %s: %v", ackName, jerr),
+			}, true, nil
 		}
-		ack.ID = cmp.Or(ack.ID, msg.ID)
+		if ack.ID != "" && ack.ID != msg.ID {
+			return harness.DriveMessageAck{
+				ID:    msg.ID,
+				OK:    false,
+				Code:  "unknown",
+				Error: fmt.Sprintf("stale control acknowledgement %q for request %s", ack.ID, msg.ID),
+			}, true, nil
+		}
+		ack.ID = msg.ID
 		return ack, true, nil
 	}
 

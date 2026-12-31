@@ -1409,10 +1409,11 @@ func driveAgyACP(ctx context.Context, dio HeadlessDriveIO) error {
 	handleLiveMessage := func(del DriveMessageDelivery) error {
 		if finished || isSettled() {
 			del.Respond(DriveMessageAck{
-				ID:    del.Message.ID,
-				OK:    false,
-				Code:  "ended",
-				Error: "unit already settled",
+				ID:          del.Message.ID,
+				OK:          false,
+				Code:        "ended",
+				Undelivered: true,
+				Error:       "unit already settled",
 			})
 			return nil
 		}
@@ -1443,10 +1444,11 @@ func driveAgyACP(ctx context.Context, dio HeadlessDriveIO) error {
 		if err := sendCancel(); err != nil {
 			interruptingPromptID = 0
 			del.Respond(DriveMessageAck{
-				ID:    del.Message.ID,
-				OK:    false,
-				Code:  agyLiveMessageErrCode(err, ctx),
-				Error: err.Error(),
+				ID:          del.Message.ID,
+				OK:          false,
+				Code:        agyLiveMessageErrCode(err, ctx),
+				Undelivered: true,
+				Error:       err.Error(),
 			})
 			return err
 		}
@@ -1462,19 +1464,21 @@ func driveAgyACP(ctx context.Context, dio HeadlessDriveIO) error {
 				interruptingPromptID = 0
 				cancelAndClose()
 				del.Respond(DriveMessageAck{
-					ID:    del.Message.ID,
-					OK:    false,
-					Code:  "ended",
-					Error: ctx.Err().Error(),
+					ID:          del.Message.ID,
+					OK:          false,
+					Code:        "ended",
+					Undelivered: true,
+					Error:       ctx.Err().Error(),
 				})
 				return ctx.Err()
 			case <-timer.C:
 				interruptingPromptID = 0
 				del.Respond(DriveMessageAck{
-					ID:    del.Message.ID,
-					OK:    false,
-					Code:  "timeout",
-					Error: "timed out awaiting session/cancel completion from agy acp",
+					ID:          del.Message.ID,
+					OK:          false,
+					Code:        "timeout",
+					Undelivered: true,
+					Error:       "timed out awaiting session/cancel completion from agy acp",
 				})
 				return nil
 			case item, ok := <-readCh:
@@ -1483,38 +1487,42 @@ func driveAgyACP(ctx context.Context, dio HeadlessDriveIO) error {
 					if isSettled() {
 						finished = true
 						del.Respond(DriveMessageAck{
-							ID:    del.Message.ID,
-							OK:    false,
-							Code:  "ended",
-							Error: "unit already settled",
+							ID:          del.Message.ID,
+							OK:          false,
+							Code:        "ended",
+							Undelivered: true,
+							Error:       "unit already settled",
 						})
 						return nil
 					}
 					del.Respond(DriveMessageAck{
-						ID:    del.Message.ID,
-						OK:    false,
-						Code:  "ended",
-						Error: errAgyACPChildEnded.Error(),
+						ID:          del.Message.ID,
+						OK:          false,
+						Code:        "ended",
+						Undelivered: true,
+						Error:       errAgyACPChildEnded.Error(),
 					})
 					return errAgyACPChildEnded
 				}
 				if item.err != nil {
 					interruptingPromptID = 0
 					del.Respond(DriveMessageAck{
-						ID:    del.Message.ID,
-						OK:    false,
-						Code:  agyLiveMessageErrCode(item.err, ctx),
-						Error: item.err.Error(),
+						ID:          del.Message.ID,
+						OK:          false,
+						Code:        agyLiveMessageErrCode(item.err, ctx),
+						Undelivered: true,
+						Error:       item.err.Error(),
 					})
 					return item.err
 				}
 				if err := processIncomingLine(item.line); err != nil {
 					interruptingPromptID = 0
 					del.Respond(DriveMessageAck{
-						ID:    del.Message.ID,
-						OK:    false,
-						Code:  agyLiveMessageErrCode(err, ctx),
-						Error: err.Error(),
+						ID:          del.Message.ID,
+						OK:          false,
+						Code:        agyLiveMessageErrCode(err, ctx),
+						Undelivered: true,
+						Error:       err.Error(),
 					})
 					return err
 				}
@@ -1524,10 +1532,11 @@ func driveAgyACP(ctx context.Context, dio HeadlessDriveIO) error {
 		interruptingPromptID = 0
 		if err := emitCancelledOpenTools(); err != nil {
 			del.Respond(DriveMessageAck{
-				ID:    del.Message.ID,
-				OK:    false,
-				Code:  agyLiveMessageErrCode(err, ctx),
-				Error: err.Error(),
+				ID:          del.Message.ID,
+				OK:          false,
+				Code:        agyLiveMessageErrCode(err, ctx),
+				Undelivered: true,
+				Error:       err.Error(),
 			})
 			return err
 		}
@@ -1548,10 +1557,11 @@ func driveAgyACP(ctx context.Context, dio HeadlessDriveIO) error {
 			})
 			closeStdin()
 			del.Respond(DriveMessageAck{
-				ID:    del.Message.ID,
-				OK:    false,
-				Code:  "ended",
-				Error: "unit already settled",
+				ID:          del.Message.ID,
+				OK:          false,
+				Code:        "ended",
+				Undelivered: true,
+				Error:       "unit already settled",
 			})
 			return nil
 		}

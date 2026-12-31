@@ -390,10 +390,11 @@ func driveClaudeStreamJSON(ctx context.Context, dio HeadlessDriveIO) error {
 	handleLiveMessage := func(del DriveMessageDelivery) error {
 		if finished || isSettled() {
 			del.Respond(DriveMessageAck{
-				ID:    del.Message.ID,
-				OK:    false,
-				Code:  "ended",
-				Error: "unit already settled",
+				ID:          del.Message.ID,
+				OK:          false,
+				Code:        "ended",
+				Undelivered: true,
+				Error:       "unit already settled",
 			})
 			return nil
 		}

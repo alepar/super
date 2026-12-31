@@ -1099,14 +1099,14 @@ var Subcommands = []Subcommand{
 	{
 		Name:    "message",
 		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--text msg", "--stdin", "--interrupt", "--json"},
-		Summary: "deliver a live message over stdio to a running protocol-driven headless child (--interrupt: cancel its in-flight turn/tool in-process and start the next turn immediately)",
+		Summary: "deliver a live message over stdio to a running protocol-driven headless child (--interrupt: cancel its in-flight turn/tool in-process, drain interrupted commands, and start the next turn once confirmed)",
 		handle:  (*cli).drive,
 		subject: "run id",
 		Args:    []string{"name"},
 		define: func(fs *flag.FlagSet, f *flags) {
 			fs.StringVar(&f.text, "text", "", "message text to deliver to the live headless child")
 			fs.BoolVar(&f.stdin, "stdin", false, "read message text from stdin")
-			fs.BoolVar(&f.interrupt, "interrupt", false, "cancel the child's current turn/tool in-process and start a new turn with the message")
+			fs.BoolVar(&f.interrupt, "interrupt", false, "cancel the child's current turn/tool in-process, drain interrupted commands where supported, and start a new turn once cancellation is confirmed")
 			fs.BoolVar(&f.json, "json", false, "print the MessageResult as JSON")
 		},
 		act: func(c *cli, row Subcommand, stateDir string, run RunID, f *flags) int {

@@ -591,7 +591,7 @@ func renderStallCheck(b *strings.Builder, s StalledView, quiet bool, l func(verb
 		fmt.Fprintf(b, "  Inspect its stream without stopping it:\n  %s\n  If it is still doing legitimate long work, rearm the wait:\n  %s\n",
 			l("tail", s.Name), l("heartbeat", "active", s.Name))
 		if s.LiveMessaging {
-			fmt.Fprintf(b, "  To steer this live headless child without stopping its running tool, run:\n  %s\n  To cancel its current turn/tool in-process and start the next turn immediately, run:\n  %s\n",
+			fmt.Fprintf(b, "  To steer this live headless child without stopping its running tool, run:\n  %s\n  To cancel its current turn/tool in-process and start a follow-up turn, run:\n  %s\n",
 				l("message", s.Name, "--text", "<guidance>"),
 				l("message", s.Name, "--interrupt", "--text", "<guidance>"))
 		}

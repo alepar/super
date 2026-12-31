@@ -363,7 +363,29 @@ func writeControlAck(ctlDir *safefs.Dir, id string, ack harness.DriveMessageAck)
 	return ctlDir.WriteFileAtomic(form.FormatControlAckName(id), raw, 0o600, false)
 }
 
-func sweepEndedControlReqs(ctlDir *safefs.Dir) {
+func finishControlMailbox(ctlDir *safefs.Dir, inFlight *inFlightControlReq) {
+	if ctlDir == nil {
+		return
+	}
+	if inFlight != nil {
+		select {
+		case ack := <-inFlight.replyCh:
+			_ = writeControlAck(ctlDir, inFlight.id, ack)
+		default:
+			_ = writeControlAck(ctlDir, inFlight.id, harness.DriveMessageAck{
+				ID:          inFlight.id,
+				OK:          false,
+				Code:        "unknown",
+				Undelivered: false,
+				Error:       "headless child ended after message was dispatched without driver acknowledgement",
+			})
+		}
+		_ = ctlDir.Remove(inFlight.reqName)
+	}
+	sweepEndedControlReqs(ctlDir, "")
+}
+
+func sweepEndedControlReqs(ctlDir *safefs.Dir, skipID string) {
 	if ctlDir == nil {
 		return
 	}
@@ -372,11 +394,15 @@ func sweepEndedControlReqs(ctlDir *safefs.Dir) {
 		return
 	}
 	for _, ent := range entries {
+		if skipID != "" && ent.id == skipID {
+			continue
+		}
 		_ = writeControlAck(ctlDir, ent.id, harness.DriveMessageAck{
-			ID:    ent.id,
-			OK:    false,
-			Code:  "ended",
-			Error: "headless child already ended",
+			ID:          ent.id,
+			OK:          false,
+			Code:        "ended",
+			Undelivered: true,
+			Error:       "headless child already ended",
 		})
 		_ = ctlDir.Remove(ent.reqName)
 	}
@@ -916,16 +942,18 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			defer closeChildStdin()
 			defer outR.Close()
 			driverDone <- driverHL.DriveLaunch(driverCtx, harness.HeadlessDriveIO{
-				Kind:        drv.Kind,
-				Config:      drv.Config,
-				Brief:       in,
-				ChildStdin:  inW,
-				ChildStdout: outR,
-				StreamOut:   out,
-				Log:         errf,
-				SettledPath: headlessSettledPath(status),
-				Messages:    driverMsgCh,
-				OnInit:      syncOnInit,
+				Kind:         drv.Kind,
+				Config:       drv.Config,
+				Brief:        in,
+				ChildStdin:   inW,
+				ChildStdout:  outR,
+				StreamOut:    out,
+				Log:          errf,
+				SettledPath:  headlessSettledPath(status),
+				Messages:     driverMsgCh,
+				ChildPid:     pid,
+				ObserveProcs: listLiveProcs,
+				OnInit:       syncOnInit,
 			})
 		}()
 	}
@@ -963,26 +991,9 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 	}()
 
 	drainControlOnEnd := func() {
-		if ctlDir == nil {
-			return
-		}
-		if inFlight != nil {
-			select {
-			case ack := <-inFlight.replyCh:
-				_ = writeControlAck(ctlDir, inFlight.id, ack)
-			default:
-				_ = writeControlAck(ctlDir, inFlight.id, harness.DriveMessageAck{
-					ID:    inFlight.id,
-					OK:    false,
-					Code:  "ended",
-					Error: "headless child ended before processing message",
-				})
-			}
-			_ = ctlDir.Remove(inFlight.reqName)
-			inFlight = nil
-			inFlightReplyCh = nil
-		}
-		sweepEndedControlReqs(ctlDir)
+		finishControlMailbox(ctlDir, inFlight)
+		inFlight = nil
+		inFlightReplyCh = nil
 	}
 
 	dispatchNextControlReq := func(forceScan bool) {
@@ -1005,10 +1016,11 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			}
 			if rerr != nil {
 				_ = writeControlAck(ctlDir, ent.id, harness.DriveMessageAck{
-					ID:    ent.id,
-					OK:    false,
-					Code:  "invalid_request",
-					Error: rerr.Error(),
+					ID:          ent.id,
+					OK:          false,
+					Code:        "invalid_request",
+					Undelivered: true,
+					Error:       rerr.Error(),
 				})
 				_ = ctlDir.Remove(ent.reqName)
 				continue
@@ -1016,10 +1028,11 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			var msg harness.DriveMessage
 			if jerr := json.Unmarshal(raw, &msg); jerr != nil {
 				_ = writeControlAck(ctlDir, ent.id, harness.DriveMessageAck{
-					ID:    ent.id,
-					OK:    false,
-					Code:  "invalid_request",
-					Error: jerr.Error(),
+					ID:          ent.id,
+					OK:          false,
+					Code:        "invalid_request",
+					Undelivered: true,
+					Error:       jerr.Error(),
 				})
 				_ = ctlDir.Remove(ent.reqName)
 				continue
@@ -1148,7 +1161,11 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			dispatchNextControlReq(true)
 		case <-ctlTickCh:
 			if driverFinished || childExited || !termAt.IsZero() {
-				sweepEndedControlReqs(ctlDir)
+				skipID := ""
+				if inFlight != nil {
+					skipID = inFlight.id
+				}
+				sweepEndedControlReqs(ctlDir, skipID)
 			} else {
 				dispatchNextControlReq(false)
 			}

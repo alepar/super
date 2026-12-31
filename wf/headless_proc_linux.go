@@ -8,6 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/alepar/super/form"
+	"github.com/alepar/super/harness"
 )
 
 // headlessGroupVerified: the supervisor lists a process group through /proc.
@@ -96,4 +99,35 @@ func listGroupOS(pgid int) (members, ok bool) {
 		}
 	}
 	return false, true
+}
+
+// listLiveProcsOS snapshots every live non-zombie process visible in /proc.
+// ok is false when /proc cannot be listed.
+func listLiveProcsOS() ([]harness.SupervisedProc, bool) {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, false
+	}
+	var procs []harness.SupervisedProc
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		b, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		st, err := form.ParseLinuxProcStat(string(b))
+		if err != nil || st.State == 'Z' {
+			continue
+		}
+		procs = append(procs, harness.SupervisedProc{
+			Pid:   st.Pid,
+			Ppid:  st.Ppid,
+			Pgrp:  st.Pgrp,
+			Start: st.StartTime,
+		})
+	}
+	return procs, true
 }

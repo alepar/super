@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- A live Codex `message --interrupt` waits for the interrupted turn's commands to exit before starting the follow-up. It preserves the session and earlier background commands.
+- A confirmed rejection can include a supervised `interrupt` recovery command. When delivery is uncertain, `wf.ErrMessageOutcomeUnknown` directs the operator to inspect the worker before retrying. The default live message acknowledgement timeout is 45 seconds.
+
+### Upgrading
+
+- Workers launched by v0.53.0 or earlier keep their original supervisor. Relaunch the worker, or stop and resume it through supervised `interrupt`, to get the new drain behavior.
+
 ## v0.53.0
 
 The Go module is `github.com/alepar/super` at tag `v0.53.0`. GitHub plugin installs use `plugin-v0.53.0`.

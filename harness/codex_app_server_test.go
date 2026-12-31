@@ -1668,6 +1668,21 @@ func runFakeCodexLivePeer(
 	peerFn func(t *testing.T, outPath string, r *bufio.Reader, writeFrame func(v any), recorded *[]fakeRPCFrame),
 ) (outPath string, logText string, recorded []fakeRPCFrame, driveErr error) {
 	t.Helper()
+	return runFakeCodexLivePeerWithProcs(t, ctx, plan, brief, settledPath, messages, 0, nil, peerFn)
+}
+
+func runFakeCodexLivePeerWithProcs(
+	t *testing.T,
+	ctx context.Context,
+	plan harness.LaunchPlan,
+	brief string,
+	settledPath string,
+	messages <-chan harness.DriveMessageDelivery,
+	childPid int,
+	observeProcs func() ([]harness.SupervisedProc, bool),
+	peerFn func(t *testing.T, outPath string, r *bufio.Reader, writeFrame func(v any), recorded *[]fakeRPCFrame),
+) (outPath string, logText string, recorded []fakeRPCFrame, driveErr error) {
+	t.Helper()
 	if plan.Driver == nil || !plan.Driver.LiveMessage {
 		t.Fatalf("expected LaunchPlan.Driver with LiveMessage=true, got %+v", plan.Driver)
 	}
@@ -1711,15 +1726,17 @@ func runFakeCodexLivePeer(
 	}()
 
 	driveErr = cx.DriveLaunch(ctx, harness.HeadlessDriveIO{
-		Kind:        plan.Driver.Kind,
-		Config:      plan.Driver.Config,
-		Brief:       strings.NewReader(brief),
-		ChildStdin:  inW,
-		ChildStdout: outR,
-		StreamOut:   outFile,
-		Log:         &logBuf,
-		SettledPath: settledPath,
-		Messages:    messages,
+		Kind:         plan.Driver.Kind,
+		Config:       plan.Driver.Config,
+		Brief:        strings.NewReader(brief),
+		ChildStdin:   inW,
+		ChildStdout:  outR,
+		StreamOut:    outFile,
+		Log:          &logBuf,
+		SettledPath:  settledPath,
+		Messages:     messages,
+		ChildPid:     childPid,
+		ObserveProcs: observeProcs,
 	})
 	_ = inW.Close()
 	_ = outR.Close()
@@ -2005,6 +2022,8 @@ func TestCodexAppServerLiveMessagingSteerInterruptFallbackAndSettledGuard(t *tes
 		ackDone := make(chan harness.DriveMessageAck, 1)
 
 		var sawTurnInterrupt atomic.Bool
+		var sawExperimentalInit atomic.Bool
+		var sawCmdTerminate atomic.Bool
 		var streamPathHolder atomic.Value
 		var activityDuringTurn2 harness.TurnActivity
 		var tailDuringTurn2 harness.HeadlessReading
@@ -2033,6 +2052,7 @@ func TestCodexAppServerLiveMessagingSteerInterruptFallbackAndSettledGuard(t *tes
 			func(t *testing.T, streamPath string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
 				streamPathHolder.Store(streamPath)
 				turnStarts := 0
+				cmdHangTerminated := false
 				for {
 					f, ok := readPeerFrame(r, rec)
 					if !ok {
@@ -2040,6 +2060,14 @@ func TestCodexAppServerLiveMessagingSteerInterruptFallbackAndSettledGuard(t *tes
 					}
 					switch f.Method {
 					case "initialize":
+						var initReq struct {
+							Capabilities struct {
+								ExperimentalAPI bool `json:"experimentalApi"`
+							} `json:"capabilities"`
+						}
+						if json.Unmarshal(f.Params, &initReq) == nil && initReq.Capabilities.ExperimentalAPI {
+							sawExperimentalInit.Store(true)
+						}
 						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
 					case "thread/start":
 						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"model": "gpt-6.3-astra", "thread": map[string]any{"id": "tid-int"}}})
@@ -2055,7 +2083,7 @@ func TestCodexAppServerLiveMessagingSteerInterruptFallbackAndSettledGuard(t *tes
 								"params": map[string]any{
 									"threadId": "tid-int",
 									"turnId":   "turn-1",
-									"item":     map[string]any{"id": "cmd-hang", "type": "commandExecution", "command": "pytest --forever", "status": "inProgress"},
+									"item":     map[string]any{"id": "cmd-hang", "type": "commandExecution", "processId": "proc-hang", "command": "pytest --forever", "status": "inProgress"},
 								},
 							})
 							writeFrame(map[string]any{
@@ -2110,6 +2138,30 @@ func TestCodexAppServerLiveMessagingSteerInterruptFallbackAndSettledGuard(t *tes
 							"method": "turn/completed",
 							"params": map[string]any{"threadId": "tid-int", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
 						})
+					case "thread/backgroundTerminals/list":
+						var data []any
+						if !cmdHangTerminated {
+							data = []any{
+								map[string]any{
+									"itemId":    "cmd-hang",
+									"processId": "proc-hang",
+									"command":   "pytest --forever",
+									"osPid":     4242,
+								},
+							}
+						}
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": data}})
+					case "thread/backgroundTerminals/terminate":
+						var tp struct {
+							ThreadID  string `json:"threadId"`
+							ProcessID string `json:"processId"`
+						}
+						_ = json.Unmarshal(f.Params, &tp)
+						if tp.ThreadID == "tid-int" && tp.ProcessID == "proc-hang" {
+							cmdHangTerminated = true
+							sawCmdTerminate.Store(true)
+						}
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"terminated": true}})
 					case "thread/unsubscribe":
 						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
 						return
@@ -2124,8 +2176,11 @@ func TestCodexAppServerLiveMessagingSteerInterruptFallbackAndSettledGuard(t *tes
 		if !ack.OK || ack.Delivery != "interrupted_and_sent" || ack.ID != "m-0000000000000003" {
 			t.Fatalf("ack = %+v, want OK=true Delivery=interrupted_and_sent", ack)
 		}
-		if !sawTurnInterrupt.Load() {
-			t.Fatal("expected turn/interrupt before Turn 2 turn/start")
+		if !sawExperimentalInit.Load() {
+			t.Fatal("expected initialize capabilities.experimentalApi=true")
+		}
+		if !sawTurnInterrupt.Load() || !sawCmdTerminate.Load() {
+			t.Fatalf("expected turn/interrupt (%v) and thread/backgroundTerminals/terminate (%v) before Turn 2", sawTurnInterrupt.Load(), sawCmdTerminate.Load())
 		}
 		// While Turn 2 was live (after Turn 1's open tool was interrupted), turn.started
 		// must have cleared openTools -> ActivityModelTurn and cleared End -> HeadlessEndNone.
@@ -2234,6 +2289,1938 @@ func TestCodexAppServerLiveMessagingSteerInterruptFallbackAndSettledGuard(t *tes
 		}
 		if sawSteer.Load() || turnStarts.Load() != 1 {
 			t.Fatalf("settled worker must not steer or start Turn 2: sawSteer=%v turnStarts=%d", sawSteer.Load(), turnStarts.Load())
+		}
+	})
+}
+
+func TestCodexAppServerLiveInterruptDrainOrderingAndReparentedGrandchild(t *testing.T) {
+	restore := harness.SetCodexInterruptDrainTimingForTest(2*time.Second, 5*time.Millisecond)
+	defer restore()
+
+	cx := harness.HeadlessFor("codex")
+	ctx := appServerProbeCtx(t)
+
+	for _, yielded := range []bool{false, true} {
+		name := "active_inProgress_command_and_reparented_grandchild"
+		if yielded {
+			name = "yielded_exec_command_with_terminalInteraction_and_reparented_grandchild"
+		}
+		t.Run(name, func(t *testing.T) {
+			plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+				Workspace: "/w",
+				StateDir:  "/s",
+				Model:     "gpt-6.3-astra",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			const (
+				workerPid      = 1000
+				cmdLeaderPid   = 2000
+				cmdGrandkidPid = 2001
+			)
+
+			var mu sync.Mutex
+			procs := []harness.SupervisedProc{
+				{Pid: workerPid, Ppid: 1, Pgrp: workerPid, Start: 10},
+			}
+			var timeline []string
+			recordStep := func(step string) {
+				timeline = append(timeline, step)
+			}
+			listEmpty := false
+			osPollsAfterListEmpty := 0
+
+			observeProcs := func() ([]harness.SupervisedProc, bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				if listEmpty {
+					osPollsAfterListEmpty++
+					if osPollsAfterListEmpty < 3 {
+						recordStep("os:reparented-grandchild-alive")
+					} else if len(procs) > 1 {
+						procs = procs[:1] // grandchild finally exited!
+						recordStep("os:drained")
+					}
+				}
+				return slices.Clone(procs), true
+			}
+
+			msgCh := make(chan harness.DriveMessageDelivery, 1)
+			cmdReady := make(chan struct{})
+			ackDone := make(chan harness.DriveMessageAck, 1)
+			go func() {
+				<-cmdReady
+				reply := make(chan harness.DriveMessageAck, 1)
+				msgCh <- harness.DriveMessageDelivery{
+					Message: harness.DriveMessage{
+						ID:        "m-0000000000000101",
+						Text:      "Start Turn 2 only after OS drain.",
+						Interrupt: true,
+					},
+					Reply: reply,
+				}
+				ackDone <- <-reply
+			}()
+
+			outPath, _, _, driveErr := runFakeCodexLivePeerWithProcs(
+				t, context.Background(), plan, "Turn 1", "", msgCh, workerPid, observeProcs,
+				func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+					turnStarts := 0
+					terminated := false
+					postTermLists := 0
+					for {
+						f, ok := readPeerFrame(r, rec)
+						if !ok {
+							return
+						}
+						switch f.Method {
+						case "initialize":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						case "thread/start":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-order"}}})
+						case "mcpServerStatus/list":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+						case "turn/start":
+							turnStarts++
+							if turnStarts == 1 {
+								mu.Lock()
+								procs = []harness.SupervisedProc{
+									{Pid: workerPid, Ppid: 1, Pgrp: workerPid, Start: 10},
+									{Pid: cmdLeaderPid, Ppid: workerPid, Pgrp: cmdLeaderPid, Start: 20},
+									{Pid: cmdGrandkidPid, Ppid: cmdLeaderPid, Pgrp: cmdLeaderPid, Start: 21},
+								}
+								mu.Unlock()
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+								if !yielded {
+									writeFrame(map[string]any{
+										"method": "item/started",
+										"params": map[string]any{
+											"threadId": "tid-order",
+											"turnId":   "turn-1",
+											"item": map[string]any{
+												"id":        "cmd-1",
+												"type":      "commandExecution",
+												"processId": "proc-1",
+												"command":   "sleep 999",
+												"status":    "inProgress",
+											},
+										},
+									})
+								} else {
+									writeFrame(map[string]any{
+										"method": "item/started",
+										"params": map[string]any{
+											"threadId": "tid-order",
+											"turnId":   "turn-1",
+											"item": map[string]any{
+												"id":      "cmd-1",
+												"type":    "commandExecution",
+												"command": "sleep 999",
+												"status":  "inProgress",
+											},
+										},
+									})
+									writeFrame(map[string]any{
+										"method": "item/completed",
+										"params": map[string]any{
+											"threadId": "tid-order",
+											"turnId":   "turn-1",
+											"item": map[string]any{
+												"id":       "cmd-1",
+												"type":     "commandExecution",
+												"command":  "sleep 999",
+												"status":   "completed",
+												"exitCode": nil,
+											},
+										},
+									})
+									writeFrame(map[string]any{
+										"method": "item/commandExecution/terminalInteraction",
+										"params": map[string]any{
+											"threadId":  "tid-order",
+											"turnId":    "turn-1",
+											"itemId":    "cmd-1",
+											"processId": "proc-1",
+											"stdin":     "",
+										},
+									})
+								}
+								close(cmdReady)
+							} else {
+								mu.Lock()
+								recordStep("rpc:turn/start:2")
+								mu.Unlock()
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-2"}}})
+								writeFrame(map[string]any{
+									"method": "turn/completed",
+									"params": map[string]any{"threadId": "tid-order", "turn": map[string]any{"id": "turn-2", "status": "completed"}},
+								})
+							}
+						case "turn/interrupt":
+							mu.Lock()
+							recordStep("rpc:turn/interrupt")
+							mu.Unlock()
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+							writeFrame(map[string]any{
+								"method": "turn/completed",
+								"params": map[string]any{"threadId": "tid-order", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+							})
+							mu.Lock()
+							recordStep("event:turn/completed:1")
+							mu.Unlock()
+						case "thread/backgroundTerminals/list":
+							mu.Lock()
+							var data []any
+							if !terminated {
+								recordStep("rpc:list:before-terminate")
+								data = []any{map[string]any{"itemId": "cmd-1", "processId": "proc-1", "command": "sleep 999", "osPid": cmdLeaderPid}}
+							} else {
+								postTermLists++
+								if postTermLists == 1 {
+									recordStep("rpc:list:still-terminating")
+									data = []any{map[string]any{"itemId": "cmd-1", "processId": "proc-1", "command": "sleep 999", "osPid": cmdLeaderPid}}
+								} else {
+									recordStep("rpc:list:empty")
+									listEmpty = true
+									// Leader exited, leaving reparented grandchild in Pgrp == cmdLeaderPid!
+									procs = []harness.SupervisedProc{
+										{Pid: workerPid, Ppid: 1, Pgrp: workerPid, Start: 10},
+										{Pid: cmdGrandkidPid, Ppid: 1, Pgrp: cmdLeaderPid, Start: 21},
+									}
+								}
+							}
+							mu.Unlock()
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": data}})
+						case "thread/backgroundTerminals/terminate":
+							var tp struct {
+								ProcessID string `json:"processId"`
+							}
+							_ = json.Unmarshal(f.Params, &tp)
+							mu.Lock()
+							terminated = true
+							recordStep("rpc:terminate:" + tp.ProcessID)
+							mu.Unlock()
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"terminated": true}})
+						case "thread/unsubscribe":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+							return
+						}
+					}
+				})
+
+			if driveErr != nil {
+				t.Fatalf("DriveLaunch: %v", driveErr)
+			}
+			ack := <-ackDone
+			if !ack.OK || ack.Delivery != "interrupted_and_sent" {
+				t.Fatalf("ack = %+v, want OK=true Delivery=interrupted_and_sent", ack)
+			}
+			if got := countStreamEventType(t, outPath, "turn.completed"); got != 1 {
+				t.Fatalf("turn.completed count = %d, want 1", got)
+			}
+
+			wantOrder := []string{
+				"rpc:turn/interrupt",
+				"event:turn/completed:1",
+				"rpc:list:before-terminate",
+				"rpc:terminate:proc-1",
+				"rpc:list:still-terminating",
+				"rpc:list:empty",
+				"os:reparented-grandchild-alive",
+				"os:drained",
+				"rpc:turn/start:2",
+			}
+			mu.Lock()
+			gotTimeline := slices.Clone(timeline)
+			mu.Unlock()
+			lastIdx := -1
+			for _, step := range wantOrder {
+				idx := slices.Index(gotTimeline, step)
+				if idx < 0 || idx <= lastIdx {
+					t.Fatalf("timeline %v did not follow strict causal order %v (failed at %q)", gotTimeline, wantOrder, step)
+				}
+				lastIdx = idx
+			}
+		})
+	}
+}
+
+func TestCodexAppServerLiveInterruptPreservesMCPAndEarlierBackgroundTerminals(t *testing.T) {
+	restore := harness.SetCodexInterruptDrainTimingForTest(2*time.Second, 5*time.Millisecond)
+	defer restore()
+
+	cx := harness.HeadlessFor("codex")
+	ctx := appServerProbeCtx(t)
+	plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+		Workspace: "/w",
+		StateDir:  "/s",
+		Model:     "gpt-6.3-astra",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		workerPid    = 1000
+		mcpRootPid   = 1100
+		mcpHelperPid = 1101
+		t1BgPid      = 2100
+		t1BgChildPid = 2101
+		t1FgPid      = 2200
+		t2FgPid      = 2300
+	)
+
+	var mu sync.Mutex
+	// MCP server subtree is already running before Turn 1 starts (captured in serviceRoots).
+	alive := map[int]harness.SupervisedProc{
+		workerPid:    {Pid: workerPid, Ppid: 1, Pgrp: workerPid, Start: 10},
+		mcpRootPid:   {Pid: mcpRootPid, Ppid: workerPid, Pgrp: workerPid, Start: 11},
+		mcpHelperPid: {Pid: mcpHelperPid, Ppid: mcpRootPid, Pgrp: workerPid, Start: 12},
+	}
+	var terminatedIDs []string
+	observeProcs := func() ([]harness.SupervisedProc, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]harness.SupervisedProc, 0, len(alive))
+		for _, p := range alive {
+			out = append(out, p)
+		}
+		return out, true
+	}
+
+	msgCh := make(chan harness.DriveMessageDelivery, 1)
+	turn1Ready := make(chan struct{})
+	turn2Ready := make(chan struct{})
+	turn3Ready := make(chan struct{})
+	driverErrCh := make(chan error, 1)
+
+	sendInterrupt := func(id, text string) harness.DriveMessageAck {
+		t.Helper()
+		reply := make(chan harness.DriveMessageAck, 1)
+		msgCh <- harness.DriveMessageDelivery{
+			Message: harness.DriveMessage{ID: id, Text: text, Interrupt: true},
+			Reply:   reply,
+		}
+		return <-reply
+	}
+
+	go func() {
+		_, _, _, derr := runFakeCodexLivePeerWithProcs(
+			t, context.Background(), plan, "Turn 1", "", msgCh, workerPid, observeProcs,
+			func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				turnNum := 0
+				t1BgTerm := false
+				t1FgTerm := false
+				t2FgTerm := false
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-preserve"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{
+							"id": f.ID,
+							"result": map[string]any{
+								"data": []any{map[string]any{"name": "stdio_srv", "runtimeStatus": "connected", "tools": map[string]any{"ping": map[string]any{}}}},
+							},
+						})
+					case "turn/start":
+						turnNum++
+						switch turnNum {
+						case 1:
+							mu.Lock()
+							alive[t1BgPid] = harness.SupervisedProc{Pid: t1BgPid, Ppid: workerPid, Pgrp: t1BgPid, Start: 21}
+							alive[t1BgChildPid] = harness.SupervisedProc{Pid: t1BgChildPid, Ppid: t1BgPid, Pgrp: t1BgPid, Start: 22}
+							alive[t1FgPid] = harness.SupervisedProc{Pid: t1FgPid, Ppid: workerPid, Pgrp: t1FgPid, Start: 23}
+							mu.Unlock()
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+							// Earlier Turn-1 command yields into background:
+							writeFrame(map[string]any{
+								"method": "item/started",
+								"params": map[string]any{
+									"threadId": "tid-preserve",
+									"turnId":   "turn-1",
+									"item":     map[string]any{"id": "cmd-t1-bg", "type": "commandExecution", "processId": "proc-t1-bg", "command": "dev-server", "status": "inProgress"},
+								},
+							})
+							writeFrame(map[string]any{
+								"method": "item/completed",
+								"params": map[string]any{
+									"threadId": "tid-preserve",
+									"turnId":   "turn-1",
+									"item":     map[string]any{"id": "cmd-t1-bg", "type": "commandExecution", "processId": "proc-t1-bg", "command": "dev-server", "status": "completed", "exitCode": nil},
+								},
+							})
+							// Second Turn-1 foreground command hangs inProgress:
+							writeFrame(map[string]any{
+								"method": "item/started",
+								"params": map[string]any{
+									"threadId": "tid-preserve",
+									"turnId":   "turn-1",
+									"item":     map[string]any{"id": "cmd-t1-fg", "type": "commandExecution", "processId": "proc-t1-fg", "command": "hang-1", "status": "inProgress"},
+								},
+							})
+							close(turn1Ready)
+						case 2:
+							// Turn 2 starts its own foreground command while Turn-1 background server stays alive:
+							mu.Lock()
+							alive[t2FgPid] = harness.SupervisedProc{Pid: t2FgPid, Ppid: workerPid, Pgrp: t2FgPid, Start: 31}
+							mu.Unlock()
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-2"}}})
+							writeFrame(map[string]any{
+								"method": "item/started",
+								"params": map[string]any{
+									"threadId": "tid-preserve",
+									"turnId":   "turn-2",
+									"item":     map[string]any{"id": "cmd-t2-fg", "type": "commandExecution", "processId": "proc-t2-fg", "command": "hang-2", "status": "inProgress"},
+								},
+							})
+							close(turn2Ready)
+						case 3:
+							// Turn 3 actively interacts with Turn-1's background terminal via write_stdin:
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-3"}}})
+							writeFrame(map[string]any{
+								"method": "item/commandExecution/terminalInteraction",
+								"params": map[string]any{
+									"threadId":  "tid-preserve",
+									"turnId":    "turn-3",
+									"itemId":    "cmd-t1-bg",
+									"processId": "proc-t1-bg",
+									"stdin":     "stop\n",
+								},
+							})
+							close(turn3Ready)
+						case 4:
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-4"}}})
+							writeFrame(map[string]any{
+								"method": "turn/completed",
+								"params": map[string]any{"threadId": "tid-preserve", "turn": map[string]any{"id": "turn-4", "status": "completed"}},
+							})
+						}
+					case "turn/interrupt":
+						var p struct {
+							TurnID string `json:"turnId"`
+						}
+						_ = json.Unmarshal(f.Params, &p)
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "tid-preserve", "turn": map[string]any{"id": p.TurnID, "status": "interrupted"}},
+						})
+					case "thread/backgroundTerminals/list":
+						var data []any
+						if !t1BgTerm {
+							data = append(data, map[string]any{"itemId": "cmd-t1-bg", "processId": "proc-t1-bg", "command": "dev-server", "osPid": t1BgPid})
+						}
+						if turnNum == 1 && !t1FgTerm {
+							data = append(data, map[string]any{"itemId": "cmd-t1-fg", "processId": "proc-t1-fg", "command": "hang-1", "osPid": t1FgPid})
+						}
+						if turnNum == 2 && !t2FgTerm {
+							data = append(data, map[string]any{"itemId": "cmd-t2-fg", "processId": "proc-t2-fg", "command": "hang-2", "osPid": t2FgPid})
+						}
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": data}})
+					case "thread/backgroundTerminals/terminate":
+						var tp struct {
+							ProcessID string `json:"processId"`
+						}
+						_ = json.Unmarshal(f.Params, &tp)
+						mu.Lock()
+						terminatedIDs = append(terminatedIDs, tp.ProcessID)
+						switch tp.ProcessID {
+						case "proc-t1-fg":
+							t1FgTerm = true
+							delete(alive, t1FgPid)
+						case "proc-t2-fg":
+							t2FgTerm = true
+							delete(alive, t2FgPid)
+						case "proc-t1-bg":
+							t1BgTerm = true
+							delete(alive, t1BgPid)
+							delete(alive, t1BgChildPid)
+						}
+						mu.Unlock()
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"terminated": true}})
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+		driverErrCh <- derr
+	}()
+
+	<-turn1Ready
+	ack1 := sendInterrupt("m-0000000000000201", "Interrupt Turn 1 foreground only")
+	if !ack1.OK || ack1.Delivery != "interrupted_and_sent" {
+		t.Fatalf("Interrupt 1 ack = %+v", ack1)
+	}
+	mu.Lock()
+	if !slices.Equal(terminatedIDs, []string{"proc-t1-fg"}) {
+		mu.Unlock()
+		t.Fatalf("after Turn 1 interrupt, terminatedIDs = %v, want [proc-t1-fg] (earlier yielded Turn-1 bg preserved)", terminatedIDs)
+	}
+	if _, bgAlive := alive[t1BgPid]; !bgAlive {
+		mu.Unlock()
+		t.Fatal("Turn-1 yielded background terminal was killed during Turn-1 foreground interrupt")
+	}
+	mu.Unlock()
+
+	<-turn2Ready
+	ack2 := sendInterrupt("m-0000000000000202", "Interrupt Turn 2 foreground while preserving Turn 1 bg")
+	if !ack2.OK || ack2.Delivery != "interrupted_and_sent" {
+		t.Fatalf("Interrupt 2 ack = %+v", ack2)
+	}
+	mu.Lock()
+	if !slices.Equal(terminatedIDs, []string{"proc-t1-fg", "proc-t2-fg"}) {
+		mu.Unlock()
+		t.Fatalf("after Turn 2 interrupt, terminatedIDs = %v, want [proc-t1-fg proc-t2-fg]", terminatedIDs)
+	}
+	if _, bgAlive := alive[t1BgPid]; !bgAlive {
+		mu.Unlock()
+		t.Fatal("Turn-1 background terminal was killed during Turn-2 interrupt")
+	}
+	mu.Unlock()
+
+	<-turn3Ready
+	ack3 := sendInterrupt("m-0000000000000203", "Interrupt Turn 3 write_stdin interaction with Turn-1 bg")
+	if !ack3.OK || ack3.Delivery != "interrupted_and_sent" {
+		t.Fatalf("Interrupt 3 ack = %+v", ack3)
+	}
+	if derr := <-driverErrCh; derr != nil {
+		t.Fatalf("DriveLaunch: %v", derr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(terminatedIDs, []string{"proc-t1-fg", "proc-t2-fg", "proc-t1-bg"}) {
+		t.Fatalf("final terminatedIDs = %v, want [proc-t1-fg proc-t2-fg proc-t1-bg]", terminatedIDs)
+	}
+	if _, mcpAlive := alive[mcpRootPid]; !mcpAlive {
+		t.Fatal("stdio MCP server root must remain untouched")
+	}
+	if _, mcpHelperAlive := alive[mcpHelperPid]; !mcpHelperAlive {
+		t.Fatal("stdio MCP server child must remain untouched")
+	}
+}
+
+func TestCodexAppServerLiveInterruptUndrainedRefusalAndGentleSteerGuard(t *testing.T) {
+	restore := harness.SetCodexInterruptDrainTimingForTest(60*time.Millisecond, 10*time.Millisecond)
+	defer restore()
+
+	cx := harness.HeadlessFor("codex")
+	ctx := appServerProbeCtx(t)
+
+	t.Run("undrained_os_process_refuses_interrupt_and_gentle_steer_then_recovers_once_exited", func(t *testing.T) {
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Model:     "gpt-6.3-astra",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		const (
+			workerPid = 1000
+			stuckPid  = 3000
+		)
+		var mu sync.Mutex
+		stuckAlive := false
+		observeProcs := func() ([]harness.SupervisedProc, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			out := []harness.SupervisedProc{{Pid: workerPid, Ppid: 1, Pgrp: workerPid, Start: 10}}
+			if stuckAlive {
+				out = append(out, harness.SupervisedProc{Pid: stuckPid, Ppid: workerPid, Pgrp: stuckPid, Start: 30})
+			}
+			return out, true
+		}
+
+		msgCh := make(chan harness.DriveMessageDelivery, 1)
+		turn1Ready := make(chan struct{})
+		var turnStarts atomic.Int32
+		var sawSteerRPC atomic.Bool
+		var outPathHolder atomic.Value
+		driverDone := make(chan error, 1)
+		var finalOutPath string
+
+		go func() {
+			op, _, _, derr := runFakeCodexLivePeerWithProcs(
+				t, context.Background(), plan, "Turn 1", "", msgCh, workerPid, observeProcs,
+				func(t *testing.T, streamPath string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+					outPathHolder.Store(streamPath)
+					terminated := false
+					for {
+						f, ok := readPeerFrame(r, rec)
+						if !ok {
+							return
+						}
+						switch f.Method {
+						case "initialize":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						case "thread/start":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-undrained"}}})
+						case "mcpServerStatus/list":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+						case "turn/start":
+							n := turnStarts.Add(1)
+							if n == 1 {
+								mu.Lock()
+								stuckAlive = true
+								mu.Unlock()
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+								writeFrame(map[string]any{
+									"method": "item/started",
+									"params": map[string]any{
+										"threadId": "tid-undrained",
+										"turnId":   "turn-1",
+										"item":     map[string]any{"id": "cmd-stuck", "type": "commandExecution", "processId": "proc-stuck", "command": "unkillable", "status": "inProgress"},
+									},
+								})
+								close(turn1Ready)
+							} else {
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-2"}}})
+								writeFrame(map[string]any{
+									"method": "turn/completed",
+									"params": map[string]any{"threadId": "tid-undrained", "turn": map[string]any{"id": "turn-2", "status": "completed"}},
+								})
+							}
+						case "turn/steer":
+							sawSteerRPC.Store(true)
+						case "turn/interrupt":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+							writeFrame(map[string]any{
+								"method": "turn/completed",
+								"params": map[string]any{"threadId": "tid-undrained", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+							})
+						case "thread/backgroundTerminals/list":
+							var data []any
+							if !terminated {
+								data = []any{map[string]any{"itemId": "cmd-stuck", "processId": "proc-stuck", "command": "unkillable", "osPid": stuckPid}}
+							}
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": data}})
+						case "thread/backgroundTerminals/terminate":
+							terminated = true
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"terminated": true}})
+						case "thread/unsubscribe":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+							return
+						}
+					}
+				})
+			finalOutPath = op
+			driverDone <- derr
+		}()
+
+		<-turn1Ready
+		sp := outPathHolder.Load().(string)
+
+		// 1. --interrupt times out on OS drain -> Code=="undrained", zero Turn-2 turn/start, zero turn.completed!
+		reply1 := make(chan harness.DriveMessageAck, 1)
+		msgCh <- harness.DriveMessageDelivery{
+			Message: harness.DriveMessage{ID: "m-0000000000000301", Text: "Stop stuck cmd", Interrupt: true},
+			Reply:   reply1,
+		}
+		ack1 := <-reply1
+		if ack1.OK || ack1.Code != "undrained" {
+			t.Fatalf("ack1 = %+v, want OK=false Code=undrained", ack1)
+		}
+		if turnStarts.Load() != 1 {
+			t.Fatalf("turnStarts after undrained interrupt = %d, want 1", turnStarts.Load())
+		}
+		if got := countStreamEventType(t, sp, "turn.completed"); got != 0 {
+			t.Fatalf("turn.completed emitted while undrained = %d, want 0", got)
+		}
+
+		// 2. Follow-up gentle steer while OS process is still alive ALSO refuses with Code=="undrained"!
+		reply2 := make(chan harness.DriveMessageAck, 1)
+		msgCh <- harness.DriveMessageDelivery{
+			Message: harness.DriveMessage{ID: "m-0000000000000302", Text: "Gentle steer must not bypass undrained proc", Interrupt: false},
+			Reply:   reply2,
+		}
+		ack2 := <-reply2
+		if ack2.OK || ack2.Code != "undrained" {
+			t.Fatalf("ack2 (gentle steer while undrained) = %+v, want OK=false Code=undrained", ack2)
+		}
+		if sawSteerRPC.Load() || turnStarts.Load() != 1 {
+			t.Fatalf("gentle steer bypassed undrained guard: sawSteer=%v turnStarts=%d", sawSteerRPC.Load(), turnStarts.Load())
+		}
+		if got := countStreamEventType(t, sp, "turn.completed"); got != 0 {
+			t.Fatalf("turn.completed emitted while still undrained = %d, want 0", got)
+		}
+
+		// 3. Once the OS process finally exits, a gentle steer succeeds with started_turn!
+		mu.Lock()
+		stuckAlive = false
+		mu.Unlock()
+		reply3 := make(chan harness.DriveMessageAck, 1)
+		msgCh <- harness.DriveMessageDelivery{
+			Message: harness.DriveMessage{ID: "m-0000000000000303", Text: "Proceed now that proc exited", Interrupt: false},
+			Reply:   reply3,
+		}
+		ack3 := <-reply3
+		if !ack3.OK || ack3.Delivery != "started_turn" {
+			t.Fatalf("ack3 (after OS drain) = %+v, want OK=true Delivery=started_turn", ack3)
+		}
+		if derr := <-driverDone; derr != nil {
+			t.Fatalf("DriveLaunch: %v", derr)
+		}
+		if turnStarts.Load() != 2 {
+			t.Fatalf("turnStarts = %d, want 2", turnStarts.Load())
+		}
+		if got := countStreamEventType(t, finalOutPath, "turn.completed"); got != 1 {
+			t.Fatalf("final turn.completed count = %d, want 1", got)
+		}
+	})
+
+	t.Run("terminal_stuck_in_backgroundTerminals_list_returns_undrained_and_never_fakes_turn_completed", func(t *testing.T) {
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Model:     "gpt-6.3-astra",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		msgCh := make(chan harness.DriveMessageDelivery, 1)
+		turn1Ready := make(chan struct{})
+		ackDone := make(chan harness.DriveMessageAck, 1)
+		var turnStarts atomic.Int32
+
+		go func() {
+			<-turn1Ready
+			reply := make(chan harness.DriveMessageAck, 1)
+			msgCh <- harness.DriveMessageDelivery{
+				Message: harness.DriveMessage{ID: "m-0000000000000304", Text: "Interrupt", Interrupt: true},
+				Reply:   reply,
+			}
+			ack := <-reply
+			ackDone <- ack
+			cancel()
+		}()
+
+		outPath, _, _, driveErr := runFakeCodexLivePeer(t, dCtx, plan, "Turn 1", "", msgCh,
+			func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-list-stuck"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+					case "turn/start":
+						turnStarts.Add(1)
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+						writeFrame(map[string]any{
+							"method": "item/started",
+							"params": map[string]any{
+								"threadId": "tid-list-stuck",
+								"turnId":   "turn-1",
+								"item":     map[string]any{"id": "cmd-list-stuck", "type": "commandExecution", "processId": "proc-list-stuck", "command": "hang", "status": "inProgress"},
+							},
+						})
+						close(turn1Ready)
+					case "turn/interrupt":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "tid-list-stuck", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+						})
+					case "thread/backgroundTerminals/list":
+						// Keep returning the terminal even after terminate!
+						writeFrame(map[string]any{
+							"id": f.ID,
+							"result": map[string]any{
+								"data": []any{map[string]any{"itemId": "cmd-list-stuck", "processId": "proc-list-stuck", "command": "hang", "osPid": 4444}},
+							},
+						})
+					case "thread/backgroundTerminals/terminate":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"terminated": true}})
+					}
+				}
+			})
+
+		ack := <-ackDone
+		if ack.OK || ack.Code != "undrained" {
+			t.Fatalf("ack = %+v, want OK=false Code=undrained", ack)
+		}
+		if !errors.Is(driveErr, context.Canceled) {
+			t.Fatalf("driveErr = %v, want context.Canceled", driveErr)
+		}
+		if turnStarts.Load() != 1 {
+			t.Fatalf("turnStarts = %d, want 1", turnStarts.Load())
+		}
+		if got := countStreamEventType(t, outPath, "turn.completed"); got != 0 {
+			t.Fatalf("turn.completed count = %d, want 0", got)
+		}
+	})
+}
+
+func TestCodexAppServerLiveInterruptUnsupportedFallbackAndRPCErrors(t *testing.T) {
+	restore := harness.SetCodexInterruptDrainTimingForTest(200*time.Millisecond, 5*time.Millisecond)
+	defer restore()
+
+	cx := harness.HeadlessFor("codex")
+	ctx := appServerProbeCtx(t)
+
+	t.Run("server_without_experimental_methods_allows_idle_interrupt_and_refuses_active_command", func(t *testing.T) {
+		cases := []struct {
+			name             string
+			rejectInitExpAPI bool
+			rpcErrCode       int
+		}{
+			{name: "rejects_experimentalApi_on_initialize", rejectInitExpAPI: true, rpcErrCode: -32601},
+			{name: "method_not_found_-32601_on_list_and_clean", rejectInitExpAPI: false, rpcErrCode: -32601},
+			{name: "invalid_request_-32600_on_list_and_clean", rejectInitExpAPI: false, rpcErrCode: -32600},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+					Workspace: "/w",
+					StateDir:  "/s",
+					Model:     "gpt-6.3-astra",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				dCtx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				msgCh := make(chan harness.DriveMessageDelivery, 1)
+				turn1Ready := make(chan struct{})
+				turn2Ready := make(chan struct{})
+				var turnStarts atomic.Int32
+				var ack1, ack2 harness.DriveMessageAck
+				acksDone := make(chan struct{})
+
+				go func() {
+					defer close(acksDone)
+					<-turn1Ready
+					// Turn 1 has NO active command -> --interrupt must still succeed!
+					r1 := make(chan harness.DriveMessageAck, 1)
+					msgCh <- harness.DriveMessageDelivery{
+						Message: harness.DriveMessage{ID: "m-0000000000000401", Text: "Idle interrupt into Turn 2", Interrupt: true},
+						Reply:   r1,
+					}
+					ack1 = <-r1
+
+					<-turn2Ready
+					// Turn 2 has an active command -> --interrupt must return Code=="unsupported"!
+					r2 := make(chan harness.DriveMessageAck, 1)
+					msgCh <- harness.DriveMessageDelivery{
+						Message: harness.DriveMessage{ID: "m-0000000000000402", Text: "Active command interrupt", Interrupt: true},
+						Reply:   r2,
+					}
+					ack2 = <-r2
+					cancel()
+				}()
+
+				outPath, _, _, _ := runFakeCodexLivePeer(t, dCtx, plan, "Turn 1", "", msgCh,
+					func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+						initCalls := 0
+						for {
+							f, ok := readPeerFrame(r, rec)
+							if !ok {
+								return
+							}
+							switch f.Method {
+							case "initialize":
+								initCalls++
+								if tc.rejectInitExpAPI && initCalls == 1 {
+									writeFrame(map[string]any{
+										"id":    f.ID,
+										"error": map[string]any{"code": -32602, "message": "unknown field experimentalApi"},
+									})
+									continue
+								}
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+							case "thread/start":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-legacy"}}})
+							case "mcpServerStatus/list":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+							case "turn/start":
+								n := turnStarts.Add(1)
+								if n == 1 {
+									writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+									close(turn1Ready)
+								} else if n == 2 {
+									writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-2"}}})
+									writeFrame(map[string]any{
+										"method": "item/started",
+										"params": map[string]any{
+											"threadId": "tid-legacy",
+											"turnId":   "turn-2",
+											"item":     map[string]any{"id": "cmd-active", "type": "commandExecution", "command": "sleep 60", "status": "inProgress"},
+										},
+									})
+									close(turn2Ready)
+								}
+							case "turn/interrupt":
+								var p struct {
+									TurnID string `json:"turnId"`
+								}
+								_ = json.Unmarshal(f.Params, &p)
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+								writeFrame(map[string]any{
+									"method": "turn/completed",
+									"params": map[string]any{"threadId": "tid-legacy", "turn": map[string]any{"id": p.TurnID, "status": "interrupted"}},
+								})
+							case "thread/backgroundTerminals/list", "thread/backgroundTerminals/clean":
+								writeFrame(map[string]any{
+									"id":    f.ID,
+									"error": map[string]any{"code": tc.rpcErrCode, "message": "unsupported method"},
+								})
+							}
+						}
+					})
+
+				<-acksDone
+				if !ack1.OK || ack1.Delivery != "interrupted_and_sent" {
+					t.Fatalf("idle --interrupt ack1 = %+v, want OK=true Delivery=interrupted_and_sent", ack1)
+				}
+				if ack2.OK || ack2.Code != "unsupported" {
+					t.Fatalf("active-cmd --interrupt ack2 = %+v, want OK=false Code=unsupported", ack2)
+				}
+				if turnStarts.Load() != 2 {
+					t.Fatalf("turnStarts = %d, want 2 (no Turn-3 turn/start after unsupported command drain)", turnStarts.Load())
+				}
+				if got := countStreamEventType(t, outPath, "turn.completed"); got != 0 {
+					t.Fatalf("turn.completed count = %d, want 0", got)
+				}
+			})
+		}
+	})
+
+	t.Run("v0_115_clean_fallback_succeeds_with_os_observation_and_refuses_when_unsafe", func(t *testing.T) {
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Model:     "gpt-6.3-astra",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Safe v0.115 case: no preserved background terminals + ObserveProcs confirms exit after clean.
+		t.Run("safe_clean_drains_os_process", func(t *testing.T) {
+			const (
+				workerPid = 1000
+				cmdPid    = 4100
+			)
+			var mu sync.Mutex
+			cmdAlive := true
+			cleanPolls := 0
+			cleanCalled := false
+			observeProcs := func() ([]harness.SupervisedProc, bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				if cleanCalled {
+					cleanPolls++
+					if cleanPolls >= 2 {
+						cmdAlive = false
+					}
+				}
+				out := []harness.SupervisedProc{{Pid: workerPid, Ppid: 1, Pgrp: workerPid, Start: 10}}
+				if cmdAlive {
+					out = append(out, harness.SupervisedProc{Pid: cmdPid, Ppid: workerPid, Pgrp: cmdPid, Start: 41})
+				}
+				return out, true
+			}
+
+			msgCh := make(chan harness.DriveMessageDelivery, 1)
+			turn1Ready := make(chan struct{})
+			ackDone := make(chan harness.DriveMessageAck, 1)
+			go func() {
+				<-turn1Ready
+				reply := make(chan harness.DriveMessageAck, 1)
+				msgCh <- harness.DriveMessageDelivery{
+					Message: harness.DriveMessage{ID: "m-0000000000000411", Text: "After v0.115 clean", Interrupt: true},
+					Reply:   reply,
+				}
+				ackDone <- <-reply
+			}()
+
+			_, _, _, driveErr := runFakeCodexLivePeerWithProcs(
+				t, context.Background(), plan, "Turn 1", "", msgCh, workerPid, observeProcs,
+				func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+					turnStarts := 0
+					for {
+						f, ok := readPeerFrame(r, rec)
+						if !ok {
+							return
+						}
+						switch f.Method {
+						case "initialize":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						case "thread/start":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-v115"}}})
+						case "mcpServerStatus/list":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+						case "turn/start":
+							turnStarts++
+							if turnStarts == 1 {
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+								writeFrame(map[string]any{
+									"method": "item/started",
+									"params": map[string]any{
+										"threadId": "tid-v115",
+										"turnId":   "turn-1",
+										"item":     map[string]any{"id": "cmd-v115", "type": "commandExecution", "command": "sleep 60", "status": "inProgress"},
+									},
+								})
+								close(turn1Ready)
+							} else {
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-2"}}})
+								writeFrame(map[string]any{
+									"method": "turn/completed",
+									"params": map[string]any{"threadId": "tid-v115", "turn": map[string]any{"id": "turn-2", "status": "completed"}},
+								})
+							}
+						case "turn/interrupt":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+							writeFrame(map[string]any{
+								"method": "turn/completed",
+								"params": map[string]any{"threadId": "tid-v115", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+							})
+						case "thread/backgroundTerminals/list":
+							writeFrame(map[string]any{"id": f.ID, "error": map[string]any{"code": -32601, "message": "Method not found"}})
+						case "thread/backgroundTerminals/clean":
+							mu.Lock()
+							cleanCalled = true
+							mu.Unlock()
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						case "thread/unsubscribe":
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+							return
+						}
+					}
+				})
+			if driveErr != nil {
+				t.Fatalf("DriveLaunch: %v", driveErr)
+			}
+			ack := <-ackDone
+			if !ack.OK || ack.Delivery != "interrupted_and_sent" {
+				t.Fatalf("ack = %+v, want OK=true Delivery=interrupted_and_sent", ack)
+			}
+		})
+
+		// 2. Unsafe v0.115 cases: refuses with Code=="unsupported" and never calls clean when earlier bg exists or ObserveProcs is nil.
+		for _, hasBg := range []bool{false, true} {
+			subName := "nil_ObserveProcs_refuses_clean"
+			if hasBg {
+				subName = "earlier_background_terminal_refuses_clean"
+			}
+			t.Run(subName, func(t *testing.T) {
+				dCtx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				msgCh := make(chan harness.DriveMessageDelivery, 1)
+				turn1Ready := make(chan struct{})
+				ackDone := make(chan harness.DriveMessageAck, 1)
+				var sawClean atomic.Bool
+				var turnStarts atomic.Int32
+
+				childPid := 0
+				var mu sync.Mutex
+				inTurn := false
+				var obsFn func() ([]harness.SupervisedProc, bool)
+				if hasBg {
+					childPid = 1000
+					obsFn = func() ([]harness.SupervisedProc, bool) {
+						mu.Lock()
+						defer mu.Unlock()
+						out := []harness.SupervisedProc{{Pid: 1000, Ppid: 1, Pgrp: 1000, Start: 10}}
+						if inTurn {
+							out = append(out,
+								harness.SupervisedProc{Pid: 4200, Ppid: 1000, Pgrp: 4200, Start: 42},
+								harness.SupervisedProc{Pid: 4300, Ppid: 1000, Pgrp: 4300, Start: 43},
+							)
+						}
+						return out, true
+					}
+				}
+
+				go func() {
+					<-turn1Ready
+					reply := make(chan harness.DriveMessageAck, 1)
+					msgCh <- harness.DriveMessageDelivery{
+						Message: harness.DriveMessage{ID: "m-0000000000000412", Text: "Unsafe clean", Interrupt: true},
+						Reply:   reply,
+					}
+					ackDone <- <-reply
+					cancel()
+				}()
+
+				_, _, _, _ = runFakeCodexLivePeerWithProcs(
+					t, dCtx, plan, "Turn 1", "", msgCh, childPid, obsFn,
+					func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+						for {
+							f, ok := readPeerFrame(r, rec)
+							if !ok {
+								return
+							}
+							switch f.Method {
+							case "initialize":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+							case "thread/start":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-v115-unsafe"}}})
+							case "mcpServerStatus/list":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+							case "turn/start":
+								mu.Lock()
+								inTurn = true
+								mu.Unlock()
+								turnStarts.Add(1)
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+								if hasBg {
+									writeFrame(map[string]any{
+										"method": "item/started",
+										"params": map[string]any{"threadId": "tid-v115-unsafe", "turnId": "turn-1", "item": map[string]any{"id": "cmd-bg", "type": "commandExecution", "command": "bg", "status": "inProgress"}},
+									})
+									writeFrame(map[string]any{
+										"method": "item/completed",
+										"params": map[string]any{"threadId": "tid-v115-unsafe", "turnId": "turn-1", "item": map[string]any{"id": "cmd-bg", "type": "commandExecution", "command": "bg", "status": "completed", "exitCode": nil}},
+									})
+								}
+								writeFrame(map[string]any{
+									"method": "item/started",
+									"params": map[string]any{"threadId": "tid-v115-unsafe", "turnId": "turn-1", "item": map[string]any{"id": "cmd-fg", "type": "commandExecution", "command": "fg", "status": "inProgress"}},
+								})
+								close(turn1Ready)
+							case "turn/interrupt":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+								writeFrame(map[string]any{
+									"method": "turn/completed",
+									"params": map[string]any{"threadId": "tid-v115-unsafe", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+								})
+							case "thread/backgroundTerminals/list":
+								writeFrame(map[string]any{"id": f.ID, "error": map[string]any{"code": -32601, "message": "Method not found"}})
+							case "thread/backgroundTerminals/clean":
+								sawClean.Store(true)
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+							}
+						}
+					})
+
+				ack := <-ackDone
+				if ack.OK || ack.Code != "unsupported" {
+					t.Fatalf("ack = %+v, want OK=false Code=unsupported", ack)
+				}
+				if sawClean.Load() {
+					t.Fatal("thread/backgroundTerminals/clean must NOT be called when unsafe or unverifiable")
+				}
+				if turnStarts.Load() != 1 {
+					t.Fatalf("turnStarts = %d, want 1", turnStarts.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("internal_rpc_error_-32603_on_list_terminate_and_clean_returns_rpc_error", func(t *testing.T) {
+		for _, failOn := range []string{"list", "terminate", "clean"} {
+			t.Run(failOn, func(t *testing.T) {
+				plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+					Workspace: "/w",
+					StateDir:  "/s",
+					Model:     "gpt-6.3-astra",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				dCtx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				msgCh := make(chan harness.DriveMessageDelivery, 1)
+				turn1Ready := make(chan struct{})
+				ackDone := make(chan harness.DriveMessageAck, 1)
+				var turnStarts atomic.Int32
+
+				var mu sync.Mutex
+				inTurn := false
+				obsFn := func() ([]harness.SupervisedProc, bool) {
+					mu.Lock()
+					defer mu.Unlock()
+					out := []harness.SupervisedProc{{Pid: 1000, Ppid: 1, Pgrp: 1000, Start: 10}}
+					if inTurn {
+						out = append(out, harness.SupervisedProc{Pid: 4500, Ppid: 1000, Pgrp: 4500, Start: 45})
+					}
+					return out, true
+				}
+
+				go func() {
+					<-turn1Ready
+					reply := make(chan harness.DriveMessageAck, 1)
+					msgCh <- harness.DriveMessageDelivery{
+						Message: harness.DriveMessage{ID: "m-0000000000000421", Text: "Trigger rpc_error", Interrupt: true},
+						Reply:   reply,
+					}
+					ackDone <- <-reply
+					cancel()
+				}()
+
+				_, _, _, _ = runFakeCodexLivePeerWithProcs(
+					t, dCtx, plan, "Turn 1", "", msgCh, 1000, obsFn,
+					func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+						for {
+							f, ok := readPeerFrame(r, rec)
+							if !ok {
+								return
+							}
+							switch f.Method {
+							case "initialize":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+							case "thread/start":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-rpc-err"}}})
+							case "mcpServerStatus/list":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+							case "turn/start":
+								mu.Lock()
+								inTurn = true
+								mu.Unlock()
+								turnStarts.Add(1)
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+								writeFrame(map[string]any{
+									"method": "item/started",
+									"params": map[string]any{"threadId": "tid-rpc-err", "turnId": "turn-1", "item": map[string]any{"id": "cmd-err", "type": "commandExecution", "processId": "proc-err", "command": "hang", "status": "inProgress"}},
+								})
+								close(turn1Ready)
+							case "turn/interrupt":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+								writeFrame(map[string]any{
+									"method": "turn/completed",
+									"params": map[string]any{"threadId": "tid-rpc-err", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+								})
+							case "thread/backgroundTerminals/list":
+								switch failOn {
+								case "list":
+									writeFrame(map[string]any{"id": f.ID, "error": map[string]any{"code": -32603, "message": "list internal failure"}})
+								case "clean":
+									writeFrame(map[string]any{"id": f.ID, "error": map[string]any{"code": -32601, "message": "Method not found"}})
+								default:
+									writeFrame(map[string]any{
+										"id":     f.ID,
+										"result": map[string]any{"data": []any{map[string]any{"itemId": "cmd-err", "processId": "proc-err", "command": "hang", "osPid": 4500}}},
+									})
+								}
+							case "thread/backgroundTerminals/terminate":
+								writeFrame(map[string]any{"id": f.ID, "error": map[string]any{"code": -32603, "message": "terminate internal failure"}})
+							case "thread/backgroundTerminals/clean":
+								writeFrame(map[string]any{"id": f.ID, "error": map[string]any{"code": -32603, "message": "clean internal failure"}})
+							}
+						}
+					})
+
+				ack := <-ackDone
+				if ack.OK || ack.Code != "rpc_error" {
+					t.Fatalf("failOn=%s ack = %+v, want OK=false Code=rpc_error", failOn, ack)
+				}
+				if turnStarts.Load() != 1 {
+					t.Fatalf("failOn=%s turnStarts = %d, want 1", failOn, turnStarts.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("turn_failed_after_interrupt_timeout_clears_paused_state_and_exits_promptly", func(t *testing.T) {
+		t.Cleanup(harness.SetCodexInterruptDrainTimingForTest(40*time.Millisecond, 10*time.Millisecond))
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Model:     "gpt-6.3-astra",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgCh := make(chan harness.DriveMessageDelivery, 1)
+		turn1Ready := make(chan struct{})
+		timeoutAcked := make(chan struct{})
+		ackDone := make(chan harness.DriveMessageAck, 1)
+
+		go func() {
+			<-turn1Ready
+			reply := make(chan harness.DriveMessageAck, 1)
+			msgCh <- harness.DriveMessageDelivery{
+				Message: harness.DriveMessage{ID: "m-0000000000000431", Text: "Timeout then fail", Interrupt: true},
+				Reply:   reply,
+			}
+			ack := <-reply
+			ackDone <- ack
+			close(timeoutAcked)
+		}()
+
+		outPath, _, _, driveErr := runFakeCodexLivePeer(
+			t, context.Background(), plan, "Turn 1", "", msgCh,
+			func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-timeout-fail"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+					case "turn/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+						close(turn1Ready)
+					case "turn/interrupt":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						// Hold turn/completed past the 40ms interrupt timeout, then emit failed turn/completed
+						// while keeping stdout open until the driver closes stdin and unsubscribes!
+						<-timeoutAcked
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{
+								"threadId": "tid-timeout-fail",
+								"turn": map[string]any{
+									"id":     "turn-1",
+									"status": "failed",
+									"error":  map[string]any{"message": "upstream connection lost"},
+								},
+							},
+						})
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+
+		ack := <-ackDone
+		if ack.OK || ack.Code != "timeout" || !ack.Undelivered {
+			t.Fatalf("ack = %+v, want OK=false Code=timeout Undelivered=true", ack)
+		}
+		if driveErr == nil {
+			t.Fatal("expected non-nil driveErr after late failed turn/completed")
+		}
+		if got := countStreamEventType(t, outPath, "turn.failed"); got != 1 {
+			t.Fatalf("turn.failed count = %d, want 1", got)
+		}
+	})
+
+	t.Run("reparented_pre_turn_mcp_grandchild_in_worker_pgrp_is_preserved", func(t *testing.T) {
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Model:     "gpt-6.3-astra",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const (
+			workerPid      = 1000
+			mcpLauncherPid = 2000
+			mcpDaemonPid   = 2001
+			cmdPid         = 3000
+		)
+		var mu sync.Mutex
+		launcherAlive := true
+		cmdAlive := false
+		observeProcs := func() ([]harness.SupervisedProc, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			out := []harness.SupervisedProc{{Pid: workerPid, Ppid: 1, Pgrp: workerPid, Start: 10}}
+			if launcherAlive {
+				out = append(out,
+					harness.SupervisedProc{Pid: mcpLauncherPid, Ppid: workerPid, Pgrp: workerPid, Start: 20},
+					harness.SupervisedProc{Pid: mcpDaemonPid, Ppid: mcpLauncherPid, Pgrp: workerPid, Start: 21},
+				)
+			} else {
+				// Intermediate wrapper exited; MCP daemon reparented to PID 1 while keeping Pgrp == workerPid!
+				out = append(out, harness.SupervisedProc{Pid: mcpDaemonPid, Ppid: 1, Pgrp: workerPid, Start: 21})
+			}
+			if cmdAlive {
+				out = append(out, harness.SupervisedProc{Pid: cmdPid, Ppid: workerPid, Pgrp: cmdPid, Start: 30})
+			}
+			return out, true
+		}
+
+		msgCh := make(chan harness.DriveMessageDelivery, 1)
+		turn1Ready := make(chan struct{})
+		ackDone := make(chan harness.DriveMessageAck, 1)
+		go func() {
+			<-turn1Ready
+			reply := make(chan harness.DriveMessageAck, 1)
+			msgCh <- harness.DriveMessageDelivery{
+				Message: harness.DriveMessage{ID: "m-0000000000000432", Text: "Continue with reparented MCP", Interrupt: true},
+				Reply:   reply,
+			}
+			ackDone <- <-reply
+		}()
+
+		_, _, _, driveErr := runFakeCodexLivePeerWithProcs(
+			t, context.Background(), plan, "Turn 1", "", msgCh, workerPid, observeProcs,
+			func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				turnStarts := 0
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-mcp-reparent"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+					case "turn/start":
+						turnStarts++
+						if turnStarts == 1 {
+							mu.Lock()
+							launcherAlive = false
+							cmdAlive = true
+							mu.Unlock()
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+							writeFrame(map[string]any{
+								"method": "item/started",
+								"params": map[string]any{"threadId": "tid-mcp-reparent", "turnId": "turn-1", "item": map[string]any{"id": "cmd-1", "type": "commandExecution", "processId": "proc-1", "command": "sleep 60", "status": "inProgress"}},
+							})
+							close(turn1Ready)
+						} else {
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-2"}}})
+							writeFrame(map[string]any{
+								"method": "turn/completed",
+								"params": map[string]any{"threadId": "tid-mcp-reparent", "turn": map[string]any{"id": "turn-2", "status": "completed"}},
+							})
+						}
+					case "turn/interrupt":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "tid-mcp-reparent", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+						})
+					case "thread/backgroundTerminals/list":
+						mu.Lock()
+						alive := cmdAlive
+						mu.Unlock()
+						data := []any{}
+						if alive {
+							data = append(data, map[string]any{"itemId": "cmd-1", "processId": "proc-1", "command": "sleep 60", "osPid": cmdPid})
+						}
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": data}})
+					case "thread/backgroundTerminals/terminate":
+						mu.Lock()
+						cmdAlive = false
+						mu.Unlock()
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"terminated": true}})
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+		if driveErr != nil {
+			t.Fatalf("DriveLaunch: %v", driveErr)
+		}
+		ack := <-ackDone
+		if !ack.OK || ack.Delivery != "interrupted_and_sent" {
+			t.Fatalf("ack = %+v, want OK=true Delivery=interrupted_and_sent", ack)
+		}
+	})
+
+	t.Run("delayed_turn_start_response_after_interrupt_drain_reports_unknown_without_undelivered_and_completes_turn_2", func(t *testing.T) {
+		t.Cleanup(harness.SetCodexLiveTurnTimeoutForTest(40 * time.Millisecond))
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Model:     "gpt-6.3-astra",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const (
+			workerPid = 1000
+			cmdPid    = 3100
+		)
+		var mu sync.Mutex
+		cmdAlive := false
+		observeProcs := func() ([]harness.SupervisedProc, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			out := []harness.SupervisedProc{{Pid: workerPid, Ppid: 1, Pgrp: workerPid, Start: 10}}
+			if cmdAlive {
+				out = append(out, harness.SupervisedProc{Pid: cmdPid, Ppid: workerPid, Pgrp: cmdPid, Start: 31})
+			}
+			return out, true
+		}
+
+		msgCh := make(chan harness.DriveMessageDelivery, 1)
+		turn1Ready := make(chan struct{})
+		unknownAckSeen := make(chan struct{})
+		ackDone := make(chan harness.DriveMessageAck, 1)
+
+		go func() {
+			<-turn1Ready
+			reply := make(chan harness.DriveMessageAck, 1)
+			msgCh <- harness.DriveMessageDelivery{
+				Message: harness.DriveMessage{ID: "m-0000000000000441", Text: "Follow-up with delayed turn/start response", Interrupt: true},
+				Reply:   reply,
+			}
+			ack := <-reply
+			ackDone <- ack
+			close(unknownAckSeen)
+		}()
+
+		outPath, _, _, driveErr := runFakeCodexLivePeerWithProcs(
+			t, context.Background(), plan, "Initial brief", "", msgCh, workerPid, observeProcs,
+			func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				turnStarts := 0
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-delayed-start"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+					case "turn/start":
+						turnStarts++
+						if turnStarts == 1 {
+							mu.Lock()
+							cmdAlive = true
+							mu.Unlock()
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+							writeFrame(map[string]any{
+								"method": "item/started",
+								"params": map[string]any{"threadId": "tid-delayed-start", "turnId": "turn-1", "item": map[string]any{"id": "cmd-1", "type": "commandExecution", "processId": "proc-1", "command": "sleep 60", "status": "inProgress"}},
+							})
+							close(turn1Ready)
+						} else {
+							// Hold Turn 2's turn/start response past codexLiveTurnTimeout (40ms) until the
+							// driver has emitted its ambiguous/unknown ack, then send the delayed response
+							// and finish Turn 2 cleanly (without even needing a separate turn/started notification)!
+							<-unknownAckSeen
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-2"}}})
+							writeFrame(map[string]any{
+								"method": "item/completed",
+								"params": map[string]any{"threadId": "tid-delayed-start", "turnId": "turn-2", "item": map[string]any{"id": "m2", "type": "agentMessage", "text": "Delayed Turn 2 finished"}},
+							})
+							writeFrame(map[string]any{
+								"method": "turn/completed",
+								"params": map[string]any{"threadId": "tid-delayed-start", "turn": map[string]any{"id": "turn-2", "status": "completed"}},
+							})
+						}
+					case "turn/interrupt":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "tid-delayed-start", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+						})
+					case "thread/backgroundTerminals/list":
+						mu.Lock()
+						alive := cmdAlive
+						mu.Unlock()
+						data := []any{}
+						if alive {
+							data = append(data, map[string]any{"itemId": "cmd-1", "processId": "proc-1", "command": "sleep 60", "osPid": cmdPid})
+						}
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": data}})
+					case "thread/backgroundTerminals/terminate":
+						mu.Lock()
+						cmdAlive = false
+						mu.Unlock()
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"terminated": true}})
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+
+		if driveErr != nil {
+			t.Fatalf("DriveLaunch: %v", driveErr)
+		}
+		ack := <-ackDone
+		if ack.OK || ack.Code != "unknown" || ack.Undelivered {
+			t.Fatalf("ack = %+v, want OK=false Code=unknown Undelivered=false", ack)
+		}
+		reading := cx.ReadStream(harness.StreamReadContext{}, outPath)
+		if reading.End != harness.HeadlessEndTurn || reading.LastMessage != "Delayed Turn 2 finished" {
+			t.Fatalf("ReadStream after delayed turn/start response = %+v", reading)
+		}
+		if got := countStreamEventType(t, outPath, "turn.started"); got != 2 {
+			t.Fatalf("turn.started count = %d, want 2", got)
+		}
+	})
+
+	t.Run("delayed_turn_steer_response_reports_unknown_without_undelivered_and_preserves_turn_1", func(t *testing.T) {
+		t.Cleanup(harness.SetCodexLiveTurnTimeoutForTest(40 * time.Millisecond))
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Model:     "gpt-6.3-astra",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgCh := make(chan harness.DriveMessageDelivery, 1)
+		turn1Ready := make(chan struct{})
+		unknownAckSeen := make(chan struct{})
+		ackDone := make(chan harness.DriveMessageAck, 1)
+
+		go func() {
+			<-turn1Ready
+			reply := make(chan harness.DriveMessageAck, 1)
+			msgCh <- harness.DriveMessageDelivery{
+				Message: harness.DriveMessage{ID: "m-0000000000000442", Text: "Delayed steer"},
+				Reply:   reply,
+			}
+			ack := <-reply
+			ackDone <- ack
+			close(unknownAckSeen)
+		}()
+
+		outPath, _, _, driveErr := runFakeCodexLivePeer(
+			t, context.Background(), plan, "Turn 1", "", msgCh,
+			func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-delayed-steer"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+					case "turn/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+						close(turn1Ready)
+					case "turn/steer":
+						<-unknownAckSeen
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turnId": "turn-1"}})
+						writeFrame(map[string]any{
+							"method": "item/completed",
+							"params": map[string]any{"threadId": "tid-delayed-steer", "turnId": "turn-1", "item": map[string]any{"id": "m1", "type": "agentMessage", "text": "Steered late"}},
+						})
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "tid-delayed-steer", "turn": map[string]any{"id": "turn-1", "status": "completed"}},
+						})
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+		if driveErr != nil {
+			t.Fatalf("DriveLaunch: %v", driveErr)
+		}
+		ack := <-ackDone
+		if ack.OK || ack.Code != "unknown" || ack.Undelivered {
+			t.Fatalf("ack = %+v, want OK=false Code=unknown Undelivered=false", ack)
+		}
+		reading := cx.ReadStream(harness.StreamReadContext{}, outPath)
+		if reading.End != harness.HeadlessEndTurn || reading.LastMessage != "Steered late" {
+			t.Fatalf("ReadStream = %+v", reading)
+		}
+	})
+
+	t.Run("second_message_during_pending_turn_start_waits_for_turn_id_without_overlapping_turn_start", func(t *testing.T) {
+		t.Cleanup(harness.SetCodexLiveTurnTimeoutForTest(40 * time.Millisecond))
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Model:     "gpt-6.3-astra",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgCh := make(chan harness.DriveMessageDelivery, 2)
+		turn1Ready := make(chan struct{})
+		secondMsgQueued := make(chan struct{})
+		ack1Done := make(chan harness.DriveMessageAck, 1)
+		ack2Done := make(chan harness.DriveMessageAck, 1)
+		var totalTurnStarts atomic.Int32
+
+		go func() {
+			<-turn1Ready
+			r1 := make(chan harness.DriveMessageAck, 1)
+			msgCh <- harness.DriveMessageDelivery{
+				Message: harness.DriveMessage{ID: "m-0000000000000451", Text: "Turn 2 start", Interrupt: true},
+				Reply:   r1,
+			}
+			ack1 := <-r1
+			ack1Done <- ack1
+			// Immediately enqueue a second live message BEFORE Turn 2's delayed turn/start response arrives!
+			r2 := make(chan harness.DriveMessageAck, 1)
+			msgCh <- harness.DriveMessageDelivery{
+				Message: harness.DriveMessage{ID: "m-0000000000000452", Text: "Steer Turn 2 once assigned"},
+				Reply:   r2,
+			}
+			close(secondMsgQueued)
+			ack2Done <- <-r2
+		}()
+
+		outPath, _, _, driveErr := runFakeCodexLivePeer(
+			t, context.Background(), plan, "Turn 1", "", msgCh,
+			func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-pending-start"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+					case "turn/start":
+						n := totalTurnStarts.Add(1)
+						if n == 1 {
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+							close(turn1Ready)
+						} else {
+							<-secondMsgQueued
+							time.Sleep(10 * time.Millisecond)
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-2"}}})
+						}
+					case "turn/interrupt":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "tid-pending-start", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+						})
+					case "turn/steer":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turnId": "turn-2"}})
+						writeFrame(map[string]any{
+							"method": "item/completed",
+							"params": map[string]any{"threadId": "tid-pending-start", "turnId": "turn-2", "item": map[string]any{"id": "m2", "type": "agentMessage", "text": "Steered Turn 2 cleanly"}},
+						})
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "tid-pending-start", "turn": map[string]any{"id": "turn-2", "status": "completed"}},
+						})
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+
+		if driveErr != nil {
+			t.Fatalf("DriveLaunch: %v", driveErr)
+		}
+		ack1 := <-ack1Done
+		if ack1.OK || ack1.Code != "unknown" || ack1.Undelivered {
+			t.Fatalf("ack1 = %+v, want OK=false Code=unknown Undelivered=false", ack1)
+		}
+		ack2 := <-ack2Done
+		if !ack2.OK || ack2.Delivery != "steered" {
+			t.Fatalf("ack2 = %+v, want OK=true Delivery=steered", ack2)
+		}
+		if totalTurnStarts.Load() != 2 {
+			t.Fatalf("totalTurnStarts = %d, want 2 (no overlapping third turn/start)", totalTurnStarts.Load())
+		}
+		reading := cx.ReadStream(harness.StreamReadContext{}, outPath)
+		if reading.End != harness.HeadlessEndTurn || reading.LastMessage != "Steered Turn 2 cleanly" {
+			t.Fatalf("ReadStream = %+v", reading)
+		}
+	})
+
+	t.Run("second_message_timing_out_on_unresolved_pending_turn_start_is_confirmed_undelivered_and_preserves_first_turn_ambiguity", func(t *testing.T) {
+		t.Cleanup(harness.SetCodexLiveTurnTimeoutForTest(40 * time.Millisecond))
+		t.Cleanup(harness.SetCodexInterruptDrainTimingForTest(40*time.Millisecond, 10*time.Millisecond))
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Model:     "gpt-6.3-astra",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgCh := make(chan harness.DriveMessageDelivery, 2)
+		turn1Ready := make(chan struct{})
+		secondTimedOut := make(chan struct{})
+		ack1Done := make(chan harness.DriveMessageAck, 1)
+		ack2Done := make(chan harness.DriveMessageAck, 1)
+		var totalTurnStarts atomic.Int32
+		var sawSteer atomic.Bool
+
+		go func() {
+			<-turn1Ready
+			r1 := make(chan harness.DriveMessageAck, 1)
+			msgCh <- harness.DriveMessageDelivery{
+				Message: harness.DriveMessage{ID: "m-0000000000000461", Text: "First follow-up", Interrupt: true},
+				Reply:   r1,
+			}
+			ack1Done <- <-r1
+
+			// Enqueue a second message while Turn 2's turn/start remains completely unacknowledged
+			// past the second message's entire wait window!
+			r2 := make(chan harness.DriveMessageAck, 1)
+			msgCh <- harness.DriveMessageDelivery{
+				Message: harness.DriveMessage{ID: "m-0000000000000462", Text: "Second message times out pre-send"},
+				Reply:   r2,
+			}
+			ack2Done <- <-r2
+			close(secondTimedOut)
+		}()
+
+		outPath, _, _, driveErr := runFakeCodexLivePeer(
+			t, context.Background(), plan, "Turn 1", "", msgCh,
+			func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-pending-timeout"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+					case "turn/start":
+						n := totalTurnStarts.Add(1)
+						if n == 1 {
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+							close(turn1Ready)
+						} else {
+							// Hold Turn 2's turn/start response until AFTER BOTH Message 1 AND Message 2 have timed out!
+							<-secondTimedOut
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-2"}}})
+							writeFrame(map[string]any{
+								"method": "item/completed",
+								"params": map[string]any{"threadId": "tid-pending-timeout", "turnId": "turn-2", "item": map[string]any{"id": "m2", "type": "agentMessage", "text": "First follow-up finished after second timed out"}},
+							})
+							writeFrame(map[string]any{
+								"method": "turn/completed",
+								"params": map[string]any{"threadId": "tid-pending-timeout", "turn": map[string]any{"id": "turn-2", "status": "completed"}},
+							})
+						}
+					case "turn/interrupt":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "tid-pending-timeout", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+						})
+					case "turn/steer":
+						sawSteer.Store(true)
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+
+		if driveErr != nil {
+			t.Fatalf("DriveLaunch: %v", driveErr)
+		}
+		ack1 := <-ack1Done
+		if ack1.OK || ack1.Code != "unknown" || ack1.Undelivered {
+			t.Fatalf("ack1 = %+v, want OK=false Code=unknown Undelivered=false", ack1)
+		}
+		ack2 := <-ack2Done
+		if ack2.OK || ack2.Code != "pending_turn" || !ack2.Undelivered {
+			t.Fatalf("ack2 = %+v, want OK=false Code=pending_turn Undelivered=true", ack2)
+		}
+		if sawSteer.Load() || totalTurnStarts.Load() != 2 {
+			t.Fatalf("second message must write zero bytes: sawSteer=%v totalTurnStarts=%d", sawSteer.Load(), totalTurnStarts.Load())
+		}
+		reading := cx.ReadStream(harness.StreamReadContext{}, outPath)
+		if reading.End != harness.HeadlessEndTurn || reading.LastMessage != "First follow-up finished after second timed out" {
+			t.Fatalf("earlier pendingTurnStartID was not preserved: %+v", reading)
+		}
+	})
+
+	t.Run("post_write_turn_start_and_turn_steer_eof_report_ended_with_Undelivered_false", func(t *testing.T) {
+		for _, interrupt := range []bool{false, true} {
+			mode := "steer_eof"
+			if interrupt {
+				mode = "turn_start_eof"
+			}
+			t.Run(mode, func(t *testing.T) {
+				plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+					Workspace: "/w",
+					StateDir:  "/s",
+					Model:     "gpt-6.3-astra",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				msgCh := make(chan harness.DriveMessageDelivery, 1)
+				turn1Ready := make(chan struct{})
+				ackDone := make(chan harness.DriveMessageAck, 1)
+
+				go func() {
+					<-turn1Ready
+					reply := make(chan harness.DriveMessageAck, 1)
+					msgCh <- harness.DriveMessageDelivery{
+						Message: harness.DriveMessage{ID: "m-0000000000000471", Text: "EOF after write", Interrupt: interrupt},
+						Reply:   reply,
+					}
+					ackDone <- <-reply
+				}()
+
+				_, _, _, _ = runFakeCodexLivePeer(
+					t, context.Background(), plan, "Turn 1", "", msgCh,
+					func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+						turnStarts := 0
+						for {
+							f, ok := readPeerFrame(r, rec)
+							if !ok {
+								return
+							}
+							switch f.Method {
+							case "initialize":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+							case "thread/start":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]any{"id": "tid-post-eof"}}})
+							case "mcpServerStatus/list":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+							case "turn/start":
+								turnStarts++
+								if turnStarts == 1 {
+									writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+									close(turn1Ready)
+								} else {
+									// Close stdout right after receiving Turn 2's turn/start!
+									return
+								}
+							case "turn/interrupt":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+								writeFrame(map[string]any{
+									"method": "turn/completed",
+									"params": map[string]any{"threadId": "tid-post-eof", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+								})
+							case "turn/steer":
+								// Close stdout right after receiving turn/steer!
+								return
+							}
+						}
+					})
+
+				ack := <-ackDone
+				if ack.OK || ack.Code != "ended" || ack.Undelivered {
+					t.Fatalf("%s ack = %+v, want OK=false Code=ended Undelivered=false", mode, ack)
+				}
+			})
 		}
 	})
 }

@@ -1025,10 +1025,18 @@ served through the supervisor's `<status>.ctl/` control mailbox across `codex`,
 steer it in flight without stopping its process or opening a recovery offer via
 `workflow message <run> <unit> --text '<guidance>'` (or `--stdin`, optional
 `--json`), or pass `--interrupt` (`workflow message <run> <unit> --interrupt
---text '<guidance>'`) to cancel its current turn/tool in-process and start the
-next turn immediately (each delivered message records an `active` heartbeat note
-that clears `quiet`/`stalled`; non-driven launches refuse with exit 4 and point
-to `interrupt`). To stop one live headless child cleanly (for
+--text '<guidance>'`) to cancel its current turn/tool in-process, drain any
+interrupted command processes, and start the next turn once confirmed (each
+delivered message records an `active` heartbeat note that clears
+`quiet`/`stalled`; confirmed pre-delivery rejections — such as non-driven
+launches or live `--interrupt` attempts whose harness cannot confirm in-place
+command termination — refuse with exit 4 without starting the follow-up turn
+and print the runnable `interrupt` / `interrupt --resume-text` fallback
+command, whereas caller timeouts, stale acknowledgements, or ambiguous
+post-dispatch outcomes exit 6 without suggesting `--resume-text` replay so you
+can inspect `tail`/`status` first; note that a worker already spawned under
+`v0.53.0` or earlier keeps running its old supervisor until relaunched or
+stopped/resumed via `interrupt`). To stop one live headless child cleanly (for
 example when its tool command is wedged or its harness has no live-message
 driver) without pausing the run or disturbing
 sibling units, run `workflow interrupt <run> <unit> [--reason '<why>']

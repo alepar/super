@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -22,14 +23,23 @@ const (
 	// without interrupting running tools.
 	MessageSteer MessageMode = "steer"
 	// MessageInterrupt cancels the child's in-flight turn/tool inside the live
-	// process and immediately starts a new turn with the message text.
+	// process, drains any interrupted command processes where supported, and
+	// starts a new turn with the message text once cancellation is confirmed.
 	MessageInterrupt MessageMode = "interrupt"
 )
 
+// ErrMessageOutcomeUnknown reports that a live message request was dispatched
+// (or could not be confirmed rejected before delivery), leaving it uncertain
+// whether the follow-up is already in flight or running in the live child.
+// Callers should inspect child output/status rather than replaying the message
+// blindly via interrupt --resume-text.
+var ErrMessageOutcomeUnknown = errors.New("live message delivery outcome unknown")
+
 // DefaultMessageTimeout bounds how long Engine.MessageWith waits outside the
 // run lock for the child's supervisor and protocol driver to acknowledge a
-// live message.
-const DefaultMessageTimeout = 15 * time.Second
+// live message (spanning the 10s interrupt/drain window plus the 30s live-turn
+// RPC budget with mailbox margin).
+const DefaultMessageTimeout = 45 * time.Second
 
 // MessageOptions configures Engine.MessageWith.
 type MessageOptions struct {
@@ -92,6 +102,15 @@ func (c *cycle) headlessResumableForHint(u *unit, hs *HeadlessStartedData) bool 
 	return false
 }
 
+func (c *cycle) formatMessageInterruptFallback(u *unit, hs *HeadlessStartedData) string {
+	if c.headlessResumableForHint(u, hs) {
+		return fmt.Sprintf("stop into recovery and queue an in-place resume with:\n  %s",
+			c.verbLine("interrupt", u.Name, "--resume-text", "<guidance>"))
+	}
+	return fmt.Sprintf("stop it cleanly into recovery with:\n  %s",
+		c.verbLine("interrupt", u.Name))
+}
+
 // Message delivers a gentle live message to the named unit's protocol-driven
 // headless child over stdio without stopping the process or opening recovery.
 func (e *Engine) Message(run RunID, unit, text string) (MessageResult, error) {
@@ -101,8 +120,12 @@ func (e *Engine) Message(run RunID, unit, text string) (MessageResult, error) {
 // MessageWith delivers a live message (gentle steer/queue or in-process
 // --interrupt) to the named claimed unit's protocol-driven supervised headless
 // child outside the run lock and records an active heartbeat note on confirmed
-// delivery. Non-driven harnesses and native children are rejected with an
-// actionable fallback command (never silently killed).
+// delivery. Confirmed pre-delivery rejections (including non-driven harnesses,
+// unsupported terminal cleanup, or undrained interrupted commands) fail closed
+// with ErrRejected and an actionable supervised interrupt fallback without
+// killing the child. Timeouts, stale acknowledgements, or ambiguous
+// post-dispatch RPC outcomes return ErrMessageOutcomeUnknown without
+// suggesting supervised replay.
 func (e *Engine) MessageWith(run RunID, name string, opts MessageOptions, co Coordinator) (MessageResult, error) {
 	if strings.TrimSpace(opts.Text) == "" {
 		return MessageResult{}, fmt.Errorf("%w: message: message text must not be empty", ErrRejected)
@@ -118,6 +141,10 @@ func (e *Engine) MessageWith(run RunID, name string, opts MessageOptions, co Coo
 	)
 	caller := harness.Caller{Harness: co.Harness, Session: co.Session, Root: co.Root, FromEnv: co.Session != ""}
 	if err := e.withRun(run, func(c *cycle) error {
+		if c.e.opts.caller.Harness == "" && co.Harness != "" {
+			c.commandHarness = co.Harness
+			defer func() { c.commandHarness = "" }()
+		}
 		if err := c.checkSegment("message", caller); err != nil {
 			return err
 		}
@@ -151,12 +178,8 @@ func (e *Engine) MessageWith(run RunID, name string, opts MessageOptions, co Coo
 			return fmt.Errorf("%w: message: unit %s has no live headless child", ErrRejected, name)
 		}
 		if !proc.CanMessage(*hs) {
-			if c.headlessResumableForHint(u, hs) {
-				return fmt.Errorf("%w: message: unit %s on %s does not run a live-message stdio driver; stop into recovery and queue an in-place resume with:\n  %s",
-					ErrRejected, u.Name, hs.Harness, c.verbLine("interrupt", u.Name, "--resume-text", "<guidance>"))
-			}
-			return fmt.Errorf("%w: message: unit %s on %s does not run a live-message stdio driver; stop it cleanly into recovery with:\n  %s",
-				ErrRejected, u.Name, hs.Harness, c.verbLine("interrupt", u.Name))
+			return fmt.Errorf("%w: message: unit %s on %s does not run a live-message stdio driver; %s",
+				ErrRejected, u.Name, hs.Harness, c.formatMessageInterruptFallback(u, hs))
 		}
 		hsCopy = *hs
 		return nil
@@ -176,6 +199,34 @@ func (e *Engine) MessageWith(run RunID, name string, opts MessageOptions, co Coo
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	liveInterruptFallback := func() string {
+		var fb string
+		_ = e.withRun(run, func(c *cycle) error {
+			if c.e.opts.caller.Harness == "" && co.Harness != "" {
+				c.commandHarness = co.Harness
+				defer func() { c.commandHarness = "" }()
+			}
+			if c.st.ended {
+				return nil
+			}
+			in, u, ok := c.st.unitByName(name)
+			if !ok || u == nil || !c.untilUnitAllows(in) || in.Settled || !u.State.claimed() || u.Recovery != nil || u.PendingResume != nil || u.InterruptPending != "" {
+				return nil
+			}
+			curHS := headlessOf(u)
+			if curHS == nil || curHS.Claim != hsCopy.Claim {
+				return nil
+			}
+			st := c.headlessProc().State(*curHS)
+			if st == HeadlessExited || st == HeadlessDraining {
+				return nil
+			}
+			fb = c.formatMessageInterruptFallback(u, curHS)
+			return nil
+		})
+		return fb
+	}
+
 	ack, err := proc.SendMessage(ctx, hsCopy, harness.DriveMessage{
 		ID:        msgID,
 		Text:      opts.Text,
@@ -183,19 +234,41 @@ func (e *Engine) MessageWith(run RunID, name string, opts MessageOptions, co Coo
 		SentAt:    time.Now().UTC(),
 	})
 	if err != nil {
-		return MessageResult{}, fmt.Errorf("message: %s%s: %w", name, pidSuffix(hsCopy.Pid), err)
+		return MessageResult{}, fmt.Errorf("%w: message: %s%s: %w (delivery outcome is unknown; the request may still be in flight or already running — inspect tail/status before retrying or interrupting)",
+			ErrMessageOutcomeUnknown, name, pidSuffix(hsCopy.Pid), err)
+	}
+	if ack.ID != "" && ack.ID != msgID {
+		return MessageResult{}, fmt.Errorf("%w: message: %s%s: received stale acknowledgement %q for request %q (delivery outcome is unknown; inspect tail/status before retrying or interrupting)",
+			ErrMessageOutcomeUnknown, name, pidSuffix(hsCopy.Pid), ack.ID, msgID)
 	}
 	if !ack.OK {
-		switch ack.Code {
-		case "ended":
+		if ack.Code == "ended" {
+			if !ack.Undelivered {
+				return MessageResult{}, fmt.Errorf("%w: message: %s%s: %s (worker ended without confirming whether the message was delivered; inspect tail/status before replaying)",
+					ErrMessageOutcomeUnknown, name, pidSuffix(hsCopy.Pid), cmp.Or(ack.Error, "child exited"))
+			}
 			return MessageResult{}, fmt.Errorf("%w: message: unit %s%s ended before the message could be delivered (%s)",
 				ErrRejected, name, pidSuffix(hsCopy.Pid), cmp.Or(ack.Error, "child exited"))
+		}
+		if !isConfirmedUndeliveredAck(ack) {
+			return MessageResult{}, fmt.Errorf("%w: message: %s%s: %s (delivery outcome is unknown; the follow-up may already be in flight or running — inspect tail/status before retrying or interrupting)",
+				ErrMessageOutcomeUnknown, name, pidSuffix(hsCopy.Pid), cmp.Or(ack.Error, ack.Code, "unconfirmed delivery"))
+		}
+		if ack.Code == "pending_turn" {
+			return MessageResult{}, fmt.Errorf("%w: message: message to %s%s was not sent because a previous turn/start is still pending (%s); inspect tail/status for that earlier turn before retrying",
+				ErrRejected, name, pidSuffix(hsCopy.Pid), cmp.Or(ack.Error, "prior turn pending"))
+		}
+		fbSuffix := ""
+		if fb := liveInterruptFallback(); fb != "" {
+			fbSuffix = "; " + fb
+		}
+		switch ack.Code {
 		case "unsupported":
-			return MessageResult{}, fmt.Errorf("%w: message: unit %s%s does not support live messaging (%s)",
-				ErrRejected, name, pidSuffix(hsCopy.Pid), cmp.Or(ack.Error, "unsupported"))
+			return MessageResult{}, fmt.Errorf("%w: message: unit %s%s does not support live messaging (%s)%s",
+				ErrRejected, name, pidSuffix(hsCopy.Pid), cmp.Or(ack.Error, "unsupported"), fbSuffix)
 		default:
-			return MessageResult{}, fmt.Errorf("%w: message: failed to deliver message to %s%s: %s",
-				ErrRejected, name, pidSuffix(hsCopy.Pid), cmp.Or(ack.Error, ack.Code, "driver rejected message"))
+			return MessageResult{}, fmt.Errorf("%w: message: failed to deliver message to %s%s: %s%s",
+				ErrRejected, name, pidSuffix(hsCopy.Pid), cmp.Or(ack.Error, ack.Code, "driver rejected message"), fbSuffix)
 		}
 	}
 
@@ -212,6 +285,10 @@ func (e *Engine) MessageWith(run RunID, name string, opts MessageOptions, co Coo
 	}
 
 	if err := e.withRun(run, func(c *cycle) error {
+		if c.e.opts.caller.Harness == "" && co.Harness != "" {
+			c.commandHarness = co.Harness
+			defer func() { c.commandHarness = "" }()
+		}
 		if err := c.checkSegment("message", caller); err != nil {
 			return err
 		}
@@ -246,4 +323,19 @@ func (e *Engine) MessageWith(run RunID, name string, opts MessageOptions, co Coo
 	}
 
 	return res, nil
+}
+
+func isConfirmedUndeliveredAck(ack harness.DriveMessageAck) bool {
+	if ack.OK || ack.Code == "unknown" {
+		return false
+	}
+	if ack.Undelivered {
+		return true
+	}
+	switch ack.Code {
+	case "unsupported", "undrained", "pending_turn", "invalid_request":
+		return true
+	default:
+		return false
+	}
 }

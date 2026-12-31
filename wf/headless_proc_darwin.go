@@ -7,6 +7,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/alepar/super/harness"
 	"golang.org/x/sys/unix"
 )
 
@@ -58,4 +59,25 @@ func listGroupOS(pgid int) (members, ok bool) {
 		}
 	}
 	return false, true
+}
+
+// listLiveProcsOS snapshots every live non-zombie process from sysctl kern.proc.all.
+func listLiveProcsOS() ([]harness.SupervisedProc, bool) {
+	kps, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return nil, false
+	}
+	procs := make([]harness.SupervisedProc, 0, len(kps))
+	for _, kp := range kps {
+		if kp.Proc.P_stat == darwinSZOMB || kp.Proc.P_pid <= 0 {
+			continue
+		}
+		procs = append(procs, harness.SupervisedProc{
+			Pid:   int(kp.Proc.P_pid),
+			Ppid:  int(kp.Eproc.Ppid),
+			Pgrp:  int(kp.Eproc.Pgid),
+			Start: uint64(max(int64(0), int64(kp.Proc.P_starttime.Sec)))*1_000_000 + uint64(max(int64(0), int64(kp.Proc.P_starttime.Usec))),
+		})
+	}
+	return procs, true
 }

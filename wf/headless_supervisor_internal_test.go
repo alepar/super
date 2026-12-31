@@ -3,6 +3,7 @@ package wf
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,10 +16,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/alepar/super/form"
 	"github.com/alepar/super/harness"
 	"github.com/alepar/super/internal/safefs"
 )
@@ -277,15 +280,72 @@ sleep 60`
 
 func runFakeSupervisorAppServer(args []string) {
 	mode := "clean-hang-after-eof"
-	var methodLog string
+	var methodLog, controlDir, drainMode string
 	for i := 0; i+1 < len(args); i += 2 {
 		switch args[i] {
 		case "--mode":
 			mode = args[i+1]
 		case "--method-log":
 			methodLog = args[i+1]
+		case "--control-dir":
+			controlDir = args[i+1]
+		case "--drain-mode":
+			drainMode = args[i+1]
 		}
 	}
+	if controlDir == "" {
+		controlDir = os.Getenv("WF_TEST_FAKE_CODEX_CONTROL_DIR")
+	}
+	if drainMode == "" {
+		drainMode = os.Getenv("WF_TEST_FAKE_CODEX_DRAIN_MODE")
+	}
+	handle := os.Getenv(harness.HandleVar)
+	pidTag := strconv.Itoa(os.Getpid())
+	if controlDir != "" && methodLog == "" {
+		methodLog = filepath.Join(controlDir, pidTag+".methods.log")
+	}
+	threadID := "019b0000-0000-7000-8000-000000000777"
+	if controlDir != "" && len(handle) >= 12 {
+		threadID = "019b0000-0000-7000-8000-" + handle[len(handle)-12:]
+	}
+
+	type fakeProcState struct {
+		Handle           string   `json:"handle"`
+		ThreadID         string   `json:"threadId"`
+		AppPid           int      `json:"appPid"`
+		MCPPid           int      `json:"mcpPid"`
+		CmdPid           int      `json:"cmdPid"`
+		CmdGrandchildPid int      `json:"cmdGrandchildPid"`
+		TurnStarts       int      `json:"turnStarts"`
+		TurnTexts        []string `json:"turnTexts"`
+		ResumedThreadID  string   `json:"resumedThreadId,omitempty"`
+	}
+	var stateMu sync.Mutex
+	procState := fakeProcState{
+		Handle:   handle,
+		ThreadID: threadID,
+		AppPid:   os.Getpid(),
+	}
+	writeProcState := func() {
+		if controlDir == "" {
+			return
+		}
+		stateMu.Lock()
+		raw, err := json.Marshal(procState)
+		stateMu.Unlock()
+		if err != nil {
+			return
+		}
+		tmp := filepath.Join(controlDir, "."+pidTag+".state.json.tmp")
+		dst := filepath.Join(controlDir, pidTag+".state.json")
+		if os.WriteFile(tmp, raw, 0o600) == nil {
+			_ = os.Rename(tmp, dst)
+		}
+	}
+
+	var mcpCmd *exec.Cmd
+	var activeCmd *exec.Cmd
+	cmdTerminated := false
 
 	sigIntCh := make(chan os.Signal, 1)
 	signal.Notify(sigIntCh, syscall.SIGINT)
@@ -329,11 +389,40 @@ func runFakeSupervisorAppServer(args []string) {
 		case "initialize":
 			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"userAgent": "fake/0.179.0"}})
 		case "thread/start":
+			writeProcState()
 			writeOut(map[string]any{
 				"id":     req.ID,
-				"result": map[string]any{"model": "gpt-6.3-astra", "thread": map[string]any{"id": "019b0000-0000-7000-8000-000000000777"}},
+				"result": map[string]any{"model": "gpt-6.3-astra", "thread": map[string]any{"id": threadID}},
+			})
+		case "thread/resume":
+			var p struct {
+				ThreadID string `json:"threadId"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			if strings.TrimSpace(p.ThreadID) != "" {
+				threadID = strings.TrimSpace(p.ThreadID)
+				stateMu.Lock()
+				procState.ThreadID = threadID
+				procState.ResumedThreadID = threadID
+				stateMu.Unlock()
+			}
+			writeProcState()
+			writeOut(map[string]any{
+				"id":     req.ID,
+				"result": map[string]any{"model": "gpt-6.3-astra", "thread": map[string]any{"id": threadID}},
 			})
 		case "mcpServerStatus/list":
+			if controlDir != "" && mcpCmd == nil {
+				c := exec.Command("sleep", "120")
+				if c.Start() == nil {
+					mcpCmd = c
+					go func() { _ = c.Wait() }()
+					stateMu.Lock()
+					procState.MCPPid = c.Process.Pid
+					stateMu.Unlock()
+					writeProcState()
+				}
+			}
 			if mode == "oversized-mcp" {
 				tools := make(map[string]any, 7000)
 				for i := range 7000 {
@@ -389,15 +478,31 @@ func runFakeSupervisorAppServer(args []string) {
 				})
 			}
 		case "turn/start":
-			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-sup-1"}}})
+			var tp struct {
+				Input []struct {
+					Text string `json:"text"`
+				} `json:"input"`
+			}
+			_ = json.Unmarshal(req.Params, &tp)
+			turnTxt := ""
+			if len(tp.Input) > 0 {
+				turnTxt = tp.Input[0].Text
+			}
+			stateMu.Lock()
+			procState.TurnStarts++
+			turnSeq := procState.TurnStarts
+			procState.TurnTexts = append(procState.TurnTexts, turnTxt)
+			stateMu.Unlock()
+			curTurnID := fmt.Sprintf("turn-sup-%d", turnSeq)
+			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"turn": map[string]any{"id": curTurnID}}})
 			writeOut(map[string]any{
 				"method": "thread/tokenUsage/updated",
 				"params": map[string]any{
-					"threadId": "019b0000-0000-7000-8000-000000000777",
-					"turnId":   "turn-sup-1",
+					"threadId": threadID,
+					"turnId":   curTurnID,
 					"tokenUsage": map[string]any{
 						"last":  map[string]any{"inputTokens": 6000, "cachedInputTokens": 5000, "outputTokens": 45, "reasoningOutputTokens": 15, "totalTokens": 6045},
-						"total": map[string]any{"inputTokens": 6000, "cachedInputTokens": 5000, "outputTokens": 45, "reasoningOutputTokens": 15, "totalTokens": 6045},
+						"total": map[string]any{"inputTokens": int64(6000 * turnSeq), "cachedInputTokens": int64(5000 * turnSeq), "outputTokens": int64(45 * turnSeq), "reasoningOutputTokens": int64(15 * turnSeq), "totalTokens": int64(6045 * turnSeq)},
 					},
 				},
 			})
@@ -407,19 +512,61 @@ func runFakeSupervisorAppServer(args []string) {
 				os.Exit(130)
 			}
 			if mode == "live-mailbox" {
+				if controlDir != "" && turnSeq == 1 && procState.ResumedThreadID == "" {
+					grandFile := filepath.Join(controlDir, pidTag+".grandpid")
+					_ = os.Remove(grandFile)
+					c := exec.Command("sh", "-c", `sleep 120 & echo $! > "$1"; wait`, "sh", grandFile)
+					if c.Start() == nil {
+						activeCmd = c
+						cmdTerminated = false
+						go func() { _ = c.Wait() }()
+						grandPid := 0
+						for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+							if rawG, rerr := os.ReadFile(grandFile); rerr == nil {
+								if gp, perr := strconv.Atoi(strings.TrimSpace(string(rawG))); perr == nil && gp > 0 {
+									grandPid = gp
+									break
+								}
+							}
+						}
+						stateMu.Lock()
+						procState.CmdPid = c.Process.Pid
+						procState.CmdGrandchildPid = grandPid
+						stateMu.Unlock()
+						writeProcState()
+						writeOut(map[string]any{
+							"method": "item/started",
+							"params": map[string]any{
+								"threadId": threadID,
+								"turnId":   curTurnID,
+								"item": map[string]any{
+									"id":        "cmd-live-1",
+									"type":      "commandExecution",
+									"processId": "proc-live-1",
+									"command":   "sleep 120",
+									"status":    "inProgress",
+								},
+							},
+						})
+					}
+				} else {
+					writeProcState()
+				}
 				continue
 			}
+			writeProcState()
 			writeOut(map[string]any{
 				"method": "item/completed",
 				"params": map[string]any{"item": map[string]any{"id": "m1", "type": "agentMessage", "text": "ALL_GREEN"}},
 			})
 			writeOut(map[string]any{
 				"method": "turn/completed",
-				"params": map[string]any{"turn": map[string]any{"id": "turn-sup-1", "status": "completed", "items": []any{}}},
+				"params": map[string]any{"turn": map[string]any{"id": curTurnID, "status": "completed", "items": []any{}}},
 			})
 		case "turn/steer":
 			var p struct {
-				Input []struct {
+				ExpectedTurnID string `json:"expectedTurnId"`
+				Input          []struct {
 					Text string `json:"text"`
 				} `json:"input"`
 			}
@@ -432,7 +579,13 @@ func runFakeSupervisorAppServer(args []string) {
 			if txt == "EXIT_MID_SEND" {
 				os.Exit(0)
 			}
-			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"turnId": "turn-sup-1"}})
+			if txt == "HOLD_NO_REPLY_UNTIL_EXIT" {
+				// Block without writing an RPC reply until p.Stop terminates the child.
+				time.Sleep(5 * time.Second)
+				os.Exit(0)
+			}
+			steerTurnID := cmp.Or(strings.TrimSpace(p.ExpectedTurnID), "turn-sup-1")
+			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"turnId": steerTurnID}})
 			if txt == "FINISH_TURN" {
 				writeOut(map[string]any{
 					"method": "item/completed",
@@ -440,15 +593,83 @@ func runFakeSupervisorAppServer(args []string) {
 				})
 				writeOut(map[string]any{
 					"method": "turn/completed",
-					"params": map[string]any{"turn": map[string]any{"id": "turn-sup-1", "status": "completed", "items": []any{}}},
+					"params": map[string]any{"turn": map[string]any{"id": steerTurnID, "status": "completed", "items": []any{}}},
 				})
 			}
 		case "turn/interrupt":
+			if drainMode == "delayed-ack" && controlDir != "" {
+				_ = os.WriteFile(filepath.Join(controlDir, pidTag+".dispatched"), []byte("1\n"), 0o600)
+			}
+			var ip struct {
+				TurnID string `json:"turnId"`
+			}
+			_ = json.Unmarshal(req.Params, &ip)
+			intTurnID := cmp.Or(strings.TrimSpace(ip.TurnID), "turn-sup-1")
 			writeOut(map[string]any{"id": req.ID, "result": map[string]any{}})
 			writeOut(map[string]any{
 				"method": "turn/completed",
-				"params": map[string]any{"turn": map[string]any{"id": "turn-sup-1", "status": "interrupted", "items": []any{}}},
+				"params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": intTurnID, "status": "interrupted", "items": []any{}}},
 			})
+		case "thread/backgroundTerminals/list":
+			if drainMode == "unsupported" {
+				writeOut(map[string]any{"id": req.ID, "error": map[string]any{"code": -32601, "message": "Method not found"}})
+				continue
+			}
+			stateMu.Lock()
+			cPid := procState.CmdPid
+			term := cmdTerminated
+			stateMu.Unlock()
+			var data []any
+			if activeCmd != nil && !term && cPid > 0 {
+				data = []any{
+					map[string]any{
+						"itemId":    "cmd-live-1",
+						"processId": "proc-live-1",
+						"command":   "sleep 120",
+						"osPid":     cPid,
+					},
+				}
+			}
+			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"data": data}})
+		case "thread/backgroundTerminals/terminate":
+			if drainMode == "unsupported" {
+				writeOut(map[string]any{"id": req.ID, "error": map[string]any{"code": -32601, "message": "Method not found"}})
+				continue
+			}
+			if drainMode == "delayed-ack" && controlDir != "" {
+				relPath := filepath.Join(controlDir, pidTag+".release")
+				for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+					if _, serr := os.Stat(relPath); serr == nil {
+						break
+					}
+				}
+			}
+			stateMu.Lock()
+			cmdTerminated = true
+			cPid := procState.CmdPid
+			gPid := procState.CmdGrandchildPid
+			stateMu.Unlock()
+			killDelay := 60 * time.Millisecond
+			if drainMode == "delayed-ack" {
+				killDelay = 10 * time.Millisecond
+			}
+			if cPid > 0 || gPid > 0 {
+				time.AfterFunc(killDelay, func() {
+					if gPid > 0 {
+						_ = syscall.Kill(gPid, syscall.SIGKILL)
+					}
+					if cPid > 0 {
+						_ = syscall.Kill(cPid, syscall.SIGKILL)
+					}
+				})
+			}
+			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"terminated": true}})
+		case "thread/backgroundTerminals/clean":
+			if drainMode == "unsupported" {
+				writeOut(map[string]any{"id": req.ID, "error": map[string]any{"code": -32601, "message": "Method not found"}})
+				continue
+			}
+			writeOut(map[string]any{"id": req.ID, "result": map[string]any{}})
 		case "thread/unsubscribe":
 			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"status": "unsubscribed"}})
 		}
@@ -786,8 +1007,8 @@ func TestHeadlessSupervisorControlMailboxFIFOExitSweepAndSymlinkGuard(t *testing
 		if err != nil {
 			t.Fatalf("SendMessage(EXIT_MID_SEND) err = %v, want nil with ended ack", err)
 		}
-		if ack.OK || ack.Code != "ended" {
-			t.Fatalf("ack = %+v, want OK=false Code=ended", ack)
+		if ack.OK || ack.Code != "ended" || ack.Undelivered {
+			t.Fatalf("ack = %+v, want OK=false Code=ended Undelivered=false (post-write EOF)", ack)
 		}
 		if elapsed > 3*time.Second {
 			t.Errorf("mid-send exit took %s, expected fast ended ack without 15s timeout", elapsed)
@@ -796,6 +1017,144 @@ func TestHeadlessSupervisorControlMailboxFIFOExitSweepAndSymlinkGuard(t *testing
 		if p.CanMessage(h) {
 			t.Fatal("expected CanMessage == false after exit")
 		}
+	})
+
+	t.Run("inFlight request excluded from undelivered sweep and classified unknown when unacknowledged while queued request is certified undelivered", func(t *testing.T) {
+		// 1. Direct unit check of sweepEndedControlReqs skipID exclusion + unacknowledged inFlight classification.
+		dir := t.TempDir()
+		ctlDir, err := safefs.OpenDir(dir, filepath.Join(dir, "ctl"), true, 0o700)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctlDir.Close()
+
+		idDispatched := "m-0000000000000a01"
+		idQueued := "m-0000000000000a02"
+		reqDispatched := form.FormatControlReqName(100, idDispatched)
+		reqQueued := form.FormatControlReqName(200, idQueued)
+		raw1, _ := json.Marshal(harness.DriveMessage{ID: idDispatched, Text: "dispatched"})
+		raw2, _ := json.Marshal(harness.DriveMessage{ID: idQueued, Text: "queued"})
+		if err := ctlDir.WriteFileAtomic(reqDispatched, raw1, 0o600, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := ctlDir.WriteFileAtomic(reqQueued, raw2, 0o600, false); err != nil {
+			t.Fatal(err)
+		}
+
+		// Sweep during exit/stop tick while idDispatched is still inFlight:
+		// idQueued must be swept as ended+Undelivered=true, while idDispatched must NOT be swept!
+		sweepEndedControlReqs(ctlDir, idDispatched)
+		if _, err := ctlDir.ReadFileNoFollow(form.FormatControlAckName(idDispatched)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("sweepEndedControlReqs must skip inFlight id %s, got err=%v", idDispatched, err)
+		}
+		if _, err := ctlDir.ReadFileNoFollow(reqDispatched); err != nil {
+			t.Fatalf("inFlight request file %s must remain untouched during sweep: %v", reqDispatched, err)
+		}
+		rawQueuedAck, err := ctlDir.ReadFileNoFollow(form.FormatControlAckName(idQueued))
+		if err != nil {
+			t.Fatalf("expected queued ack for %s: %v", idQueued, err)
+		}
+		var qAck harness.DriveMessageAck
+		if err := json.Unmarshal(rawQueuedAck, &qAck); err != nil {
+			t.Fatal(err)
+		}
+		if qAck.OK || qAck.Code != "ended" || !qAck.Undelivered {
+			t.Fatalf("queued ack = %+v, want OK=false Code=ended Undelivered=true", qAck)
+		}
+
+		// Now finishControlMailbox (drainControlOnEnd) with no driver response on replyCh
+		// and another newly queued request idQueued2: idDispatched must be classified
+		// Code=="unknown" Undelivered==false, while idQueued2 is certified Code=="ended" Undelivered==true!
+		idQueued2 := "m-0000000000000a03"
+		reqQueued2 := form.FormatControlReqName(300, idQueued2)
+		raw3, _ := json.Marshal(harness.DriveMessage{ID: idQueued2, Text: "queued-2"})
+		if err := ctlDir.WriteFileAtomic(reqQueued2, raw3, 0o600, false); err != nil {
+			t.Fatal(err)
+		}
+		emptyReplyCh := make(chan harness.DriveMessageAck, 1)
+		finishControlMailbox(ctlDir, &inFlightControlReq{
+			reqName: reqDispatched,
+			id:      idDispatched,
+			replyCh: emptyReplyCh,
+		})
+		rawDispAck, err := ctlDir.ReadFileNoFollow(form.FormatControlAckName(idDispatched))
+		if err != nil {
+			t.Fatalf("expected unknown ack for unacknowledged inFlight %s: %v", idDispatched, err)
+		}
+		var dAck harness.DriveMessageAck
+		if err := json.Unmarshal(rawDispAck, &dAck); err != nil {
+			t.Fatal(err)
+		}
+		if dAck.OK || dAck.Code != "unknown" || dAck.Undelivered {
+			t.Fatalf("unacknowledged dispatched ack = %+v, want OK=false Code=unknown Undelivered=false", dAck)
+		}
+		if _, err := ctlDir.ReadFileNoFollow(reqDispatched); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s removed after finishControlMailbox, err=%v", reqDispatched, err)
+		}
+		rawQueued2Ack, err := ctlDir.ReadFileNoFollow(form.FormatControlAckName(idQueued2))
+		if err != nil {
+			t.Fatalf("expected queued ack for %s: %v", idQueued2, err)
+		}
+		var q2Ack harness.DriveMessageAck
+		if err := json.Unmarshal(rawQueued2Ack, &q2Ack); err != nil {
+			t.Fatal(err)
+		}
+		if q2Ack.OK || q2Ack.Code != "ended" || !q2Ack.Undelivered {
+			t.Fatalf("queued-2 ack = %+v, want OK=false Code=ended Undelivered=true", q2Ack)
+		}
+
+		// 2. End-to-end supervised check: dispatched request in flight during stop/exit is never certified
+		// Undelivered=true, whereas a second request queued behind it IS certified Code=ended Undelivered=true!
+		h, p, methodLog := startLiveChild(t)
+		type sendRes struct {
+			ack harness.DriveMessageAck
+			err error
+		}
+		res1Ch := make(chan sendRes, 1)
+		res2Ch := make(chan sendRes, 1)
+		go func() {
+			ctx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel1()
+			ack, serr := p.SendMessage(ctx1, h, harness.DriveMessage{Text: "HOLD_NO_REPLY_UNTIL_EXIT"})
+			res1Ch <- sendRes{ack: ack, err: serr}
+		}()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if raw, rerr := os.ReadFile(methodLog); rerr == nil && strings.Contains(string(raw), "steer-text:HOLD_NO_REPLY_UNTIL_EXIT") {
+				break
+			}
+		}
+		go func() {
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel2()
+			ack, serr := p.SendMessage(ctx2, h, harness.DriveMessage{Text: "QUEUED_BEHIND_INFLIGHT"})
+			res2Ch <- sendRes{ack: ack, err: serr}
+		}()
+		// Wait until Request 2's req-*.json file is visibly queued alongside Request 1
+		// in <status>.ctl/ before requesting stop!
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			reqs, _ := filepath.Glob(filepath.Join(headlessControlDirPath(h.Status), "req-*.json"))
+			if len(reqs) >= 2 {
+				break
+			}
+		}
+		if err := p.Stop(h); err != nil {
+			t.Fatal(err)
+		}
+		r1 := <-res1Ch
+		r2 := <-res2Ch
+		if r1.err != nil {
+			t.Fatalf("dispatched SendMessage err = %v", r1.err)
+		}
+		if r1.ack.OK || r1.ack.Undelivered {
+			t.Fatalf("dispatched inFlight ack must NEVER be certified Undelivered=true: %+v", r1.ack)
+		}
+		if r2.err != nil {
+			t.Fatalf("queued SendMessage err = %v", r2.err)
+		}
+		if r2.ack.OK || r2.ack.Code != "ended" || !r2.ack.Undelivered {
+			t.Fatalf("queued ack = %+v, want OK=false Code=ended Undelivered=true", r2.ack)
+		}
+		waitState(t, h, HeadlessExited)
 	})
 
 	t.Run("symlink planted at status.ctl refused by safefs on supervisor launch and SendMessage", func(t *testing.T) {

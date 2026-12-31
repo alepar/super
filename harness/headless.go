@@ -233,8 +233,15 @@ type DriveMessageAck struct {
 	ID       string `json:"id"`
 	OK       bool   `json:"ok"`
 	Delivery string `json:"delivery,omitempty"` // "steered" | "queued" | "interrupted_and_sent" | "started_turn"
-	Code     string `json:"code,omitempty"`     // "ended" | "unsupported" | "rpc_error" | "timeout"
+	Code     string `json:"code,omitempty"`     // "ended" | "unsupported" | "undrained" | "pending_turn" | "invalid_request" | "unknown" | "rpc_error" | "timeout"
 	Error    string `json:"error,omitempty"`
+	// Undelivered is true only when the supervisor or protocol driver confirms
+	// that the message text was never submitted to a turn in the child session
+	// (for example unsupported live messaging, an undrained interrupted command,
+	// or a pre-send cancellation/cleanup failure before writing the follow-up).
+	// When OK is false and Undelivered is false (including post-write Code=="ended"),
+	// delivery is unknown or ambiguous because the follow-up may already be in flight.
+	Undelivered bool `json:"undelivered,omitempty"`
 }
 
 // DriveMessageDelivery pairs an inbound DriveMessage with a reply channel back
@@ -269,10 +276,11 @@ func drainUnreadLiveMessages(ch <-chan DriveMessageDelivery) {
 				return
 			}
 			del.Respond(DriveMessageAck{
-				ID:    del.Message.ID,
-				OK:    false,
-				Code:  "ended",
-				Error: "driver exited",
+				ID:          del.Message.ID,
+				OK:          false,
+				Code:        "ended",
+				Undelivered: true,
+				Error:       "driver exited",
 			})
 		default:
 			return
@@ -290,18 +298,29 @@ type LaunchPlan struct {
 	Unsupported []UnsupportedOption
 }
 
+// SupervisedProc is one live non-zombie OS process entry observed by the
+// headless supervisor.
+type SupervisedProc struct {
+	Pid   int
+	Ppid  int
+	Pgrp  int
+	Start uint64
+}
+
 // HeadlessDriveIO is the I/O bundle passed by the supervisor to
 // Headless.DriveLaunch when LaunchPlan.Driver is non-nil.
 type HeadlessDriveIO struct {
-	Kind        string
-	Config      json.RawMessage
-	Brief       io.Reader                   // prompt/brief file (.brief)
-	ChildStdin  io.WriteCloser              // pipe to child's stdin
-	ChildStdout io.Reader                   // pipe from child's stdout
-	StreamOut   io.Writer                   // normalized JSONL output (.stdout)
-	Log         io.Writer                   // diagnostic log (.stderr)
-	SettledPath string                      // early-settle marker path (<status>.settled), empty when disabled
-	Messages    <-chan DriveMessageDelivery // optional live coordinator messages (nil when disabled)
+	Kind         string
+	Config       json.RawMessage
+	Brief        io.Reader                       // prompt/brief file (.brief)
+	ChildStdin   io.WriteCloser                  // pipe to child's stdin
+	ChildStdout  io.Reader                       // pipe from child's stdout
+	StreamOut    io.Writer                       // normalized JSONL output (.stdout)
+	Log          io.Writer                       // diagnostic log (.stderr)
+	SettledPath  string                          // early-settle marker path (<status>.settled), empty when disabled
+	Messages     <-chan DriveMessageDelivery     // optional live coordinator messages (nil when disabled)
+	ChildPid     int                             // supervised worker OS pid (0 when unsupervised)
+	ObserveProcs func() ([]SupervisedProc, bool) // optional live non-zombie OS process table snapshot
 	// OnInit, when non-nil, is called synchronously by the driver after
 	// emitting the byte-0 init event to StreamOut and before starting the
 	// model turn, passing the observed HeadlessInit reading directly.
@@ -857,7 +876,7 @@ func (codexHeadless) Spec() HeadlessSpec {
 			InitMCPStatus:   Native("codex app-server --stdio emits normalized byte-0 init from mcpServerStatus/list (older binaries or --headless-profile fall back to codex exec --json without init visibility)"),
 			InitToolList:    Native("codex app-server --stdio emits observed MCP tools and per-server tool counts from mcpServerStatus/list (codex exec fallback omits tool inventory)"),
 			EarlySettle:     Native("app-server driver interrupts the turn cleanly when the settled marker is present; codex exec falls back to natural turn end"),
-			LiveMessage:     Native("app-server --stdio driver supports live in-process turn/steer and turn/interrupt + turn/start over supervisor control mailbox (codex exec fallback requires interrupt into recovery)"),
+			LiveMessage:     Native("app-server --stdio driver supports live in-process turn/steer and turn/interrupt with terminal and command-process draining before turn/start over supervisor control mailbox (codex exec fallback requires interrupt into recovery)"),
 		},
 		Accounting: StreamAccounting{
 			CumulativeTokens:   true,

@@ -468,8 +468,9 @@ or opening a recovery offer:
   returning `wf.MessageResult`). Without `--interrupt` (`wf.MessageSteer`), the
   driver steers or queues `<msg>` into the live session while keeping any
   in-flight tool or background command running; with `--interrupt`
-  (`wf.MessageInterrupt`), the driver cancels the active turn/tool in-process
-  and starts the follow-up turn immediately with `<msg>`.
+  (`wf.MessageInterrupt`), the driver cancels the active turn/tool in-process,
+  drains interrupted command processes where supported, and starts the
+  follow-up turn with `<msg>` once cancellation is confirmed.
 - **Supervisor `<status>.ctl/` mailbox and backward-compatible journaling:**
   When `LaunchDriver.LiveMessage` is true, the supervisor creates a
   `safefs`-anchored `0o700` `<status>.ctl/` control directory and sets
@@ -480,16 +481,32 @@ or opening a recovery offer:
   on child exit). Confirmed deliveries append an ordinary `JournalHeartbeat`
   (`Status: "active"`, `By: "coordinator" | "operator"`, carrying the mode and
   message preview in `Note`), clearing `UnitQuiet` / `UnitStalled` and
-  rearming liveness windows with zero new journal record kinds. Non-driven
-  children (`codex exec`, `claude` pipe fallback, `agy` print fallback, custom
-  `--headless-cmd`, or native subagents) fail closed with `wf.ErrRejected`
-  (exit 4) and an actionable `interrupt` command.
+  rearming liveness windows with zero new journal record kinds. Confirmed
+  pre-delivery rejections (non-driven children such as `codex exec`, `claude`
+  pipe fallback, `agy` print fallback, custom `--headless-cmd`, native
+  subagents, unsupported terminal cleanup, or undrained interrupted commands)
+  fail closed with `wf.ErrRejected` (exit 4) and an actionable `interrupt`
+  command while the child remains live; caller timeouts, stale
+  acknowledgements, or ambiguous post-dispatch RPC outcomes return
+  `wf.ErrMessageOutcomeUnknown` (exit 6) without suggesting `--resume-text`
+  replay because the follow-up turn may already be running. A worker launched
+  under `v0.53.0` or earlier keeps running its original `__headless-supervisor`
+  process, so upgrading the coordinator binary alone does not apply the new
+  Codex command-drain guarantee to already-running workers until they are
+  relaunched or stopped and resumed via `interrupt`.
 - **Transport environment selectors across built-in headless harnesses:**
   - **Codex (`SUPER_WF_CODEX_TRANSPORT=auto|app-server|exec`):** Defaults to
     `codex app-server --stdio` when supported and no `--headless-profile` is
     set (`turn/steer` for gentle delivery, falling back to `turn/start` on a
-    turn-completion race; `turn/interrupt` + `turn/start` for `--interrupt`,
-    emitting `turn.completed` once on final exit).
+    turn-completion race; `turn/interrupt` followed by selective experimental
+    `thread/backgroundTerminals/list` + `thread/backgroundTerminals/terminate`
+    — or `thread/backgroundTerminals/clean` when selective listing is
+    unavailable and no earlier background terminals exist — plus supervised OS
+    command-process drain verification before `turn/start` for `--interrupt`,
+    preserving long-lived stdio MCP server children, prior background
+    terminals, and sibling workers, and failing closed with `wf.ErrRejected`
+    and an actionable `interrupt` command when in-place command termination
+    cannot be confirmed; emitting `turn.completed` once on final exit).
   - **Claude (`SUPER_WF_CLAUDE_TRANSPORT=auto|stream-json|pipe`):** Probes
     `claude --help` for `--input-format` and `--replay-user-messages` under
     `auto` (keeping 1-turn `LaunchBridgeSeed` launches on one-shot stdin),

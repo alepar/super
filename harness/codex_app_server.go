@@ -48,10 +48,71 @@ const (
 // (a var: a test seam).
 var codexEarlySettleTimeout = 5 * time.Second
 
+var codexTimingMu sync.Mutex
+
 // codexMessageInterruptTimeout bounds how long driveCodexAppServer waits for
-// turn/completed after sending turn/interrupt for a live --interrupt message
-// (a var: a test seam).
+// turn/completed and interrupted command draining after sending turn/interrupt
+// for a live --interrupt message (a var: a test seam).
 var codexMessageInterruptTimeout = 10 * time.Second
+
+// codexProcessDrainPoll bounds the polling interval while awaiting background
+// terminal removal and OS command-process exit after turn/interrupt (a var: a
+// test seam).
+var codexProcessDrainPoll = 20 * time.Millisecond
+
+// SetCodexInterruptDrainTimingForTest overrides the live --interrupt command
+// drain timeout and poll interval for tests, returning a restore function.
+func SetCodexInterruptDrainTimingForTest(timeout, poll time.Duration) func() {
+	codexTimingMu.Lock()
+	prevTimeout := codexMessageInterruptTimeout
+	prevPoll := codexProcessDrainPoll
+	if timeout > 0 {
+		codexMessageInterruptTimeout = timeout
+	}
+	if poll > 0 {
+		codexProcessDrainPoll = poll
+	}
+	codexTimingMu.Unlock()
+	return func() {
+		codexTimingMu.Lock()
+		codexMessageInterruptTimeout = prevTimeout
+		codexProcessDrainPoll = prevPoll
+		codexTimingMu.Unlock()
+	}
+}
+
+func codexInterruptDrainTiming() (timeout, poll time.Duration) {
+	codexTimingMu.Lock()
+	defer codexTimingMu.Unlock()
+	return codexMessageInterruptTimeout, codexProcessDrainPoll
+}
+
+// codexRPCLiveTurnTimeout bounds how long live handleLiveMessage waits for a
+// turn/start or turn/steer JSON-RPC response after writing the message to
+// ChildStdin (a var: a test seam).
+var codexRPCLiveTurnTimeout = codexRPCThreadTimeout
+
+// SetCodexLiveTurnTimeoutForTest overrides the live turn/start and turn/steer
+// RPC response timeout for tests, returning a restore function.
+func SetCodexLiveTurnTimeoutForTest(timeout time.Duration) func() {
+	codexTimingMu.Lock()
+	prev := codexRPCLiveTurnTimeout
+	if timeout > 0 {
+		codexRPCLiveTurnTimeout = timeout
+	}
+	codexTimingMu.Unlock()
+	return func() {
+		codexTimingMu.Lock()
+		codexRPCLiveTurnTimeout = prev
+		codexTimingMu.Unlock()
+	}
+}
+
+func codexLiveTurnTimeout() time.Duration {
+	codexTimingMu.Lock()
+	defer codexTimingMu.Unlock()
+	return codexRPCLiveTurnTimeout
+}
 
 // codexSteerDrainTimeout bounds how long driveCodexAppServer waits for a
 // racing turn/completed notification before falling back to turn/start when
@@ -764,6 +825,56 @@ func (b codexRPCTokenBreakdown) toStreamUsage() codexRolloutTokenUsage {
 	}
 }
 
+type codexProcSet map[int]uint64
+
+func (s codexProcSet) add(p SupervisedProc) {
+	if p.Pid > 0 {
+		s[p.Pid] = p.Start
+	}
+}
+
+func (s codexProcSet) has(p SupervisedProc) bool {
+	if s == nil {
+		return false
+	}
+	start, ok := s[p.Pid]
+	if !ok {
+		return false
+	}
+	return start == 0 || p.Start == 0 || start == p.Start
+}
+
+type codexCmdRef struct {
+	ItemID    string
+	ProcessID string
+}
+
+func (r codexCmdRef) empty() bool {
+	return r.ItemID == "" && r.ProcessID == ""
+}
+
+func codexCmdRefsMatch(a, b codexCmdRef) bool {
+	return (a.ItemID != "" && a.ItemID == b.ItemID) || (a.ProcessID != "" && a.ProcessID == b.ProcessID)
+}
+
+type codexTurnCmd struct {
+	ItemID      string
+	ProcessID   string
+	Completed   bool
+	HasExitCode bool
+}
+
+type codexRPCBackgroundTerminal struct {
+	ItemID    string `json:"itemId"`
+	ProcessID string `json:"processId"`
+	Command   string `json:"command"`
+	OSPid     *int   `json:"osPid"`
+}
+
+func isUnsupportedExperimentalCode(code int) bool {
+	return code == -32601 || code == -32600
+}
+
 func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	if dio.ChildStdin == nil || dio.ChildStdout == nil || dio.StreamOut == nil {
 		return errors.New("codex app-server driver requires non-nil ChildStdin, ChildStdout, and StreamOut")
@@ -923,6 +1034,17 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	var lastFatalErrMsg, lastFatalErrCode string
 	intentionalSettle := false
 	interruptingForMessage := false
+	turnPausedUndrained := false
+	var turnCmds []codexTurnCmd
+	var lastActiveCmd codexCmdRef
+	hasEarlierYieldedTurnBg := false
+	var pendingInterruptTargets []codexCmdRef
+	pendingTargetOSPids := map[int]bool{}
+	terminatedProcIDs := map[string]bool{}
+	observedTurnPgrps := map[int]bool{}
+	serviceRoots := make(codexProcSet)
+	preTurnProcs := make(codexProcSet)
+	preTurnPgrps := map[int]bool{}
 	var settleTicker *time.Ticker
 	var settleTickCh <-chan time.Time
 	var settleDeadlineTimer *time.Timer
@@ -935,6 +1057,345 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			settleDeadlineTimer.Stop()
 		}
 	}()
+
+	findTurnCmd := func(itemID, procID string) int {
+		if itemID != "" {
+			for i := range turnCmds {
+				if turnCmds[i].ItemID == itemID {
+					return i
+				}
+			}
+		}
+		if procID != "" {
+			for i := range turnCmds {
+				if turnCmds[i].ProcessID == procID {
+					return i
+				}
+			}
+		}
+		return -1
+	}
+
+	addInterruptTarget := func(ref codexCmdRef) {
+		if ref.empty() {
+			return
+		}
+		for i := range pendingInterruptTargets {
+			if codexCmdRefsMatch(pendingInterruptTargets[i], ref) {
+				if pendingInterruptTargets[i].ItemID == "" && ref.ItemID != "" {
+					pendingInterruptTargets[i].ItemID = ref.ItemID
+				}
+				if pendingInterruptTargets[i].ProcessID == "" && ref.ProcessID != "" {
+					pendingInterruptTargets[i].ProcessID = ref.ProcessID
+				}
+				return
+			}
+		}
+		pendingInterruptTargets = append(pendingInterruptTargets, ref)
+	}
+
+	snapshotTurnInterruptTargets := func() {
+		for _, c := range turnCmds {
+			if !c.Completed {
+				addInterruptTarget(codexCmdRef{ItemID: c.ItemID, ProcessID: c.ProcessID})
+			}
+		}
+		if !lastActiveCmd.empty() {
+			addInterruptTarget(lastActiveCmd)
+		}
+		for i := range pendingInterruptTargets {
+			if pendingInterruptTargets[i].ProcessID == "" && pendingInterruptTargets[i].ItemID != "" {
+				if idx := findTurnCmd(pendingInterruptTargets[i].ItemID, ""); idx >= 0 && turnCmds[idx].ProcessID != "" {
+					pendingInterruptTargets[i].ProcessID = turnCmds[idx].ProcessID
+				}
+			}
+		}
+	}
+
+	recordTurnCommandItem := func(completed bool, itemID, procID string, hasExit bool) {
+		if itemID == "" && procID == "" {
+			return
+		}
+		idx := findTurnCmd(itemID, procID)
+		if !completed {
+			for i, c := range turnCmds {
+				if i != idx && c.Completed && !c.HasExitCode {
+					hasEarlierYieldedTurnBg = true
+					break
+				}
+			}
+			if idx >= 0 {
+				if itemID != "" {
+					turnCmds[idx].ItemID = itemID
+				}
+				if procID != "" {
+					turnCmds[idx].ProcessID = procID
+				}
+				turnCmds[idx].Completed = false
+				turnCmds[idx].HasExitCode = false
+				lastActiveCmd = codexCmdRef{ItemID: turnCmds[idx].ItemID, ProcessID: turnCmds[idx].ProcessID}
+			} else {
+				turnCmds = append(turnCmds, codexTurnCmd{ItemID: itemID, ProcessID: procID})
+				lastActiveCmd = codexCmdRef{ItemID: itemID, ProcessID: procID}
+			}
+			return
+		}
+		var resolved codexCmdRef
+		if idx >= 0 {
+			if itemID != "" {
+				turnCmds[idx].ItemID = itemID
+			}
+			if procID != "" {
+				turnCmds[idx].ProcessID = procID
+			}
+			turnCmds[idx].Completed = true
+			turnCmds[idx].HasExitCode = hasExit
+			resolved = codexCmdRef{ItemID: turnCmds[idx].ItemID, ProcessID: turnCmds[idx].ProcessID}
+		} else {
+			turnCmds = append(turnCmds, codexTurnCmd{ItemID: itemID, ProcessID: procID, Completed: true, HasExitCode: hasExit})
+			resolved = codexCmdRef{ItemID: itemID, ProcessID: procID}
+		}
+		if hasExit {
+			if !interruptingForMessage && codexCmdRefsMatch(lastActiveCmd, resolved) {
+				lastActiveCmd = codexCmdRef{}
+			}
+		} else if lastActiveCmd.empty() || codexCmdRefsMatch(lastActiveCmd, resolved) {
+			lastActiveCmd = resolved
+		}
+	}
+
+	recordTerminalInteraction := func(itemID, procID string) {
+		if itemID == "" && procID == "" {
+			return
+		}
+		idx := findTurnCmd(itemID, procID)
+		if idx >= 0 {
+			if turnCmds[idx].ItemID == "" && itemID != "" {
+				turnCmds[idx].ItemID = itemID
+			}
+			if procID != "" {
+				turnCmds[idx].ProcessID = procID
+			}
+			lastActiveCmd = codexCmdRef{ItemID: turnCmds[idx].ItemID, ProcessID: turnCmds[idx].ProcessID}
+		} else {
+			turnCmds = append(turnCmds, codexTurnCmd{ItemID: itemID, ProcessID: procID, Completed: true, HasExitCode: false})
+			lastActiveCmd = codexCmdRef{ItemID: itemID, ProcessID: procID}
+		}
+	}
+
+	snapshotPreTurnProcs := func() {
+		if dio.ChildPid <= 0 || dio.ObserveProcs == nil {
+			return
+		}
+		procs, ok := dio.ObserveProcs()
+		if !ok {
+			return
+		}
+		childrenOf := make(map[int][]int, len(procs))
+		byPid := make(map[int]SupervisedProc, len(procs))
+		for _, p := range procs {
+			if p.Pid <= 0 {
+				continue
+			}
+			byPid[p.Pid] = p
+			childrenOf[p.Ppid] = append(childrenOf[p.Ppid], p.Pid)
+		}
+		inService := make(map[int]bool)
+		markService := func(rootPid int) {
+			q := []int{rootPid}
+			for len(q) > 0 {
+				cur := q[0]
+				q = q[1:]
+				if inService[cur] {
+					continue
+				}
+				inService[cur] = true
+				q = append(q, childrenOf[cur]...)
+			}
+		}
+		for _, p := range procs {
+			if serviceRoots.has(p) {
+				markService(p.Pid)
+			}
+		}
+		nextProcs := make(codexProcSet)
+		nextPgrps := make(map[int]bool)
+		for _, p := range procs {
+			if p.Pid <= 0 || p.Pid == dio.ChildPid || inService[p.Pid] {
+				continue
+			}
+			if preTurnProcs.has(p) || (p.Pgrp > 0 && preTurnPgrps[p.Pgrp]) {
+				nextProcs.add(p)
+				if p.Pgrp > 0 && p.Pgrp != dio.ChildPid {
+					nextPgrps[p.Pgrp] = true
+				}
+			}
+		}
+		visited := make(map[int]bool)
+		q := slices.Clone(childrenOf[dio.ChildPid])
+		for len(q) > 0 {
+			cur := q[0]
+			q = q[1:]
+			if cur == dio.ChildPid || inService[cur] || visited[cur] {
+				continue
+			}
+			visited[cur] = true
+			if p, exists := byPid[cur]; exists {
+				nextProcs.add(p)
+				if p.Pgrp > 0 && p.Pgrp != dio.ChildPid {
+					nextPgrps[p.Pgrp] = true
+				}
+			}
+			q = append(q, childrenOf[cur]...)
+		}
+		for _, p := range procs {
+			if p.Pid <= 0 || p.Pid == dio.ChildPid || inService[p.Pid] {
+				continue
+			}
+			if p.Pgrp > 0 && nextPgrps[p.Pgrp] {
+				nextProcs.add(p)
+			}
+		}
+		preTurnProcs = nextProcs
+		preTurnPgrps = nextPgrps
+	}
+
+	observeLingeringTurnProcs := func(targetOSPids, preservedOSPids map[int]bool) ([]SupervisedProc, bool) {
+		if dio.ChildPid <= 0 || dio.ObserveProcs == nil {
+			return nil, false
+		}
+		procs, ok := dio.ObserveProcs()
+		if !ok {
+			return nil, false
+		}
+		byPid := make(map[int]SupervisedProc, len(procs))
+		childrenOf := make(map[int][]int, len(procs))
+		byPgrp := make(map[int][]SupervisedProc, len(procs))
+		for _, p := range procs {
+			if p.Pid <= 0 {
+				continue
+			}
+			byPid[p.Pid] = p
+			childrenOf[p.Ppid] = append(childrenOf[p.Ppid], p.Pid)
+			if p.Pgrp > 0 {
+				byPgrp[p.Pgrp] = append(byPgrp[p.Pgrp], p)
+			}
+		}
+
+		targetPgrps := make(map[int]bool, len(targetOSPids))
+		for tpid := range targetOSPids {
+			if tpid <= 0 {
+				continue
+			}
+			if tpid != dio.ChildPid {
+				targetPgrps[tpid] = true
+			}
+			if tp, exists := byPid[tpid]; exists && tp.Pgrp > 0 && tp.Pgrp != dio.ChildPid {
+				targetPgrps[tp.Pgrp] = true
+			}
+		}
+		isExplicitTarget := func(p SupervisedProc) bool {
+			return targetOSPids[p.Pid] || (p.Pgrp > 0 && (targetOSPids[p.Pgrp] || targetPgrps[p.Pgrp]))
+		}
+
+		excluded := make(map[int]bool, len(procs))
+		excluded[dio.ChildPid] = true
+		excludeSubtree := func(rootPid int, honorTargets bool) {
+			q := []int{rootPid}
+			for len(q) > 0 {
+				cur := q[0]
+				q = q[1:]
+				if excluded[cur] {
+					continue
+				}
+				if honorTargets {
+					if cp, exists := byPid[cur]; exists && isExplicitTarget(cp) {
+						continue
+					}
+				}
+				excluded[cur] = true
+				q = append(q, childrenOf[cur]...)
+			}
+		}
+
+		for _, p := range procs {
+			if serviceRoots.has(p) {
+				excludeSubtree(p.Pid, false)
+			}
+		}
+		for _, p := range procs {
+			if preTurnProcs.has(p) && !isExplicitTarget(p) {
+				excludeSubtree(p.Pid, true)
+			}
+		}
+		for pgrp := range preTurnPgrps {
+			if pgrp > 0 && pgrp != dio.ChildPid && !targetOSPids[pgrp] && !targetPgrps[pgrp] {
+				for _, m := range byPgrp[pgrp] {
+					if !isExplicitTarget(m) {
+						excludeSubtree(m.Pid, true)
+					}
+				}
+			}
+		}
+		for ppid := range preservedOSPids {
+			if ppid <= 0 || targetOSPids[ppid] {
+				continue
+			}
+			if ppid != dio.ChildPid && !targetPgrps[ppid] {
+				delete(observedTurnPgrps, ppid)
+			}
+			if p, exists := byPid[ppid]; exists {
+				if !isExplicitTarget(p) {
+					excludeSubtree(p.Pid, true)
+				}
+				if p.Pgrp > 0 && p.Pgrp != dio.ChildPid && !targetOSPids[p.Pgrp] && !targetPgrps[p.Pgrp] {
+					delete(observedTurnPgrps, p.Pgrp)
+					for _, m := range byPgrp[p.Pgrp] {
+						if !isExplicitTarget(m) {
+							excludeSubtree(m.Pid, true)
+						}
+					}
+				}
+			} else if ppid != dio.ChildPid && !targetPgrps[ppid] {
+				for _, m := range byPgrp[ppid] {
+					if !isExplicitTarget(m) {
+						excludeSubtree(m.Pid, true)
+					}
+				}
+			}
+		}
+
+		descendants := make(map[int]bool)
+		q := slices.Clone(childrenOf[dio.ChildPid])
+		for len(q) > 0 {
+			cur := q[0]
+			q = q[1:]
+			if excluded[cur] || descendants[cur] {
+				continue
+			}
+			descendants[cur] = true
+			if p, exists := byPid[cur]; exists && p.Pgrp > 0 && p.Pgrp != dio.ChildPid {
+				observedTurnPgrps[p.Pgrp] = true
+			}
+			q = append(q, childrenOf[cur]...)
+		}
+
+		var lingering []SupervisedProc
+		seen := make(map[int]bool)
+		for _, p := range procs {
+			if p.Pid <= 0 || excluded[p.Pid] || seen[p.Pid] {
+				continue
+			}
+			if isExplicitTarget(p) ||
+				(p.Pgrp == dio.ChildPid && p.Pid != dio.ChildPid) ||
+				descendants[p.Pid] ||
+				(p.Pgrp > 0 && observedTurnPgrps[p.Pgrp]) {
+				seen[p.Pid] = true
+				lingering = append(lingering, p)
+			}
+		}
+		return lingering, true
+	}
 
 	emitCleanTurnCompleted := func() error {
 		var usagePtr *codexRolloutTokenUsage
@@ -964,10 +1425,23 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	}
 
 	maybeTriggerEarlySettle := func() {
-		if !cfg.EarlySettle || dio.SettledPath == "" || intentionalSettle || turnCompleted || !turnActive || threadID == "" || turnID == "" {
+		if !cfg.EarlySettle || dio.SettledPath == "" || intentionalSettle || threadID == "" {
 			return
 		}
 		if _, err := os.Stat(dio.SettledPath); err != nil {
+			return
+		}
+		if turnPausedUndrained {
+			intentionalSettle = true
+			turnPausedUndrained = false
+			turnCompleted = true
+			if settleTicker != nil {
+				settleTicker.Stop()
+				settleTickCh = nil
+			}
+			return
+		}
+		if turnCompleted || !turnActive || turnID == "" {
 			return
 		}
 		intentionalSettle = true
@@ -1081,6 +1555,21 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			if json.Unmarshal(params, &p) != nil || !acceptTurnNotification(p.ThreadID, p.TurnID) {
 				return nil
 			}
+			var rawCmd struct {
+				ID        string `json:"id"`
+				Type      string `json:"type"`
+				ProcessID string `json:"processId"`
+				ExitCode  *int   `json:"exitCode"`
+				ExitCode2 *int   `json:"exit_code"`
+			}
+			if json.Unmarshal(p.Item, &rawCmd) == nil && (rawCmd.Type == "commandExecution" || rawCmd.Type == "command_execution") {
+				recordTurnCommandItem(
+					method == "item/completed",
+					strings.TrimSpace(rawCmd.ID),
+					strings.TrimSpace(rawCmd.ProcessID),
+					rawCmd.ExitCode != nil || rawCmd.ExitCode2 != nil,
+				)
+			}
 			norm, keep := normalizeCodexThreadItem(p.Item, cfg.TraceDir, logf)
 			if !keep {
 				return nil
@@ -1101,6 +1590,17 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			if method == "item/completed" {
 				maybeTriggerEarlySettle()
 			}
+		case "item/commandExecution/terminalInteraction":
+			var p struct {
+				ThreadID  string `json:"threadId"`
+				TurnID    string `json:"turnId"`
+				ItemID    string `json:"itemId"`
+				ProcessID string `json:"processId"`
+			}
+			if json.Unmarshal(params, &p) != nil || !acceptTurnNotification(p.ThreadID, p.TurnID) {
+				return nil
+			}
+			recordTerminalInteraction(strings.TrimSpace(p.ItemID), strings.TrimSpace(p.ProcessID))
 		case "thread/tokenUsage/updated":
 			var p struct {
 				ThreadID   string `json:"threadId"`
@@ -1186,10 +1686,11 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			}
 			turnCompleted = true
 			turnActive = false
-			if p.Turn.Status == "completed" || ((intentionalSettle || interruptingForMessage) && (p.Turn.Status == "interrupted" || p.Turn.Status == "cancelled")) {
+			if p.Turn.Status == "completed" || ((intentionalSettle || interruptingForMessage || turnPausedUndrained) && (p.Turn.Status == "interrupted" || p.Turn.Status == "cancelled")) {
 				turnCompletedErr = nil
 				return nil
 			}
+			turnPausedUndrained = false
 			terminalEmitted = true
 			var msg, code string
 			if p.Turn.Error != nil {
@@ -1215,6 +1716,8 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	}
 
 	pendingResponses := map[int64]codexRPCIncoming{}
+	var awaitingRPCID int64
+	var pendingTurnStartID int64
 
 	processFrame := func(line []byte) error {
 		trimmed := bytes.TrimSpace(line)
@@ -1230,7 +1733,40 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			rejectServerRequest(msg.ID, msg.Method)
 		case hasRPCID(msg.ID):
 			if id, ok := parseRPCIntID(msg.ID); ok {
-				pendingResponses[id] = msg
+				if pendingTurnStartID != 0 && id == pendingTurnStartID {
+					pendingTurnStartID = 0
+					if msg.Error != nil {
+						errText := fmt.Sprintf("codex app-server turn/start error (%d): %s", msg.Error.Code, msg.Error.Message)
+						turnPausedUndrained = false
+						terminalEmitted = true
+						emitErrorEvent(errText, "")
+						turnCompleted = true
+						turnActive = false
+						turnCompletedErr = errors.New(errText)
+						return nil
+					}
+					var startedTurn struct {
+						Turn struct {
+							ID string `json:"id"`
+						} `json:"turn"`
+					}
+					if json.Unmarshal(msg.Result, &startedTurn) == nil && strings.TrimSpace(startedTurn.Turn.ID) != "" && turnID == "" {
+						turnID = strings.TrimSpace(startedTurn.Turn.ID)
+					}
+					if !turnCompleted {
+						turnActive = true
+					}
+					if !turnStartedEmitted {
+						turnStartedEmitted = true
+						return emitEvent(struct {
+							Type string `json:"type"`
+						}{Type: "turn.started"})
+					}
+					return nil
+				}
+				if awaitingRPCID != 0 && id == awaitingRPCID {
+					pendingResponses[id] = msg
+				}
 			}
 		case msg.Method != "":
 			return handleNotification(msg.Method, msg.Params)
@@ -1248,14 +1784,19 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 		closeStdin()
 	}
 
-	callRPC := func(method string, params any, deadline time.Time, respectCtx bool) (codexRPCIncoming, error) {
-		id, err := sendRequest(method, params)
+	callRPCWithWrite := func(method string, params any, deadline time.Time, respectCtx bool) (id int64, wrote bool, resp codexRPCIncoming, err error) {
+		awaitingRPCID = nextID
+		defer func() {
+			delete(pendingResponses, awaitingRPCID)
+			awaitingRPCID = 0
+		}()
+		id, err = sendRequest(method, params)
 		if err != nil {
-			return codexRPCIncoming{}, fmt.Errorf("write %s request: %w", method, err)
+			return 0, false, codexRPCIncoming{}, fmt.Errorf("write %s request: %w", method, err)
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			return codexRPCIncoming{}, fmt.Errorf("%s timed out", method)
+			return id, true, codexRPCIncoming{}, fmt.Errorf("%s timed out", method)
 		}
 		timer := time.NewTimer(rem)
 		defer timer.Stop()
@@ -1265,28 +1806,33 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			doneCh = ctx.Done()
 		}
 		for {
-			if resp, ok := pendingResponses[id]; ok {
+			if r, ok := pendingResponses[id]; ok {
 				delete(pendingResponses, id)
-				return resp, nil
+				return id, true, r, nil
 			}
 			select {
 			case <-doneCh:
 				sendInterruptOnCancel()
-				return codexRPCIncoming{}, ctx.Err()
+				return id, true, codexRPCIncoming{}, ctx.Err()
 			case <-timer.C:
-				return codexRPCIncoming{}, fmt.Errorf("%s timed out", method)
+				return id, true, codexRPCIncoming{}, fmt.Errorf("%s timed out", method)
 			case item, ok := <-readCh:
 				if !ok {
-					return codexRPCIncoming{}, fmt.Errorf("%w while awaiting %s", errCodexChildEnded, method)
+					return id, true, codexRPCIncoming{}, fmt.Errorf("%w while awaiting %s", errCodexChildEnded, method)
 				}
 				if item.err != nil {
-					return codexRPCIncoming{}, item.err
+					return id, true, codexRPCIncoming{}, item.err
 				}
 				if err := processFrame(item.line); err != nil {
-					return codexRPCIncoming{}, err
+					return id, true, codexRPCIncoming{}, err
 				}
 			}
 		}
+	}
+
+	callRPC := func(method string, params any, deadline time.Time, respectCtx bool) (codexRPCIncoming, error) {
+		_, _, resp, err := callRPCWithWrite(method, params, deadline, respectCtx)
+		return resp, err
 	}
 
 	bestEffortUnsubscribe := func(timeout time.Duration) {
@@ -1340,12 +1886,13 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	type initCaps struct {
 		ExperimentalAPI bool `json:"experimentalApi"`
 	}
+	experimentalAPI := true
 	initResp, err := callRPC("initialize", struct {
 		ClientInfo   initClientInfo `json:"clientInfo"`
 		Capabilities initCaps       `json:"capabilities"`
 	}{
 		ClientInfo:   initClientInfo{Name: "super-workflow", Version: "1.0.0"},
-		Capabilities: initCaps{ExperimentalAPI: false},
+		Capabilities: initCaps{ExperimentalAPI: true},
 	}, time.Now().Add(codexRPCInitTimeout), true)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
@@ -1354,9 +1901,25 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 		return err
 	}
 	if initResp.Error != nil {
-		msg := fmt.Sprintf("codex app-server initialize error (%d): %s", initResp.Error.Code, initResp.Error.Message)
-		emitErrorEvent(msg, "")
-		return errors.New(msg)
+		retryResp, retryErr := callRPC("initialize", struct {
+			ClientInfo   initClientInfo `json:"clientInfo"`
+			Capabilities initCaps       `json:"capabilities"`
+		}{
+			ClientInfo:   initClientInfo{Name: "super-workflow", Version: "1.0.0"},
+			Capabilities: initCaps{ExperimentalAPI: false},
+		}, time.Now().Add(codexRPCInitTimeout), true)
+		if retryErr != nil {
+			if !errors.Is(retryErr, context.Canceled) && !errors.Is(retryErr, context.DeadlineExceeded) {
+				emitErrorEvent("codex app-server initialize failed: "+retryErr.Error(), "")
+			}
+			return retryErr
+		}
+		if retryResp.Error != nil {
+			msg := fmt.Sprintf("codex app-server initialize error (%d): %s", retryResp.Error.Code, retryResp.Error.Message)
+			emitErrorEvent(msg, "")
+			return errors.New(msg)
+		}
+		experimentalAPI = false
 	}
 	if err := sendNotification("initialized", nil); err != nil {
 		emitErrorEvent("codex app-server initialized notification failed: "+err.Error(), "")
@@ -1610,12 +2173,66 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 		}
 	}
 
+	// Snapshot long-lived stdio MCP server trees (including grandchildren or
+	// already-reparented group members) spawned before Turn 1 so command draining
+	// preserves them even if an intermediate launcher wrapper exits.
+	if dio.ChildPid > 0 && dio.ObserveProcs != nil {
+		if procs, ok := dio.ObserveProcs(); ok {
+			byPid := make(map[int]SupervisedProc, len(procs))
+			childrenOf := make(map[int][]int, len(procs))
+			for _, p := range procs {
+				if p.Pid <= 0 {
+					continue
+				}
+				byPid[p.Pid] = p
+				childrenOf[p.Ppid] = append(childrenOf[p.Ppid], p.Pid)
+				if p.Pid != dio.ChildPid && p.Pgrp == dio.ChildPid {
+					serviceRoots.add(p)
+				}
+			}
+			visited := make(map[int]bool)
+			q := slices.Clone(childrenOf[dio.ChildPid])
+			for len(q) > 0 {
+				cur := q[0]
+				q = q[1:]
+				if cur == dio.ChildPid || visited[cur] {
+					continue
+				}
+				visited[cur] = true
+				if p, exists := byPid[cur]; exists {
+					serviceRoots.add(p)
+				}
+				q = append(q, childrenOf[cur]...)
+			}
+		}
+	}
+
 	// 4. Start model turn (turn/start).
 	type turnUserInput struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	}
-	startTurn := func(text string) error {
+	type turnStartParams struct {
+		ThreadID       string              `json:"threadId"`
+		Input          []turnUserInput     `json:"input"`
+		Cwd            string              `json:"cwd,omitempty"`
+		ApprovalPolicy string              `json:"approvalPolicy"`
+		SandboxPolicy  *codexSandboxPolicy `json:"sandboxPolicy,omitempty"`
+		Model          string              `json:"model,omitempty"`
+		Effort         string              `json:"effort,omitempty"`
+	}
+	prepareTurnStart := func(text string) turnStartParams {
+		snapshotPreTurnProcs()
+		turnCmds = nil
+		lastActiveCmd = codexCmdRef{}
+		hasEarlierYieldedTurnBg = false
+		pendingInterruptTargets = nil
+		clear(pendingTargetOSPids)
+		clear(terminatedProcIDs)
+		clear(observedTurnPgrps)
+		turnPausedUndrained = false
+		pendingTurnStartID = 0
+
 		turnID = ""
 		turnStartSent = true
 		turnActive = false
@@ -1624,15 +2241,7 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 		turnCompletedErr = nil
 		lastFatalErrMsg = ""
 		lastFatalErrCode = ""
-		turnResp, err := callRPC("turn/start", struct {
-			ThreadID       string              `json:"threadId"`
-			Input          []turnUserInput     `json:"input"`
-			Cwd            string              `json:"cwd,omitempty"`
-			ApprovalPolicy string              `json:"approvalPolicy"`
-			SandboxPolicy  *codexSandboxPolicy `json:"sandboxPolicy,omitempty"`
-			Model          string              `json:"model,omitempty"`
-			Effort         string              `json:"effort,omitempty"`
-		}{
+		return turnStartParams{
 			ThreadID:       threadID,
 			Input:          []turnUserInput{{Type: "text", Text: text}},
 			Cwd:            cfg.Cwd,
@@ -1640,25 +2249,15 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			SandboxPolicy:  cfg.SandboxPolicy,
 			Model:          cfg.Model,
 			Effort:         cfg.Effort,
-		}, time.Now().Add(codexRPCThreadTimeout), true)
-		if err != nil {
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				emitErrorEvent("codex app-server turn/start failed: "+err.Error(), "")
-			}
-			return err
 		}
-		if turnResp.Error != nil {
-			msg := fmt.Sprintf("codex app-server turn/start error (%d): %s", turnResp.Error.Code, turnResp.Error.Message)
-			emitErrorEvent(msg, "")
-			bestEffortUnsubscribe(codexRPCUnsubTimeout)
-			return errors.New(msg)
-		}
+	}
+	completeTurnStart := func(raw json.RawMessage) error {
 		var startedTurn struct {
 			Turn struct {
 				ID string `json:"id"`
 			} `json:"turn"`
 		}
-		if json.Unmarshal(turnResp.Result, &startedTurn) == nil && strings.TrimSpace(startedTurn.Turn.ID) != "" {
+		if json.Unmarshal(raw, &startedTurn) == nil && strings.TrimSpace(startedTurn.Turn.ID) != "" {
 			turnID = strings.TrimSpace(startedTurn.Turn.ID)
 		}
 		if !turnCompleted {
@@ -1672,6 +2271,66 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 				return err
 			}
 		}
+		return nil
+	}
+	startTurn := func(text string) error {
+		params := prepareTurnStart(text)
+		turnResp, err := callRPC("turn/start", params, time.Now().Add(codexRPCThreadTimeout), true)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				emitErrorEvent("codex app-server turn/start failed: "+err.Error(), "")
+			}
+			return err
+		}
+		if turnResp.Error != nil {
+			msg := fmt.Sprintf("codex app-server turn/start error (%d): %s", turnResp.Error.Code, turnResp.Error.Message)
+			emitErrorEvent(msg, "")
+			bestEffortUnsubscribe(codexRPCUnsubTimeout)
+			return errors.New(msg)
+		}
+		return completeTurnStart(turnResp.Result)
+	}
+	startFollowUpTurn := func(del DriveMessageDelivery, delivery string) error {
+		params := prepareTurnStart(del.Message.Text)
+		id, wrote, turnResp, err := callRPCWithWrite("turn/start", params, time.Now().Add(codexLiveTurnTimeout()), true)
+		if err != nil {
+			code := codexLiveMessageErrCode(err, ctx)
+			if !wrote {
+				if code != "ended" && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					emitErrorEvent("codex app-server turn/start failed: "+err.Error(), "")
+				}
+				del.Respond(DriveMessageAck{OK: false, Code: code, Undelivered: true, Error: err.Error()})
+				return err
+			}
+			if code == "ended" {
+				del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: false, Error: err.Error()})
+				return err
+			}
+			// turn/start was already written to ChildStdin, and the child is still
+			// running without an RPC reply yet: keep the session open for a late
+			// response and report an ambiguous/unknown delivery outcome so callers
+			// never replay the follow-up as if nothing was sent.
+			pendingTurnStartID = id
+			del.Respond(DriveMessageAck{
+				OK:          false,
+				Code:        "unknown",
+				Undelivered: false,
+				Error:       "ambiguous turn/start outcome after sending follow-up: " + err.Error(),
+			})
+			return nil
+		}
+		if turnResp.Error != nil {
+			msg := fmt.Sprintf("codex app-server turn/start error (%d): %s", turnResp.Error.Code, turnResp.Error.Message)
+			emitErrorEvent(msg, "")
+			bestEffortUnsubscribe(codexRPCUnsubTimeout)
+			del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: msg})
+			return errors.New(msg)
+		}
+		if err := completeTurnStart(turnResp.Result); err != nil {
+			del.Respond(DriveMessageAck{OK: false, Code: "unknown", Undelivered: false, Error: err.Error()})
+			return err
+		}
+		del.Respond(DriveMessageAck{OK: true, Delivery: delivery})
 		return nil
 	}
 	if err := startTurn(string(briefBytes)); err != nil {
@@ -1706,13 +2365,180 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 		return nil
 	}
 
-	handleLiveMessage := func(del DriveMessageDelivery) error {
-		if isSettled() {
-			maybeTriggerEarlySettle()
-			del.Respond(DriveMessageAck{OK: false, Code: "ended", Error: "worker already settled"})
+	listBackgroundTerminals := func(deadline time.Time) ([]codexRPCBackgroundTerminal, *codexRPCErrBody, error) {
+		var all []codexRPCBackgroundTerminal
+		cursor := ""
+		for range codexMCPMaxPages {
+			resp, err := callRPC("thread/backgroundTerminals/list", struct {
+				ThreadID string `json:"threadId"`
+				Cursor   string `json:"cursor,omitempty"`
+			}{
+				ThreadID: threadID,
+				Cursor:   cursor,
+			}, deadline, true)
+			if err != nil {
+				return nil, nil, err
+			}
+			if resp.Error != nil {
+				return nil, resp.Error, nil
+			}
+			var body struct {
+				Data       []codexRPCBackgroundTerminal `json:"data"`
+				NextCursor string                       `json:"nextCursor"`
+			}
+			if err := json.Unmarshal(resp.Result, &body); err != nil {
+				return nil, nil, fmt.Errorf("decode thread/backgroundTerminals/list: %w", err)
+			}
+			all = append(all, body.Data...)
+			if strings.TrimSpace(body.NextCursor) == "" {
+				break
+			}
+			cursor = strings.TrimSpace(body.NextCursor)
+		}
+		return all, nil, nil
+	}
+
+	waitDrainPoll := func(deadline time.Time, poll time.Duration) error {
+		rem := time.Until(deadline)
+		if rem <= 0 {
 			return nil
 		}
-		if del.Message.Interrupt {
+		timer := time.NewTimer(min(poll, rem))
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				sendInterruptOnCancel()
+				return ctx.Err()
+			case <-timer.C:
+				return nil
+			case item, ok := <-readCh:
+				if !ok {
+					return fmt.Errorf("%w while draining interrupted command", errCodexChildEnded)
+				}
+				if item.err != nil {
+					return item.err
+				}
+				if err := processFrame(item.line); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	matchesPendingTarget := func(bt codexRPCBackgroundTerminal, lingeringPids map[int]bool) bool {
+		ref := codexCmdRef{
+			ItemID:    strings.TrimSpace(bt.ItemID),
+			ProcessID: strings.TrimSpace(bt.ProcessID),
+		}
+		for _, t := range pendingInterruptTargets {
+			if codexCmdRefsMatch(t, ref) {
+				return true
+			}
+		}
+		if len(pendingInterruptTargets) == 0 && len(lingeringPids) > 0 && bt.OSPid != nil && lingeringPids[*bt.OSPid] {
+			// Do not match a known completed/yielded command from turnCmds that was
+			// superseded by a later completed command before --interrupt arrived.
+			if idx := findTurnCmd(ref.ItemID, ref.ProcessID); idx >= 0 && turnCmds[idx].Completed {
+				return false
+			}
+			return true
+		}
+		return false
+	}
+
+	drainBufferedReadCh := func() error {
+		for {
+			select {
+			case item, ok := <-readCh:
+				if !ok {
+					return errCodexChildEnded
+				}
+				if item.err != nil {
+					return item.err
+				}
+				if err := processFrame(item.line); err != nil {
+					return err
+				}
+			default:
+				return nil
+			}
+		}
+	}
+
+	handleLiveMessage := func(del DriveMessageDelivery) error {
+		if err := drainBufferedReadCh(); err != nil {
+			if intentionalSettle {
+				del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: "worker already settled"})
+				return nil
+			}
+			del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(err, ctx), Undelivered: true, Error: err.Error()})
+			return err
+		}
+		if isSettled() {
+			maybeTriggerEarlySettle()
+			del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: "worker already settled"})
+			return nil
+		}
+		if pendingTurnStartID != 0 && !turnCompleted && turnID == "" {
+			waitDur := codexLiveTurnTimeout()
+			if del.Message.Interrupt || turnPausedUndrained {
+				waitDur, _ = codexInterruptDrainTiming()
+			}
+			waitTimer := time.NewTimer(waitDur)
+			for pendingTurnStartID != 0 && !turnCompleted && turnID == "" {
+				select {
+				case <-ctx.Done():
+					waitTimer.Stop()
+					sendInterruptOnCancel()
+					del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: ctx.Err().Error()})
+					return ctx.Err()
+				case <-waitTimer.C:
+					del.Respond(DriveMessageAck{
+						OK:          false,
+						Code:        "pending_turn",
+						Undelivered: true,
+						Error:       "prior turn/start is still awaiting response from codex app-server",
+					})
+					return nil
+				case item, ok := <-readCh:
+					if !ok {
+						waitTimer.Stop()
+						if intentionalSettle {
+							del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: "worker already settled"})
+							return nil
+						}
+						del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: errCodexChildEnded.Error()})
+						return errCodexChildEnded
+					}
+					if item.err != nil {
+						waitTimer.Stop()
+						del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(item.err, ctx), Undelivered: true, Error: item.err.Error()})
+						return item.err
+					}
+					if err := processFrame(item.line); err != nil {
+						waitTimer.Stop()
+						del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(err, ctx), Undelivered: true, Error: err.Error()})
+						return err
+					}
+				}
+			}
+			waitTimer.Stop()
+			if isSettled() {
+				maybeTriggerEarlySettle()
+				del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: "worker already settled"})
+				return nil
+			}
+		}
+		if del.Message.Interrupt || turnPausedUndrained {
+			interruptTimeout, drainPoll := codexInterruptDrainTiming()
+			deadline := time.Now().Add(interruptTimeout)
+
+			snapshotTurnInterruptTargets()
+			if dio.ChildPid > 0 && dio.ObserveProcs != nil {
+				_, _ = observeLingeringTurnProcs(pendingTargetOSPids, nil)
+			}
+
 			if !turnCompleted && turnID != "" {
 				interruptingForMessage = true
 				intID, err := sendRequest("turn/interrupt", struct {
@@ -1721,46 +2547,334 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 				}{ThreadID: threadID, TurnID: turnID})
 				if err != nil {
 					interruptingForMessage = false
-					del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(err, ctx), Error: err.Error()})
+					del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(err, ctx), Undelivered: true, Error: err.Error()})
 					return err
 				}
-				drainErr := drainUntilTurnCompleted(codexMessageInterruptTimeout)
+				drainErr := drainUntilTurnCompleted(time.Until(deadline))
 				delete(pendingResponses, intID)
 				interruptingForMessage = false
+				snapshotTurnInterruptTargets()
 				if drainErr != nil {
 					code := codexLiveMessageErrCode(drainErr, ctx)
 					if !turnCompleted {
 						code = "ended"
 					}
-					del.Respond(DriveMessageAck{OK: false, Code: code, Error: drainErr.Error()})
+					del.Respond(DriveMessageAck{OK: false, Code: code, Undelivered: true, Error: drainErr.Error()})
 					return drainErr
 				}
 				if !turnCompleted {
-					del.Respond(DriveMessageAck{OK: false, Code: "timeout", Error: "timed out awaiting turn/completed after turn/interrupt"})
+					turnPausedUndrained = true
+					del.Respond(DriveMessageAck{OK: false, Code: "timeout", Undelivered: true, Error: "timed out awaiting turn/completed after turn/interrupt"})
 					return nil
 				}
+			} else {
+				snapshotTurnInterruptTargets()
 			}
 			if isSettled() {
 				maybeTriggerEarlySettle()
-				del.Respond(DriveMessageAck{OK: false, Code: "ended", Error: "worker already settled"})
+				del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: "worker already settled"})
 				return nil
 			}
 			if turnCompletedErr != nil {
-				del.Respond(DriveMessageAck{OK: false, Code: "ended", Error: turnCompletedErr.Error()})
+				turnPausedUndrained = false
+				del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: turnCompletedErr.Error()})
 				return nil
 			}
-			if err := startTurn(del.Message.Text); err != nil {
-				del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(err, ctx), Error: err.Error()})
-				return err
+
+			delivery := "interrupted_and_sent"
+			if !del.Message.Interrupt {
+				delivery = "started_turn"
 			}
-			del.Respond(DriveMessageAck{OK: true, Delivery: "interrupted_and_sent"})
-			return nil
+
+			var lingeringNow []SupervisedProc
+			osOK := false
+			if dio.ChildPid > 0 && dio.ObserveProcs != nil {
+				lingeringNow, osOK = observeLingeringTurnProcs(pendingTargetOSPids, nil)
+			}
+
+			needDrain := len(pendingInterruptTargets) > 0 ||
+				len(pendingTargetOSPids) > 0 ||
+				(dio.ChildPid > 0 && dio.ObserveProcs != nil && (!osOK || len(lingeringNow) > 0))
+			if !needDrain {
+				return startFollowUpTurn(del, delivery)
+			}
+
+			if !experimentalAPI {
+				turnPausedUndrained = true
+				del.Respond(DriveMessageAck{
+					OK:          false,
+					Code:        "unsupported",
+					Undelivered: true,
+					Error:       "codex app-server does not support experimentalApi terminal lifecycle methods required to stop interrupted commands",
+				})
+				return nil
+			}
+
+			preservedOSPids := map[int]bool{}
+			lingeringPidSet := make(map[int]bool, len(lingeringNow))
+			for _, lp := range lingeringNow {
+				if lp.Pid > 0 {
+					lingeringPidSet[lp.Pid] = true
+				}
+			}
+
+			listed, listRPCErr, listErr := listBackgroundTerminals(deadline)
+			if listErr != nil {
+				code := codexLiveMessageErrCode(listErr, ctx)
+				if code == "ended" {
+					del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: listErr.Error()})
+					return listErr
+				}
+				if !time.Now().Before(deadline) {
+					code = "timeout"
+				}
+				turnPausedUndrained = true
+				del.Respond(DriveMessageAck{OK: false, Code: code, Undelivered: true, Error: listErr.Error()})
+				return nil
+			}
+			if listRPCErr != nil {
+				if !isUnsupportedExperimentalCode(listRPCErr.Code) {
+					turnPausedUndrained = true
+					del.Respond(DriveMessageAck{
+						OK:          false,
+						Code:        "rpc_error",
+						Undelivered: true,
+						Error:       fmt.Sprintf("codex app-server thread/backgroundTerminals/list error (%d): %s", listRPCErr.Code, listRPCErr.Message),
+					})
+					return nil
+				}
+				// Fallback for Codex 0.115.0–0.145.0 (clean without list/terminate).
+				if hasEarlierYieldedTurnBg || len(preTurnProcs) > 0 || len(preTurnPgrps) > 0 {
+					turnPausedUndrained = true
+					del.Respond(DriveMessageAck{
+						OK:          false,
+						Code:        "unsupported",
+						Undelivered: true,
+						Error:       "codex app-server lacks selective thread/backgroundTerminals/terminate while earlier background terminals must be preserved",
+					})
+					return nil
+				}
+				if dio.ObserveProcs == nil || dio.ChildPid <= 0 {
+					turnPausedUndrained = true
+					del.Respond(DriveMessageAck{
+						OK:          false,
+						Code:        "unsupported",
+						Undelivered: true,
+						Error:       "codex app-server lacks thread/backgroundTerminals/list and OS process observation is unavailable to verify clean drain",
+					})
+					return nil
+				}
+				cleanResp, cleanErr := callRPC("thread/backgroundTerminals/clean", struct {
+					ThreadID string `json:"threadId"`
+				}{ThreadID: threadID}, deadline, true)
+				if cleanErr != nil {
+					code := codexLiveMessageErrCode(cleanErr, ctx)
+					if code == "ended" {
+						del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: cleanErr.Error()})
+						return cleanErr
+					}
+					if !time.Now().Before(deadline) {
+						code = "timeout"
+					}
+					turnPausedUndrained = true
+					del.Respond(DriveMessageAck{OK: false, Code: code, Undelivered: true, Error: cleanErr.Error()})
+					return nil
+				}
+				if cleanResp.Error != nil {
+					code := "rpc_error"
+					if isUnsupportedExperimentalCode(cleanResp.Error.Code) {
+						code = "unsupported"
+					}
+					turnPausedUndrained = true
+					del.Respond(DriveMessageAck{
+						OK:          false,
+						Code:        code,
+						Undelivered: true,
+						Error:       fmt.Sprintf("codex app-server thread/backgroundTerminals/clean error (%d): %s", cleanResp.Error.Code, cleanResp.Error.Message),
+					})
+					return nil
+				}
+			} else {
+				var matched []codexRPCBackgroundTerminal
+				var procIDsToTerminate []string
+				seenTerminateID := map[string]bool{}
+				addTerminateID := func(pid string) {
+					pid = strings.TrimSpace(pid)
+					if pid != "" && !seenTerminateID[pid] {
+						seenTerminateID[pid] = true
+						procIDsToTerminate = append(procIDsToTerminate, pid)
+					}
+				}
+				for _, bt := range listed {
+					if matchesPendingTarget(bt, lingeringPidSet) {
+						matched = append(matched, bt)
+						if bt.OSPid != nil && *bt.OSPid > 0 {
+							pendingTargetOSPids[*bt.OSPid] = true
+						}
+						addTerminateID(bt.ProcessID)
+					} else if bt.OSPid != nil && *bt.OSPid > 0 {
+						preservedOSPids[*bt.OSPid] = true
+					}
+				}
+				for _, t := range pendingInterruptTargets {
+					if pid := strings.TrimSpace(t.ProcessID); pid != "" && !terminatedProcIDs[pid] {
+						addTerminateID(pid)
+					}
+				}
+
+				for _, procID := range procIDsToTerminate {
+					termResp, termErr := callRPC("thread/backgroundTerminals/terminate", struct {
+						ThreadID  string `json:"threadId"`
+						ProcessID string `json:"processId"`
+					}{
+						ThreadID:  threadID,
+						ProcessID: procID,
+					}, deadline, true)
+					if termErr != nil {
+						code := codexLiveMessageErrCode(termErr, ctx)
+						if code == "ended" {
+							del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: termErr.Error()})
+							return termErr
+						}
+						if !time.Now().Before(deadline) {
+							code = "timeout"
+						}
+						turnPausedUndrained = true
+						del.Respond(DriveMessageAck{OK: false, Code: code, Undelivered: true, Error: termErr.Error()})
+						return nil
+					}
+					if termResp.Error != nil {
+						code := "rpc_error"
+						if isUnsupportedExperimentalCode(termResp.Error.Code) {
+							code = "unsupported"
+						}
+						turnPausedUndrained = true
+						del.Respond(DriveMessageAck{
+							OK:          false,
+							Code:        code,
+							Undelivered: true,
+							Error:       fmt.Sprintf("codex app-server thread/backgroundTerminals/terminate error (%d): %s", termResp.Error.Code, termResp.Error.Message),
+						})
+						return nil
+					}
+					terminatedProcIDs[procID] = true
+				}
+
+				if len(matched) > 0 {
+					for {
+						if !time.Now().Before(deadline) {
+							turnPausedUndrained = true
+							del.Respond(DriveMessageAck{
+								OK:          false,
+								Code:        "undrained",
+								Undelivered: true,
+								Error:       "interrupted command terminal remained active in thread/backgroundTerminals/list",
+							})
+							return nil
+						}
+						verifyListed, verifyRPCErr, verifyErr := listBackgroundTerminals(deadline)
+						if verifyErr != nil {
+							code := codexLiveMessageErrCode(verifyErr, ctx)
+							if code == "ended" {
+								del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: verifyErr.Error()})
+								return verifyErr
+							}
+							turnPausedUndrained = true
+							if !time.Now().Before(deadline) {
+								del.Respond(DriveMessageAck{
+									OK:          false,
+									Code:        "undrained",
+									Undelivered: true,
+									Error:       "interrupted command terminal remained active in thread/backgroundTerminals/list",
+								})
+								return nil
+							}
+							del.Respond(DriveMessageAck{OK: false, Code: code, Undelivered: true, Error: verifyErr.Error()})
+							return nil
+						}
+						if verifyRPCErr != nil {
+							code := "rpc_error"
+							if isUnsupportedExperimentalCode(verifyRPCErr.Code) {
+								code = "unsupported"
+							}
+							turnPausedUndrained = true
+							del.Respond(DriveMessageAck{
+								OK:          false,
+								Code:        code,
+								Undelivered: true,
+								Error:       fmt.Sprintf("codex app-server thread/backgroundTerminals/list error (%d): %s", verifyRPCErr.Code, verifyRPCErr.Message),
+							})
+							return nil
+						}
+						stillListed := false
+						for _, bt := range verifyListed {
+							if matchesPendingTarget(bt, lingeringPidSet) || seenTerminateID[strings.TrimSpace(bt.ProcessID)] {
+								stillListed = true
+							} else if bt.OSPid != nil && *bt.OSPid > 0 {
+								preservedOSPids[*bt.OSPid] = true
+							}
+						}
+						if !stillListed {
+							break
+						}
+						if !time.Now().Before(deadline) {
+							turnPausedUndrained = true
+							del.Respond(DriveMessageAck{
+								OK:          false,
+								Code:        "undrained",
+								Undelivered: true,
+								Error:       "interrupted command terminal remained active in thread/backgroundTerminals/list",
+							})
+							return nil
+						}
+						if err := waitDrainPoll(deadline, drainPoll); err != nil {
+							del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(err, ctx), Undelivered: true, Error: err.Error()})
+							return err
+						}
+					}
+				}
+			}
+
+			if dio.ChildPid > 0 && dio.ObserveProcs != nil {
+				for {
+					rem, ok := observeLingeringTurnProcs(pendingTargetOSPids, preservedOSPids)
+					if ok && len(rem) == 0 {
+						break
+					}
+					if !time.Now().Before(deadline) {
+						turnPausedUndrained = true
+						msg := "interrupted worker command process remained running after cancellation"
+						if !ok {
+							msg = "could not observe worker process tree to confirm interrupted command exit"
+						}
+						del.Respond(DriveMessageAck{OK: false, Code: "undrained", Undelivered: true, Error: msg})
+						return nil
+					}
+					if err := waitDrainPoll(deadline, drainPoll); err != nil {
+						del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(err, ctx), Undelivered: true, Error: err.Error()})
+						return err
+					}
+				}
+			}
+
+			if isSettled() {
+				maybeTriggerEarlySettle()
+				del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: "worker already settled"})
+				return nil
+			}
+			if turnCompletedErr != nil {
+				turnPausedUndrained = false
+				del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: turnCompletedErr.Error()})
+				return nil
+			}
+			return startFollowUpTurn(del, delivery)
 		}
 
 		// Gentle message: steer active turn, or fall back to turn/start if the
 		// active turn just completed in a race.
+		var lastSteerRPCErr *codexRPCErrBody
 		if turnActive && !turnCompleted && turnID != "" {
-			steerResp, steerErr := callRPC("turn/steer", struct {
+			_, wroteSteer, steerResp, steerErr := callRPCWithWrite("turn/steer", struct {
 				ThreadID       string          `json:"threadId"`
 				ExpectedTurnID string          `json:"expectedTurnId"`
 				Input          []turnUserInput `json:"input"`
@@ -1768,10 +2882,24 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 				ThreadID:       threadID,
 				ExpectedTurnID: turnID,
 				Input:          []turnUserInput{{Type: "text", Text: del.Message.Text}},
-			}, time.Now().Add(codexRPCThreadTimeout), true)
+			}, time.Now().Add(codexLiveTurnTimeout()), true)
 			if steerErr != nil {
-				del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(steerErr, ctx), Error: steerErr.Error()})
-				return steerErr
+				code := codexLiveMessageErrCode(steerErr, ctx)
+				if !wroteSteer {
+					del.Respond(DriveMessageAck{OK: false, Code: code, Undelivered: true, Error: steerErr.Error()})
+					return steerErr
+				}
+				if code == "ended" {
+					del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: false, Error: steerErr.Error()})
+					return steerErr
+				}
+				del.Respond(DriveMessageAck{
+					OK:          false,
+					Code:        "unknown",
+					Undelivered: false,
+					Error:       "ambiguous turn/steer outcome after sending message: " + steerErr.Error(),
+				})
+				return nil
 			}
 			if steerResp.Error == nil {
 				var steered struct {
@@ -1783,6 +2911,7 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 				del.Respond(DriveMessageAck{OK: true, Delivery: "steered"})
 				return nil
 			}
+			lastSteerRPCErr = steerResp.Error
 			logf("codex app-server turn/steer returned (%d: %s); draining for turn/completed and falling back to turn/start\n",
 				steerResp.Error.Code, steerResp.Error.Message)
 		}
@@ -1791,24 +2920,27 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			if !turnCompleted {
 				code = "ended"
 			}
-			del.Respond(DriveMessageAck{OK: false, Code: code, Error: err.Error()})
+			del.Respond(DriveMessageAck{OK: false, Code: code, Undelivered: true, Error: err.Error()})
 			return err
 		}
 		if isSettled() {
 			maybeTriggerEarlySettle()
-			del.Respond(DriveMessageAck{OK: false, Code: "ended", Error: "worker already settled"})
+			del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: "worker already settled"})
+			return nil
+		}
+		if !turnCompleted {
+			msg := "active codex turn did not complete after turn/steer failure"
+			if lastSteerRPCErr != nil {
+				msg = fmt.Sprintf("codex app-server turn/steer error (%d): %s", lastSteerRPCErr.Code, lastSteerRPCErr.Message)
+			}
+			del.Respond(DriveMessageAck{OK: false, Code: "rpc_error", Undelivered: true, Error: msg})
 			return nil
 		}
 		if turnCompletedErr != nil {
-			del.Respond(DriveMessageAck{OK: false, Code: "ended", Error: turnCompletedErr.Error()})
+			del.Respond(DriveMessageAck{OK: false, Code: "ended", Undelivered: true, Error: turnCompletedErr.Error()})
 			return nil
 		}
-		if err := startTurn(del.Message.Text); err != nil {
-			del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(err, ctx), Error: err.Error()})
-			return err
-		}
-		del.Respond(DriveMessageAck{OK: true, Delivery: "started_turn"})
-		return nil
+		return startFollowUpTurn(del, "started_turn")
 	}
 
 	// 5. Stream turn notifications until final turn/completed.
@@ -1818,7 +2950,7 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 		settleTickCh = settleTicker.C
 		maybeTriggerEarlySettle()
 	}
-	for !turnCompleted {
+	for !turnCompleted || turnPausedUndrained {
 		select {
 		case <-ctx.Done():
 			sendInterruptOnCancel()
@@ -1829,6 +2961,7 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			settleDeadlineCh = nil
 			logf("codex app-server early settle interrupt timed out after %s; closing cleanly\n", codexEarlySettleTimeout)
 			turnCompleted = true
+			turnPausedUndrained = false
 		case del, ok := <-msgCh:
 			if !ok {
 				msgCh = nil
@@ -1841,12 +2974,17 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			if !ok {
 				if intentionalSettle {
 					turnCompleted = true
+					turnPausedUndrained = false
 					break
 				}
-				if !terminalEmitted {
-					emitErrorEvent("codex app-server exited before turn/completed", lastFatalErrCode)
+				errMsg := "codex app-server exited before turn/completed"
+				if turnCompleted && turnPausedUndrained {
+					errMsg = "codex app-server exited while interrupted command remained undrained"
 				}
-				return errors.New("codex app-server exited before turn/completed")
+				if !terminalEmitted {
+					emitErrorEvent(errMsg, lastFatalErrCode)
+				}
+				return errors.New(errMsg)
 			}
 			if item.err != nil {
 				if !terminalEmitted {
@@ -1857,7 +2995,7 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			if err := processFrame(item.line); err != nil {
 				return err
 			}
-			if turnCompleted && turnCompletedErr == nil && msgCh != nil {
+			if turnCompleted && !turnPausedUndrained && turnCompletedErr == nil && msgCh != nil {
 				select {
 				case del, ok := <-msgCh:
 					if !ok {
