@@ -86,6 +86,10 @@ func (m *mockWarmProc) Start([]string, []string, string, string, string, string,
 func (m *mockWarmProc) State(HeadlessStartedData) HeadlessState { return m.state }
 func (m *mockWarmProc) Stop(HeadlessStartedData) error          { return nil }
 func (m *mockWarmProc) Sandboxed() string                       { return "" }
+func (m *mockWarmProc) CanMessage(HeadlessStartedData) bool     { return false }
+func (m *mockWarmProc) SendMessage(context.Context, HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 // drive holds sibling launches behind the first cold child of a shared
 // cacheable prefix or direct fork until its first response event or process

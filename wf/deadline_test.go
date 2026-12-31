@@ -194,7 +194,7 @@ func TestDeadlinesGateWaitBackoff(t *testing.T) {
 
 func TestDeadlineKindNames(t *testing.T) {
 	seen := map[string]deadlineKind{}
-	for k := deadlineGateTimeout; k <= deadlineEndSettle; k++ {
+	for k := deadlineGateTimeout; k <= deadlineToolQuiet; k++ {
 		s := k.String()
 		if s == "" || s == deadlineKind(0).String() {
 			t.Errorf("kind %d has no name", int(k))

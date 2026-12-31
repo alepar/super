@@ -178,14 +178,33 @@ func TestFanoutKillFailureDoesNotHangBatch(t *testing.T) {
 }
 
 func TestFanoutFreshCoordinatorDoesNotInheritChildIdentity(t *testing.T) {
-	for _, name := range []string{"HERMES_SESSION_ID", "HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_KANBAN_TASK", "CLAUDE_CODE_ENTRYPOINT", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "OPENCODE_PARENT_SESSION_ID"} {
-		t.Setenv(name, "parent")
+	for _, name := range []string{
+		"HERMES_SESSION_ID",
+		"HERMES_DELEGATED_CHILD_CONTEXT",
+		"HERMES_KANBAN_TASK",
+		"CLAUDE_CODE_ENTRYPOINT",
+		"CLAUDECODE",
+		"CLAUDE_CODE_SESSION_ID",
+		"CODEX_THREAD_ID",
+		"CODEX_SESSION_ID",
+		"OPENCODE_PARENT_SESSION_ID",
+		harness.ParentVar,
+		harness.ClaimVar,
+		harness.HandleVar,
+		harness.SettleFileVar,
+	} {
+		t.Setenv(name, "claude:stale-worker")
 	}
 	t.Setenv("HERMES_HOME", "profile")
 	values := map[string]string{}
 	for _, entry := range fanoutEnvironment(childenv.For(childenv.IsolatedGit, os.Environ())) {
 		name, value, _ := strings.Cut(entry, "=")
 		values[name] = value
+	}
+	for _, scrubbed := range []string{harness.ParentVar, harness.ClaimVar, harness.HandleVar, harness.SettleFileVar} {
+		if got, present := values[scrubbed]; present {
+			t.Fatalf("fanoutEnvironment leaked %s=%q", scrubbed, got)
+		}
 	}
 	values["HERMES_SESSION_ID"] = "new-coordinator"
 	caller := harness.For("hermes").Caller(func(name string) string { return values[name] })

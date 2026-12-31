@@ -341,6 +341,7 @@ What it prints, one entry per line, each with the rule that applies to it:
 | `ended: <terminal>, outcome <outcome>` | the run is over: write your final report now, quoting this line and the totals line under it (exit 7); when the run recorded usage, an indented `Usage by label:` summary table follows under `ended:` |
 | `not started yet: <unit> was offered to you earlier ...` | heads a unit you were offered and never started. Under a new claim: start its child again, however often it comes back; a second child that starts is told the unit is taken. When the line says it is the same offer under the same claim: start its child again only if its earlier start is no longer running, since two children of it would both do the work (section 4) |
 | `offered <k>: ...` or `start as many of these ...` | how many to start of the spawn lines under it (with `n` left out) |
+| `headless child controls (while a spawned child runs):` | one-time reference shown on a coordinator session's first headless offer in a segment, listing `tail`, `message` (when the child harness supports live stdio messaging), and `interrupt` |
 | `a child finished` | a child settled and ready units wait beyond your `n`: run next again |
 | `nothing yet after <wait>` | nothing for you in as long as your harness allows one call: run next again at once; sleeping or checking status in between gains nothing |
 | `continue driving` | act on the instructions above, then run `next` again before ending your turn if none of the children you started is running |
@@ -479,7 +480,7 @@ these fields.
 - `deadline`: timed gates only, when the gate takes its timeout edge; `retryAfterSeconds` counts down to it.
 - `terminal`, `outcome`, `cause`: `ended` only, the terminal the run reached, its outcome and why (the last failed observation or effect error on the path into it, else the label of the edge into it). It is the single element `next` returns once the run has ended; `next` then exits 7. Stop.
 - `holds`: `waiting` only, one entry per held unit: `child` (absent for the run itself), `name`, `state`, `cause` and `fix`, the whole `retry` command that releases it once its cause is cleared (the prompt says to clear the cause, then prints that command on its own line). It is the single element `next` returns while the run's only remaining work is held units; the run is `blocked`, never `ended`.
-- `recovery`: `recovery` only (section 7a): `unit`, `cause`, `restarts` (restarts left for this unit in the run, for a spent budget), for a child that ended without done also `transcript`, `lastTool`, `lastMessage`, `result` (its result file written or missing), for a headless child `headless` (its harness: the offer is of a child the engine started), `stream` (its CLI's event stream on stdout, where the launch was the engine's own), `ended` (how its CLI says the turn ended: `turn-ended`, `error` or `limit`; absent when the stream holds no final event), `endDetail` (the CLI's own word for it), `limitResets` (when a refusing usage limit resets, where the CLI says: a restart before then ends the same way) and, where the headless CLI and launch support in-place session resume, `resumeSession` (the session id to resume in place), and, where your harness can continue a native child or the engine can resume a headless child, `resume` (the native harness call carrying the fixer text, or the headless resume summary); and `commands`, the `workflow recover` line of each choice that applies.
+- `recovery`: `recovery` only (section 7a): `unit`, `cause`, `restarts` (restarts left for this unit in the run, for a spent budget), for a child that ended without done also `transcript`, `lastTool`, `lastMessage`, `result` (its result file written or missing), for a headless child `headless` (its harness: the offer is of a child the engine started), `interrupted` (`true` when `workflow interrupt` stopped the child into recovery), `stream` (its CLI's event stream on stdout, where the launch was the engine's own), `ended` (how its CLI says the turn ended: `turn-ended`, `error` or `limit`; absent when the stream holds no final event), `endDetail` (the CLI's own word for it), `limitResets` (when a refusing usage limit resets, where the CLI says: a restart before then ends the same way) and, where the headless CLI and launch support in-place session resume, `resumeSession` (the session id to resume in place), and, where your harness can continue a native child or the engine can resume a headless child, `resume` (the native harness call carrying the fixer text, or the headless resume summary); and `commands`, the `workflow recover` line of each choice that applies.
 - `resume`: `ended` only, when the entry gives one: the command that continues the work as a successor run (`run` on an ended run never reopens it; it starts `<run>.2`, carrying the records over). The successor keeps the ended run's start inputs that the call omits: its asset selection (the selected root and each definition's root, with params derived from assets derived from that selection), snapshots, paged prompts, model map, options, delegations and workspace (a flag the call names wins), so the printed command runs as printed, from any directory. It names the run it continues (`--continue <run>`): params are derived from that run's recorded assets, never this call's default tree, and params whose run key differs from the one that run's recorded params give are refused before any run is created or attached. A rewind fork continues its own chain (`<fork>.2`, with the fork as predecessor), never its source's. A run found at a chain's next id that records another predecessor is another run: the call is refused, naming both.
 - `advice`: set on every instruction but `ended` and the holds-only `waiting` once the run has stepped down to detach none mid-run: the bootstrap's `detach: none` line. `next` prints it once after the instructions. Long commands now run inside `next`; give it your longest tool timeout.
 
@@ -666,9 +667,17 @@ other arguments. A harness rule that lets it run outside your sandbox
 matches that one command. Spawn needs no `cd`: it starts the child in the
 run's recorded workspace from any directory.
 
-`workflow spawn` starts the child harness's CLI (`codex exec` or `codex app-server`, `claude -p`, `agy`)
+`workflow spawn` starts the child harness's CLI
+(`codex app-server` or `codex exec`, `claude -p`, `agy acp` or `agy`)
 with the unit's brief on stdin, in its own process session, and prints
-`started <name> on <harness>: pid <n> ...`. By default (`--headless-sandbox off`
+`started <name> on <harness>: pid <n> ...`. Built-in launches select a live
+bidirectional stdio driver automatically when the target CLI supports it —
+`SUPER_WF_CODEX_TRANSPORT=auto|app-server|exec` for Codex `app-server --stdio`,
+`SUPER_WF_CLAUDE_TRANSPORT=auto|stream-json|pipe` for Claude
+`--input-format stream-json --replay-user-messages` (1-turn `Seed` bridges stay
+on one-shot stdin), and `SUPER_WF_AGY_TRANSPORT=auto|acp|print` for Antigravity
+`agy acp --stdio` (falling back to print mode under `auto` when `skills=none`
+requires `--disable-slash-commands`). By default (`--headless-sandbox off`
 or unset, or `--headless-sandbox danger-full-access`), built-in non-seed
 headless children run unsandboxed for autonomous coding and cross-harness
 verification: a codex child launches with `-s danger-full-access` and
@@ -676,7 +685,10 @@ verification: a codex child launches with `-s danger-full-access` and
 launches with `--dangerously-skip-permissions` (still honoring any explicit
 `--headless-disallow-tool` / `DisallowedTools` rules), and an agy child
 (requiring `agy` 1.6.0 or newer, checked via `agy --version` before login or
-launch) launches with `--no-server --new-project --mode auto --dangerously-skip-permissions --output-format stream-json`
+launch) launches under `agy acp --stdio` with `--dangerously-skip-permissions`
+and `auto` mode when no tool policy rules apply (switching to `default` mode
+without `--dangerously-skip-permissions` so Go-side `session/request_permission`
+callbacks enforce any explicit allow/deny rules), or on print fallback with `--no-server --new-project --mode auto --dangerously-skip-permissions --output-format stream-json`
 (omitting `--sandbox` and `"agentMode":""`, while still passing any explicit
 allow/deny tool rules via `--settings`; 1-turn `Seed` bridge launches stay
 clamped to `read-only` / `dontAsk` unless `--headless-seed-sandbox inherit` /
@@ -739,10 +751,13 @@ after scrubbing, including for one-turn bridge seeds. Use distinct keys.
 Engine-owned names and keys that match a drop rule or the configured handle
 variable are refused. Values are saved in the run journal.
 
-`run --child-handle-env NAME` gives each headless child a new `wf-<16hex>`
-handle at every start, visible as `Handle` in `status --json`. The engine
-scrubs the inherited handle variable before writing the new handle, so this
-flag can name a variable also listed in `--child-env-drop`. With Herdr
+Every headless child launch (including restarts and in-place session resumes)
+mints a fresh opaque `wf-<16hex>` handle, scrubs any inherited `SUPER_WF_HANDLE`,
+exports `SUPER_WF_HANDLE=<handle>` alongside `SUPER_WF_PARENT`, and displays it
+as `handle=wf-…` in `status` (`--full` from a coordinator shell) and as `Handle`
+in `status --json`. `run --child-handle-env NAME` also exports that same minted
+handle under `NAME` (scrubbing any inherited `NAME` first, so this
+flag can name a variable also listed in `--child-env-drop`). With Herdr
 pane-child placement, `HERDR_THREADS_CHILD=1` marks the child and
 `HERDR_THREADS_CHILD_LABEL` carries the handle as an advisory label. Run
 `herdr-threads seat sessions` in the coordinator's seat, or pass its seat ID
@@ -1003,7 +1018,24 @@ hand-out prints a fresh `workflow spawn <run> --claim <token>` command (with
 resumed process automatically once `resume` is answered. When no resumable
 session exists (for example a custom `--headless-cmd` launch, an uninitialized
 startup failure, or an ephemeral Codex fork), the offer omits `resume` and
-leaves `restart` or `give-up`. A stale
+leaves `restart` or `give-up`. When a live headless child runs under a
+bidirectional stdio protocol driver (`UnitStatus.LiveMessage` in `status --json`,
+served through the supervisor's `<status>.ctl/` control mailbox across `codex`,
+`claude`, and `agy`),
+steer it in flight without stopping its process or opening a recovery offer via
+`workflow message <run> <unit> --text '<guidance>'` (or `--stdin`, optional
+`--json`), or pass `--interrupt` (`workflow message <run> <unit> --interrupt
+--text '<guidance>'`) to cancel its current turn/tool in-process and start the
+next turn immediately (each delivered message records an `active` heartbeat note
+that clears `quiet`/`stalled`; non-driven launches refuse with exit 4 and point
+to `interrupt`). To stop one live headless child cleanly (for
+example when its tool command is wedged or its harness has no live-message
+driver) without pausing the run or disturbing
+sibling units, run `workflow interrupt <run> <unit> [--reason '<why>']
+[--resume-text '<guidance>']`: its supervisor terminates and drains that
+child's process group and opens its recovery offer (`recovery.interrupted` set
+to `true`, exempt from `LostCap` on `restart`), or with `--resume-text` queues
+the in-place session resume in one step when resumable. A stale
 heartbeat with no exit recorded (a suspended host, a killed supervisor) is
 not taken for an exit: the unit's lease decides. A child that never fetched
 its prompt is offered again, quoting the same stderr. So is a child with no
@@ -1641,7 +1673,17 @@ watched file (stream or transcript mtime), and a write since the unit's last
 sign of life counts as an active heartbeat (`by: stream` or `by: transcript`).
 The engine also checks the stream or transcript's turn activity: while a tool
 call, command, MCP call, or background task is executing on a live child,
-neither stall detection nor lease expiry fires. Only a model turn that goes
+short model-turn stall alarms and leases are suppressed up to the tool-quiet
+bound (`ToolQuietAfter`, default 20 min without new stream or transcript
+output), after which `next` and `drive` surface a `quiet <name>:` check-in
+(never auto-killing or spending retries; `heartbeat active` rearms another
+20 min window, a live-driven headless child can be steered or interrupted in
+process via
+`workflow message <run> <name> --text '<guidance>'`
+or
+`workflow message <run> <name> --interrupt --text '<guidance>'`
+and `workflow interrupt <run> <name>`
+`[--resume-text '<guidance>']` stops the wedged command into recovery). Only a model turn that goes
 quiet past its threshold (the state's `wf.StallAfter`, else
 `max(3 * EWMA, StallDefault)`, default 20 min) is flagged `stalled`. Without a transcript path or observable activity phase, liveness is the
 heartbeat and the lease alone (for example `opencode` or `generic`, an
@@ -1907,11 +1949,18 @@ are gone. Plain `heartbeat` is refused there, because it is a coordinator verb:
 ```
 workflow dev heartbeat <run> died <name>
 workflow dev heartbeat <run> died --session <id>
+workflow dev interrupt <run> <name> [--reason <why>] [--resume-text <guidance>]
+workflow dev message <run> <name> (--text <msg> | --stdin) [--interrupt] [--json]
 ```
 
-Each claim is lost as an orphan: no retry is spent, and the next coordinator
-is offered it again. Agent sessions are refused, and an operator reports
-`died` only.
+Each `dev heartbeat` claim is lost as an orphan: no retry is spent, and the next coordinator
+is offered it again. `dev interrupt` stops and drains one live headless child's
+process group from an operator shell and opens its recovery offer (or queues
+in-place session resume when `--resume-text` is given and the session is
+resumable) without touching sibling units. `dev message` delivers a live message
+over stdio to one protocol-driven headless child from an operator shell without
+stopping its process. Agent sessions are refused, and an operator reports
+`died` only on `dev heartbeat`.
 An older session that comes back never clears a newer one's units. Run `next`
 only from the coordinator: a `next` from any other session counts as a new
 coordinator. On Claude Code, Codex and agy, while the earlier coordinator's

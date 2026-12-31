@@ -90,7 +90,17 @@ func startFanoutProcess(job fanoutJob) (fanoutProcess, error) {
 // remove inherited world routing and parent harness/Herdr identity markers
 // from environ, which childenv.IsolatedGit already cleared of GIT_* names.
 func fanoutEnvironment(environ []string) []string {
-	removed := map[string]bool{"HC_TERMINAL_ID": true, "CODEX_SESSION_ID": true, "HERMES_DELEGATED_CHILD_CONTEXT": true, "HERMES_KANBAN_TASK": true, "OPENCODE_PARENT_SESSION_ID": true}
+	removed := map[string]bool{
+		"HC_TERMINAL_ID":                 true,
+		"CODEX_SESSION_ID":               true,
+		"HERMES_DELEGATED_CHILD_CONTEXT": true,
+		"HERMES_KANBAN_TASK":             true,
+		"OPENCODE_PARENT_SESSION_ID":     true,
+		harness.ParentVar:                true,
+		harness.ClaimVar:                 true,
+		harness.HandleVar:                true,
+		harness.SettleFileVar:            true,
+	}
 	for _, name := range harness.Markers(os.Getenv) {
 		removed[name] = true
 	}

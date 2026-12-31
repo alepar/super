@@ -2,6 +2,7 @@ package wf
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -67,7 +68,11 @@ func (p *mcpSimProcess) Stop(h HeadlessStartedData) error {
 	return nil
 }
 
-func (*mcpSimProcess) Sandboxed() string { return "" }
+func (*mcpSimProcess) Sandboxed() string                   { return "" }
+func (*mcpSimProcess) CanMessage(HeadlessStartedData) bool { return false }
+func (*mcpSimProcess) SendMessage(context.Context, HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func newMCPTestDef(name string, opts ...DispatchOption) *Def {
 	d := New(name)

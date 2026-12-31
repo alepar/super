@@ -53,10 +53,11 @@ func claudeHeadlessReadActivity(stdout string) TurnActivity {
 
 	ok := eachLine(stdout, func(line []byte) {
 		var e struct {
-			Type    string `json:"type"`
-			Subtype string `json:"subtype"`
-			TaskID  string `json:"task_id"`
-			Message struct {
+			Type         string `json:"type"`
+			Subtype      string `json:"subtype"`
+			TaskID       string `json:"task_id"`
+			WFSuperseded bool   `json:"wf_superseded"`
+			Message      struct {
 				StopReason string          `json:"stop_reason"`
 				Content    json.RawMessage `json:"content"`
 			} `json:"message"`
@@ -136,7 +137,19 @@ func claudeHeadlessReadActivity(stdout string) TurnActivity {
 					}
 				}
 			}
-		case "result", "error":
+		case "result":
+			clear(openTools)
+			clear(openTasks)
+			unnamedTools = 0
+			inTaskProgress = false
+			if e.WFSuperseded {
+				inTurn = true
+				ended = false
+			} else {
+				ended = true
+				inTurn = false
+			}
+		case "error":
 			ended = true
 			inTurn = false
 			clear(openTools)

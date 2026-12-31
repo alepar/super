@@ -2,6 +2,7 @@ package wf_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
 )
 
@@ -98,8 +100,12 @@ func (p *drProc) State(wf.HeadlessStartedData) wf.HeadlessState {
 	}
 	return wf.HeadlessExited
 }
-func (p *drProc) Stop(wf.HeadlessStartedData) error { p.stops++; return nil }
-func (p *drProc) Sandboxed() string                 { return "" }
+func (p *drProc) Stop(wf.HeadlessStartedData) error      { p.stops++; return nil }
+func (p *drProc) Sandboxed() string                      { return "" }
+func (p *drProc) CanMessage(wf.HeadlessStartedData) bool { return false }
+func (p *drProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 const (
 	drTurnEnded = `{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed"}` + "\n"

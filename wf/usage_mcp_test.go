@@ -1,6 +1,7 @@
 package wf_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -628,3 +629,7 @@ func (exitedMCPHeadlessProc) Start([]string, []string, string, string, string, s
 func (exitedMCPHeadlessProc) State(wf.HeadlessStartedData) wf.HeadlessState { return wf.HeadlessExited }
 func (exitedMCPHeadlessProc) Stop(wf.HeadlessStartedData) error             { return nil }
 func (exitedMCPHeadlessProc) Sandboxed() string                             { return "" }
+func (exitedMCPHeadlessProc) CanMessage(wf.HeadlessStartedData) bool        { return false }
+func (exitedMCPHeadlessProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}

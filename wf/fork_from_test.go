@@ -2,6 +2,7 @@ package wf_test
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -397,7 +398,11 @@ func (p *ffScriptedProc) Stop(h wf.HeadlessStartedData) error {
 	return nil
 }
 
-func (p *ffScriptedProc) Sandboxed() string { return "" }
+func (p *ffScriptedProc) Sandboxed() string                      { return "" }
+func (p *ffScriptedProc) CanMessage(wf.HeadlessStartedData) bool { return false }
+func (p *ffScriptedProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func makeStubBins(t *testing.T) string {
 	t.Helper()
@@ -2919,8 +2924,12 @@ func (p *customHostAdapterProc) State(wf.HeadlessStartedData) wf.HeadlessState {
 	return wf.HeadlessExited
 }
 
-func (p *customHostAdapterProc) Stop(wf.HeadlessStartedData) error { return nil }
-func (p *customHostAdapterProc) Sandboxed() string                 { return "" }
+func (p *customHostAdapterProc) Stop(wf.HeadlessStartedData) error      { return nil }
+func (p *customHostAdapterProc) Sandboxed() string                      { return "" }
+func (p *customHostAdapterProc) CanMessage(wf.HeadlessStartedData) bool { return false }
+func (p *customHostAdapterProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func TestCustomInjectedHeadlessProcessVerifiesSessionExistsByDefault(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {

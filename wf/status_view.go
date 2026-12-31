@@ -47,6 +47,9 @@ func RenderStatus(rs RunStatus) string {
 			}
 			parts = append(parts, h)
 		}
+		if u.Handle != "" {
+			parts = append(parts, "handle="+escapeControl(u.Handle))
+		}
 		if u.StartErr != "" {
 			parts = append(parts, "did not start: "+escapeControl(u.StartErr))
 		}

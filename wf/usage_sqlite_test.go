@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"io"
@@ -185,7 +186,11 @@ func (p *usageTestHeadlessProc) Stop(h HeadlessStartedData) error {
 	return nil
 }
 
-func (p *usageTestHeadlessProc) Sandboxed() string { return "" }
+func (p *usageTestHeadlessProc) Sandboxed() string                   { return "" }
+func (p *usageTestHeadlessProc) CanMessage(HeadlessStartedData) bool { return false }
+func (p *usageTestHeadlessProc) SendMessage(context.Context, HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func (p *usageTestHeadlessProc) setAsyncStop(t *testing.T, fn func(pid int, out string)) {
 	t.Helper()
@@ -953,6 +958,10 @@ func (p *seedInstantProc) Start(_, _ []string, _, _, outFile, _, _ string) (int,
 func (p *seedInstantProc) State(HeadlessStartedData) HeadlessState { return HeadlessExited }
 func (p *seedInstantProc) Stop(HeadlessStartedData) error          { return nil }
 func (p *seedInstantProc) Sandboxed() string                       { return "" }
+func (p *seedInstantProc) CanMessage(HeadlessStartedData) bool     { return false }
+func (p *seedInstantProc) SendMessage(context.Context, HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 type seedSplitProc struct {
 	scout     HeadlessProcess
@@ -972,6 +981,10 @@ func (p *seedSplitProc) Start(argv, env []string, dir, in, out, errLog, meta str
 func (p *seedSplitProc) State(h HeadlessStartedData) HeadlessState { return p.pick().State(h) }
 func (p *seedSplitProc) Stop(h HeadlessStartedData) error          { return p.pick().Stop(h) }
 func (p *seedSplitProc) Sandboxed() string                         { return p.pick().Sandboxed() }
+func (p *seedSplitProc) CanMessage(h HeadlessStartedData) bool     { return p.pick().CanMessage(h) }
+func (p *seedSplitProc) SendMessage(ctx context.Context, h HeadlessStartedData, msg harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return p.pick().SendMessage(ctx, h, msg)
+}
 
 func TestSeedSharedLabelIntersectionAndUsageFolding(t *testing.T) {
 	type (
@@ -2688,8 +2701,12 @@ func (p *unknownHeadlessProc) State(h HeadlessStartedData) HeadlessState {
 	return HeadlessExited
 }
 
-func (p *unknownHeadlessProc) Stop(HeadlessStartedData) error { return nil }
-func (p *unknownHeadlessProc) Sandboxed() string              { return "" }
+func (p *unknownHeadlessProc) Stop(HeadlessStartedData) error      { return nil }
+func (p *unknownHeadlessProc) Sandboxed() string                   { return "" }
+func (p *unknownHeadlessProc) CanMessage(HeadlessStartedData) bool { return false }
+func (p *unknownHeadlessProc) SendMessage(context.Context, HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func TestSQLiteEndedIncompleteUsageConvergesWithZeroRewrites(t *testing.T) {
 	queryDataVersion := func(t *testing.T, obs *sql.DB) int64 {

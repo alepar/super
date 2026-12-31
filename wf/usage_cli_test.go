@@ -2,6 +2,7 @@ package wf_test
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
 )
 
@@ -294,7 +296,11 @@ func (p *delayedExitHeadlessProc) Stop(h wf.HeadlessStartedData) error {
 	return nil
 }
 
-func (p *delayedExitHeadlessProc) Sandboxed() string { return "" }
+func (p *delayedExitHeadlessProc) Sandboxed() string                      { return "" }
+func (p *delayedExitHeadlessProc) CanMessage(wf.HeadlessStartedData) bool { return false }
+func (p *delayedExitHeadlessProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 // finishAfterPolls flushes stream and marks pid exited only after triggerPolls
 // State(pid) observations have returned HeadlessRunning, deterministically

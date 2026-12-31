@@ -3,7 +3,9 @@ package wf
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/alepar/super/harness"
+	"github.com/alepar/super/internal/safefs"
 )
 
 // A reader in another PID namespace (re-executed under unshare by
@@ -316,6 +319,7 @@ func runFakeSupervisorAppServer(args []string) {
 		var req struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
 		}
 		if json.Unmarshal(trimmed, &req) != nil {
 			continue
@@ -402,6 +406,9 @@ func runFakeSupervisorAppServer(args []string) {
 				<-sigIntCh
 				os.Exit(130)
 			}
+			if mode == "live-mailbox" {
+				continue
+			}
 			writeOut(map[string]any{
 				"method": "item/completed",
 				"params": map[string]any{"item": map[string]any{"id": "m1", "type": "agentMessage", "text": "ALL_GREEN"}},
@@ -409,6 +416,38 @@ func runFakeSupervisorAppServer(args []string) {
 			writeOut(map[string]any{
 				"method": "turn/completed",
 				"params": map[string]any{"turn": map[string]any{"id": "turn-sup-1", "status": "completed", "items": []any{}}},
+			})
+		case "turn/steer":
+			var p struct {
+				Input []struct {
+					Text string `json:"text"`
+				} `json:"input"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			txt := ""
+			if len(p.Input) > 0 {
+				txt = p.Input[0].Text
+			}
+			appendMethod("steer-text:" + txt)
+			if txt == "EXIT_MID_SEND" {
+				os.Exit(0)
+			}
+			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"turnId": "turn-sup-1"}})
+			if txt == "FINISH_TURN" {
+				writeOut(map[string]any{
+					"method": "item/completed",
+					"params": map[string]any{"item": map[string]any{"id": "m-done", "type": "agentMessage", "text": "FINISHED_AFTER_STEER"}},
+				})
+				writeOut(map[string]any{
+					"method": "turn/completed",
+					"params": map[string]any{"turn": map[string]any{"id": "turn-sup-1", "status": "completed", "items": []any{}}},
+				})
+			}
+		case "turn/interrupt":
+			writeOut(map[string]any{"id": req.ID, "result": map[string]any{}})
+			writeOut(map[string]any{
+				"method": "turn/completed",
+				"params": map[string]any{"turn": map[string]any{"id": "turn-sup-1", "status": "interrupted", "items": []any{}}},
 			})
 		case "thread/unsubscribe":
 			writeOut(map[string]any{"id": req.ID, "result": map[string]any{"status": "unsubscribed"}})
@@ -645,6 +684,194 @@ func TestEvalMandatoryInitPolicyFailsClosedWhenUnobserved(t *testing.T) {
 		want := []harness.HeadlessMCPServer{{Name: "(init)", Status: "unobserved"}}
 		if !res.hasFault() || !slices.Equal(res.Failed, want) {
 			t.Fatalf("evalMandatoryInitPolicy(CheckFailed, unobserved) = %+v, want Failed=%+v", res, want)
+		}
+	})
+}
+
+func TestHeadlessSupervisorControlMailboxFIFOExitSweepAndSymlinkGuard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process sessions are POSIX")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	startLiveChild := func(t *testing.T) (HeadlessStartedData, osProcess, string) {
+		t.Helper()
+		dir := t.TempDir()
+		base := filepath.Join(dir, "wf-live")
+		methodLog := filepath.Join(dir, "methods.log")
+		if err := os.WriteFile(base+".brief", []byte("Initial task.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		statusPath := base + ".status"
+		drv := harness.LaunchDriver{
+			Harness:     "codex",
+			Kind:        "codex-app-server-v2",
+			Config:      json.RawMessage(`{"mode":"start","model":"gpt-6.3-astra"}`),
+			LiveMessage: true,
+		}
+		if err := writeLaunchDriver(statusPath, drv); err != nil {
+			t.Fatal(err)
+		}
+		p := osProcess{driverPath: headlessDriverPath(statusPath), roots: []string{dir}}
+		h := HeadlessStartedData{
+			Harness:    "codex",
+			ErrLog:     base + ".stderr",
+			Out:        base + ".stdout",
+			Status:     statusPath,
+			SingleShot: true,
+		}
+		argv := []string{exe, "--wf-test-fake-app-server", "--mode", "live-mailbox", "--method-log", methodLog}
+		pid, start, err := p.Start(argv, os.Environ(), dir, base+".brief", h.Out, h.ErrLog, h.Status)
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		h.Pid, h.Start = pid, start
+		t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
+
+		// Wait until turn/start is recorded in methodLog so Turn 1 is active.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw, rerr := os.ReadFile(methodLog); rerr == nil && strings.Contains(string(raw), "turn/start\n") {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		return h, p, methodLog
+	}
+
+	t.Run("rapid messages dispatched in strict FIFO order", func(t *testing.T) {
+		h, p, methodLog := startLiveChild(t)
+		if !p.CanMessage(h) {
+			t.Fatal("expected p.CanMessage(h) == true for LiveMessage=true driven launch")
+		}
+		texts := []string{"msg-1", "msg-2", "msg-3", "msg-4", "FINISH_TURN"}
+		for _, txt := range texts {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ack, err := p.SendMessage(ctx, h, harness.DriveMessage{Text: txt})
+			cancel()
+			if err != nil {
+				t.Fatalf("SendMessage(%q): %v", txt, err)
+			}
+			if !ack.OK || ack.Delivery != "steered" || ack.ID == "" {
+				t.Fatalf("SendMessage(%q) ack = %+v, want OK=true Delivery=steered", txt, ack)
+			}
+		}
+		waitState(t, h, HeadlessExited)
+
+		rawLog, err := os.ReadFile(methodLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var steered []string
+		for _, line := range strings.Split(strings.TrimSpace(string(rawLog)), "\n") {
+			if after, ok := strings.CutPrefix(line, "steer-text:"); ok {
+				steered = append(steered, after)
+			}
+		}
+		if !slices.Equal(steered, texts) {
+			t.Fatalf("observed steer order = %v, want FIFO %v", steered, texts)
+		}
+	})
+
+	t.Run("worker exits mid-send returns instant Code ended ack", func(t *testing.T) {
+		h, p, _ := startLiveChild(t)
+		started := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ack, err := p.SendMessage(ctx, h, harness.DriveMessage{Text: "EXIT_MID_SEND"})
+		elapsed := time.Since(started)
+		if err != nil {
+			t.Fatalf("SendMessage(EXIT_MID_SEND) err = %v, want nil with ended ack", err)
+		}
+		if ack.OK || ack.Code != "ended" {
+			t.Fatalf("ack = %+v, want OK=false Code=ended", ack)
+		}
+		if elapsed > 3*time.Second {
+			t.Errorf("mid-send exit took %s, expected fast ended ack without 15s timeout", elapsed)
+		}
+		waitState(t, h, HeadlessExited)
+		if p.CanMessage(h) {
+			t.Fatal("expected CanMessage == false after exit")
+		}
+	})
+
+	t.Run("symlink planted at status.ctl refused by safefs on supervisor launch and SendMessage", func(t *testing.T) {
+		// 1. Direct supervisor invocation refuses a pre-planted symlink at <status>.ctl without touching target.
+		outside := t.TempDir()
+		sentinel := filepath.Join(outside, "keep.txt")
+		if err := os.WriteFile(sentinel, []byte("keep\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		base := filepath.Join(dir, "wf-sym")
+		if err := os.WriteFile(base+".brief", []byte("brief\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		statusPath := base + ".status"
+		drv := harness.LaunchDriver{
+			Harness:     "codex",
+			Kind:        "codex-app-server-v2",
+			Config:      json.RawMessage(`{"mode":"start"}`),
+			LiveMessage: true,
+		}
+		if err := writeLaunchDriver(statusPath, drv); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, headlessControlDirPath(statusPath)); err != nil {
+			t.Fatal(err)
+		}
+		var supErr bytes.Buffer
+		code := RunHeadlessSupervisor([]string{
+			"--root", dir,
+			"--status", statusPath,
+			"--dir", dir,
+			"--stdin", base + ".brief",
+			"--stdout", base + ".stdout",
+			"--stderr", base + ".stderr",
+			"--driver", headlessDriverPath(statusPath),
+			"--", exe, "--wf-test-fake-app-server", "--mode", "live-mailbox",
+		}, &supErr)
+		if code != 0 {
+			t.Fatalf("RunHeadlessSupervisor code = %d, stderr=%s", code, supErr.String())
+		}
+		st, err := readHeadlessStatus(statusPath, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Exited || st.Err == "" {
+			t.Fatalf("expected recorded unsafe-path launch failure, got %+v", st)
+		}
+
+		// 2. Live child whose <status>.ctl is replaced with a symlink mid-run is refused by CanMessage and SendMessage.
+		h, p, _ := startLiveChild(t)
+		ctlPath := headlessControlDirPath(h.Status)
+		if err := os.RemoveAll(ctlPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, ctlPath); err != nil {
+			t.Fatal(err)
+		}
+		if p.CanMessage(h) {
+			t.Fatal("CanMessage must return false when <status>.ctl is a symlink")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := p.SendMessage(ctx, h, harness.DriveMessage{Text: "attack"}); !errors.Is(err, safefs.ErrUnsafePath) {
+			t.Fatalf("SendMessage over symlinked <status>.ctl = %v, want safefs.ErrUnsafePath", err)
+		}
+		entries, err := os.ReadDir(outside)
+		if err != nil || len(entries) != 1 || entries[0].Name() != "keep.txt" {
+			t.Fatalf("outside symlink target directory was modified: %v, %v", entries, err)
+		}
+		_ = p.Stop(h)
+		waitState(t, h, HeadlessExited)
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if st, rerr := readHeadlessStatus(h.Status, filepath.Dir(h.Status)); rerr == nil && st.Quiet {
+				break
+			}
 		}
 	})
 }

@@ -1,6 +1,7 @@
 package wf_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -55,6 +56,10 @@ func (p *envCaptureProc) Start(argv, env []string, _, stdin, stdout, _, _ string
 func (p *envCaptureProc) State(wf.HeadlessStartedData) wf.HeadlessState { return wf.HeadlessExited }
 func (p *envCaptureProc) Stop(wf.HeadlessStartedData) error             { return nil }
 func (p *envCaptureProc) Sandboxed() string                             { return "" }
+func (p *envCaptureProc) CanMessage(wf.HeadlessStartedData) bool        { return false }
+func (p *envCaptureProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func makeAllStubBins(t *testing.T) string {
 	t.Helper()

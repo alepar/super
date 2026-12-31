@@ -187,6 +187,15 @@ func SetForkerOverride(target string, fk harness.Forker) (restore func()) {
 	}
 }
 
+// SetSpawnStopWait sets how long spawnFailed and InterruptWith wait for a
+// stopped child process group to finish draining, for tests; the returned func
+// restores the previous value.
+func SetSpawnStopWait(d time.Duration) (restore func()) {
+	old := spawnStopWait
+	spawnStopWait = d
+	return func() { spawnStopWait = old }
+}
+
 // PreviewWarmForkIDs returns the warmFork session IDs resolved by
 // previewWarmKeys by claim, for tests.
 func PreviewWarmForkIDs(e *Engine, run RunID, claims []string, co Coordinator, environ []string, o SpawnOptions) map[string]string {

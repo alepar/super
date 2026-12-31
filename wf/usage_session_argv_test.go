@@ -2,6 +2,7 @@ package wf
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -453,6 +454,10 @@ func (p *argvCaptureProc) Start(argv, _ []string, _, _, outFile, _, _ string) (i
 func (*argvCaptureProc) State(HeadlessStartedData) HeadlessState { return HeadlessExited }
 func (*argvCaptureProc) Stop(HeadlessStartedData) error          { return nil }
 func (*argvCaptureProc) Sandboxed() string                       { return "" }
+func (*argvCaptureProc) CanMessage(HeadlessStartedData) bool     { return false }
+func (*argvCaptureProc) SendMessage(context.Context, HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func TestUsageHeadlessSessionIDAcrossFailedLostWithdrawnHeldAndAgy(t *testing.T) {
 	codexStream := func(threadID string, inTok, outTok int64) string {

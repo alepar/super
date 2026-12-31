@@ -37,3 +37,22 @@ history. All of these issues were open on 2026-12-18.
 
 Verify that a fork preserves the parent conversation, inherits the intended
 history and uses the child's workspace before enabling forked AGY dispatch.
+
+## AGY ACP slash-command and customization isolation
+
+`agy acp --stdio` currently has no `--disable-slash-commands` flag
+(`--include-default-customizations=false` only disables built-in defaults, not
+workspace skills or slash commands), so `super` retains the one-shot print-mode
+fallback under `SUPER_WF_AGY_TRANSPORT=auto` when `skills=none` is requested.
+Once `agy acp` supports disabling slash commands and workspace skill expansion,
+the print-mode fallback can be removed.
+
+Watch upstream issues (open on 2026-12-31; no dedicated `agy acp --disable-slash-commands`
+issue existed yet):
+
+- [antigravity-cli #1693](https://github.com/google-antigravity/antigravity-cli/issues/1693):
+  start an ACP session without workspace customizations (`AGENTS.md`, rules,
+  hooks, MCP servers).
+- [antigravity-cli #1898](https://github.com/google-antigravity/antigravity-cli/issues/1898):
+  `agy acp` `session/prompt` matches built-in slash commands anywhere in text
+  and silently triggers them.

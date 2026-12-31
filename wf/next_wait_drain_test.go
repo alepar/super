@@ -1,6 +1,7 @@
 package wf_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
 )
 
@@ -54,7 +56,11 @@ func (p *controlledDrainProc) Stop(h wf.HeadlessStartedData) error {
 	return nil
 }
 
-func (p *controlledDrainProc) Sandboxed() string { return "" }
+func (p *controlledDrainProc) Sandboxed() string                      { return "" }
+func (p *controlledDrainProc) CanMessage(wf.HeadlessStartedData) bool { return false }
+func (p *controlledDrainProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func (p *controlledDrainProc) finish(pid int, stream string) {
 	p.mu.Lock()

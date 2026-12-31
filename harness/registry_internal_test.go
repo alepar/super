@@ -192,6 +192,7 @@ func (fakeHeadlessImpl) Spec() HeadlessSpec {
 			InitMCPStatus:   Unsupported("fake CLI emits no init MCP status"),
 			InitToolList:    Unsupported("fake CLI emits no init tool list"),
 			EarlySettle:     Unsupported("fake CLI has no early settle support"),
+			LiveMessage:     Unsupported("fake CLI has no live messaging support"),
 		},
 	}
 }

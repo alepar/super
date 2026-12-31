@@ -2,6 +2,7 @@ package wf_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -873,9 +874,15 @@ func triHarnessTestMain() int {
 	case name == "agy" && joined == "models":
 		fmt.Printf("Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\ngemini-4-carbon-high\tGemini Carbon (High)\n")
 		return 0
+	case name == "agy" && joined == "acp --help":
+		// Use direct print-mode transport so plain brief stdin and --settings/--sandbox argv assertions apply directly.
+		return 1
 	case name == "claude" && joined == "auth status":
 		fmt.Println(`{"loggedIn":true,"authMethod":"claude.ai"}`)
 		return 0
+	case name == "claude" && joined == "--help":
+		// Use direct one-shot pipe transport so plain brief stdin works without NDJSON stream-json handshake.
+		return 1
 	case name == "codex" && joined == "login status":
 		fmt.Fprintln(os.Stderr, "Logged in using ChatGPT")
 		return 0
@@ -1307,6 +1314,10 @@ func (p *triCaptureProc) Start(argv, _ []string, _, _, _, _, _ string) (int, uin
 func (p *triCaptureProc) State(wf.HeadlessStartedData) wf.HeadlessState { return wf.HeadlessRunning }
 func (p *triCaptureProc) Stop(wf.HeadlessStartedData) error             { return nil }
 func (p *triCaptureProc) Sandboxed() string                             { return "" }
+func (p *triCaptureProc) CanMessage(wf.HeadlessStartedData) bool        { return false }
+func (p *triCaptureProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func TestRoleSandboxQualifiedStatePrecedenceOverLabel(t *testing.T) {
 	type (

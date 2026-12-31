@@ -44,6 +44,30 @@ func init() {
 		return normal(c, row, args)
 	}
 	DevSubcommands = append(DevSubcommands, row)
+
+	intRow, _ := findRow("interrupt")
+	normalInt := intRow.handle
+	intRow.Summary = "operator-only interrupt <name> [--reason text] [--resume-text text]: stop one live headless child cleanly into recovery"
+	intRow.handle = func(c *cli, row Subcommand, args []string) int {
+		if harness.Detect(c.env) != "generic" || childCaller(c.env) {
+			return c.failf(exitRejected, "dev %s: reserved for a person; a coordinator interrupts a headless child with %s", row.Name, row.Name)
+		}
+		c.operatorChild = true
+		return normalInt(c, row, args)
+	}
+	DevSubcommands = append(DevSubcommands, intRow)
+
+	msgRow, _ := findRow("message")
+	normalMsg := msgRow.handle
+	msgRow.Summary = "operator-only message <name> (--text <msg> | --stdin) [--interrupt] [--json]: deliver a live message over stdio to one protocol-driven headless child"
+	msgRow.handle = func(c *cli, row Subcommand, args []string) int {
+		if harness.Detect(c.env) != "generic" || childCaller(c.env) {
+			return c.failf(exitRejected, "dev %s: reserved for a person; a coordinator messages a headless child with %s", row.Name, row.Name)
+		}
+		c.operatorChild = true
+		return normalMsg(c, row, args)
+	}
+	DevSubcommands = append(DevSubcommands, msgRow)
 }
 
 func (c *cli) refuseStarted() int {

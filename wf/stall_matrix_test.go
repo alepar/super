@@ -1,6 +1,7 @@
 package wf_test
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -43,7 +44,11 @@ func (p *mutableProc) Stop(wf.HeadlessStartedData) error {
 	return nil
 }
 
-func (p *mutableProc) Sandboxed() string { return "" }
+func (p *mutableProc) Sandboxed() string                      { return "" }
+func (p *mutableProc) CanMessage(wf.HeadlessStartedData) bool { return false }
+func (p *mutableProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func (p *mutableProc) setState(st wf.HeadlessState) {
 	p.mu.Lock()
@@ -131,24 +136,36 @@ func TestHeadlessAgySingleShotLongRunNeverFalseStalls(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Start a 25m test run (step_type: "tool", state: "ACTIVE") at t=15m;
-	// check at t=31m (past 30m FetchedLease) and t=40m (25m inside tool) -> still running!
+	// Start a 25m test run (step_type: "tool", state: "ACTIVE") at t=15m:
+	// at t=31m (16m inside tool, past 30m FetchedLease) it stays running;
+	// at t=40m (25m inside tool, past 20m ToolQuietAfter) it surfaces as quiet
+	// (never stalled, zero EventStall) until the tool finishes.
 	writeAt(t, out, start.Add(15*time.Minute),
 		`{"event":"init","conversation_id":"0b027fca-098b-4cb7-a4fa-0870803c68b9"}`,
 		`{"event":"step_update","step_update":{"step_index":191,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}`,
 	)
-	for _, mins := range []time.Duration{31, 40} {
-		*now = start.Add(mins * time.Minute)
-		if _, err := e.HandOutAs(id, 0, wf.Coordinator{Harness: "codex", Session: "coord-1"}); err != nil {
-			t.Fatal(err)
-		}
-		st, err := e.Status(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(st.Units) != 1 || st.Units[0].State != "running" {
-			t.Fatalf("at %dm during active tool: state = %+v, want running", mins, st.Units)
-		}
+	*now = start.Add(31 * time.Minute)
+	if _, err := e.HandOutAs(id, 0, wf.Coordinator{Harness: "codex", Session: "coord-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := e.Status(id); err != nil {
+		t.Fatal(err)
+	} else if len(st.Units) != 1 || st.Units[0].State != "running" {
+		t.Fatalf("at 31m (16m inside active tool): state = %+v, want running", st.Units)
+	}
+	*now = start.Add(40 * time.Minute)
+	if _, err := e.HandOutAs(id, 0, wf.Coordinator{Harness: "codex", Session: "coord-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := e.Status(id); err != nil {
+		t.Fatal(err)
+	} else if len(st.Units) != 1 || st.Units[0].State != "quiet" {
+		t.Fatalf("at 40m (25m inside silent tool): state = %+v, want quiet", st.Units)
+	}
+	if preEv, err := e.Wait(id, 0, time.Millisecond); err != nil {
+		t.Fatal(err)
+	} else if evs := eventsOf(preEv, wf.EventStall); len(evs) != 0 {
+		t.Fatalf("tool-quiet unit must not emit EventStall: %+v", evs)
 	}
 
 	// Tool finishes at t=40m -> model turn starts; 19m quiet -> still running; 21m quiet -> stalled!
@@ -201,12 +218,19 @@ func TestHeadlessCodexEphemeralForkStallAndToolSuppression(t *testing.T) {
 		`{"type":"turn.started"}`,
 		`{"type":"item.started","item":{"id":"cmd-1","type":"command_execution","command":"go test -count=1 ./..."}}`,
 	)
-	*now = start.Add(35 * time.Minute) // past both 20m StallDefault and 30m FetchedLease
+	*now = start.Add(20 * time.Minute) // 19m inside command_execution (< 20m ToolQuietAfter)
 	if _, err := e.HandOutAs(id, 0, co); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := e.Status(id); st.Units[0].State != "running" {
-		t.Fatalf("at 35m inside command_execution: state = %q, want running", st.Units[0].State)
+		t.Fatalf("at 20m (19m inside command_execution): state = %q, want running", st.Units[0].State)
+	}
+	*now = start.Add(35 * time.Minute) // 34m inside silent command_execution -> quiet (not stalled)
+	if _, err := e.HandOutAs(id, 0, co); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := e.Status(id); st.Units[0].State != "quiet" {
+		t.Fatalf("at 35m inside silent command_execution: state = %q, want quiet", st.Units[0].State)
 	}
 
 	// Command completes at t=35m -> model turn starts -> stalls at t=56m.
@@ -245,17 +269,24 @@ func TestHeadlessClaudeToolVsModelTurnStall(t *testing.T) {
 	out := proc.outPath()
 	start := *now
 
-	// Long Bash tool_use for 35m -> never stalled.
+	// Bash tool_use stays running inside 20m ToolQuietAfter, then surfaces as quiet (never stalled).
 	writeAt(t, out, start.Add(time.Minute),
 		`{"type":"system","subtype":"init","session_id":"cl-1"}`,
 		`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"cargo test"}}]}}`,
 	)
-	*now = start.Add(35 * time.Minute)
+	*now = start.Add(20 * time.Minute)
 	if _, err := e.HandOutAs(id, 0, wf.Coordinator{Harness: "codex", Session: "coord-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := e.Status(id); st.Units[0].State != "running" {
-		t.Fatalf("at 35m inside Bash tool_use: state = %q, want running", st.Units[0].State)
+		t.Fatalf("at 20m (19m inside Bash tool_use): state = %q, want running", st.Units[0].State)
+	}
+	*now = start.Add(35 * time.Minute)
+	if _, err := e.HandOutAs(id, 0, wf.Coordinator{Harness: "codex", Session: "coord-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := e.Status(id); st.Units[0].State != "quiet" {
+		t.Fatalf("at 35m inside silent Bash tool_use: state = %q, want quiet", st.Units[0].State)
 	}
 
 	// Tool finishes -> model turn hangs 21m -> stalled.
@@ -424,13 +455,21 @@ func TestNativeSubagentToolSuppressionAndModelTurnStall(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// 35m in tool execution -> never stalled or quiet!
-			now = now.Add(35 * time.Minute)
+			// 19m in tool execution (< 20m ToolQuietAfter) -> stays running;
+			// 35m in silent tool execution -> quiet (not stalled); tool finish restores running.
+			now = now.Add(19 * time.Minute)
 			if _, err := e.HandOut(id, 0); err != nil {
 				t.Fatal(err)
 			}
 			if st, _ := e.Status(id); st.Units[0].State != "running" {
-				t.Fatalf("%s at 35m inside tool: state = %q, want running", tc.harness, st.Units[0].State)
+				t.Fatalf("%s at 19m inside tool: state = %q, want running", tc.harness, st.Units[0].State)
+			}
+			now = now.Add(16 * time.Minute)
+			if _, err := e.HandOut(id, 0); err != nil {
+				t.Fatal(err)
+			}
+			if st, _ := e.Status(id); st.Units[0].State != "quiet" {
+				t.Fatalf("%s at 35m inside silent tool: state = %q, want quiet", tc.harness, st.Units[0].State)
 			}
 
 			// Tool finishes -> model turn starts at t=35m -> 19m quiet still running -> 21m quiet stalls!

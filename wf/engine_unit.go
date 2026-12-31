@@ -174,10 +174,12 @@ type unit struct {
 	// not yet applied (its degraded record and its loss or failure follow);
 	// ResumedAt is the transcript's mtime when it answered resume, so the same
 	// end is not offered again before the child writes.
-	RecoveryAnswer string `json:",omitempty"`
-	RecoveryCause  string `json:",omitempty"` // the answered offer's cause
-	RecoveryEnded  string `json:",omitempty"` // the answered offer's headless end kind (e.g. "limit")
-	RecoveryClass  string `json:",omitempty"` // give-up: operator-chosen OutcomeClass override
+	RecoveryAnswer      string `json:",omitempty"`
+	RecoveryCause       string `json:",omitempty"` // the answered offer's cause
+	RecoveryEnded       string `json:",omitempty"` // the answered offer's headless end kind (e.g. "limit")
+	RecoveryInterrupted bool   `json:",omitempty"` // the answered offer came from an explicit interrupt
+	InterruptPending    string `json:",omitempty"` // recorded interrupt cause while the child process group drains
+	RecoveryClass       string `json:",omitempty"` // give-up: operator-chosen OutcomeClass override
 	// RecoveryRecorded: the answer's degraded record is journaled; the
 	// answer stays pending until its loss or failure is.
 	RecoveryRecorded bool   `json:",omitempty"`
@@ -539,7 +541,8 @@ func (in *instance) endUnit(st *runState, to UnitState) {
 	if in.Unit == nil || in.Unit.State.terminal() {
 		return
 	}
-	in.Unit.Recovery, in.Unit.RecoveryAnswer, in.Unit.RecoveryRecorded = nil, "", false // an open offer ends with its unit
+	in.Unit.Recovery, in.Unit.RecoveryAnswer, in.Unit.RecoveryRecorded, in.Unit.RecoveryInterrupted = nil, "", false, false // an open offer ends with its unit
+	in.Unit.InterruptPending = ""
 	in.Unit.State = to
 	st.retire(in.Unit, to.String())
 	in.Unit.PendingResume, in.Unit.ResumeClaim = nil, ""
@@ -661,6 +664,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		}
 		hs := *d
 		u.Headless, u.HeadlessAt = &hs, r.At
+		u.RecoveryInterrupted, u.RecoveryEnded, u.InterruptPending = false, "", ""
 		if d.Pid > 0 && u.firstHeadlessAt.IsZero() {
 			u.firstHeadlessAt = r.At
 		}
@@ -784,7 +788,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 				u.State = UnitRunning
 			}
 			switch d.By {
-			case "coordinator":
+			case "coordinator", "operator":
 				u.Unprogressed, u.Answered = d.Unprogressed, true
 				if d.Note != "" {
 					u.Observed = d.Note
@@ -820,6 +824,9 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			}
 			u.AskedAt = r.At
 			u.Asks++
+		case "interrupted":
+			u.BeatAt = r.At
+			u.InterruptPending = cmp.Or(d.Note, "interrupted")
 		case "died":
 			u.BeatAt = r.At
 		default:
@@ -842,14 +849,15 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			if d.UnitUsage != nil && wasClaimed && u.Claim != nil && !u.waveClaim() {
 				st.recordUnitUsageWith(in, u, *d.UnitUsage, UnitOutcomeLost, openRefusals, r.At, false)
 			}
-			if d.Cause != LostCauseStopped && d.Cause != LostCauseGatewayLost {
+			if d.Cause != LostCauseStopped && d.Cause != LostCauseGatewayLost && d.Cause != LostCauseInterrupted {
 				if in.Lost == nil {
 					in.Lost = map[string]int{}
 				}
 				in.Lost[u.State.String()]++
 			}
 		}
-		u.Recovery, u.RecoveryAnswer, u.RecoveryRecorded = nil, "", false
+		u.Recovery, u.RecoveryAnswer, u.RecoveryRecorded, u.RecoveryInterrupted = nil, "", false, false
+		u.InterruptPending = ""
 		u.PendingResume, u.ResumeClaim = nil, ""
 		in.LastRefusedUnit = ""
 		if d.Cause == LostCauseForkMCPMismatch {

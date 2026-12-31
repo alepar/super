@@ -323,6 +323,7 @@ func TestScrubbedEnv(t *testing.T) {
 	in := []string{"CLAUDECODE=1", "CLAUDE_CODE_SESSION_ID=s", "CLAUDE_CODE_MESSAGING_TOKEN=t", "CLAUDE_CONFIG_DIR=/p", "CLAUDE_PID=9", "CLAUDE_CODE_OAUTH_TOKEN=o",
 		"CODEX_THREAD_ID=x", "CODEX_SESSION_ID=x", "CODEX_SANDBOX_NETWORK_DISABLED=1", "CODEX_HOME=/c",
 		"ANTIGRAVITY_CONVERSATION_ID=a", "ANTIGRAVITY_APP_DATA_DIR=/d", "ANTIGRAVITY_SIDECAR_UI_TOKEN=u",
+		harness.ParentVar + "=claude:s", harness.ClaimVar + "=c", harness.HandleVar + "=wf-0123456789abcdef", harness.SettleFileVar + "=/tmp/s",
 		"HERDR_PANE_ID=p", "PI_SESSION_ID=pi", "HERMES_SESSION_ID=h", "PATH=/bin"}
 	got := harness.ScrubbedEnv(in, append(harness.HeadlessScrub(), "HERDR_*"))
 	want := []string{"CLAUDE_CONFIG_DIR=/p", "CLAUDE_CODE_OAUTH_TOKEN=o", "CODEX_HOME=/c", "PATH=/bin"}

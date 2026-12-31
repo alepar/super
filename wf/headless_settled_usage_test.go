@@ -1,11 +1,13 @@
 package wf_test
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"strings"
 	"testing"
 
+	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
 )
 
@@ -45,7 +47,11 @@ func (p *streamProc) Stop(h wf.HeadlessStartedData) error {
 	return nil
 }
 
-func (p *streamProc) Sandboxed() string { return "" }
+func (p *streamProc) Sandboxed() string                      { return "" }
+func (p *streamProc) CanMessage(wf.HeadlessStartedData) bool { return false }
+func (p *streamProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 type (
 	hsStep1 struct{}

@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -46,7 +47,11 @@ func (p *earlySettleCaptureProc) Stop(hs HeadlessStartedData) error {
 	p.exited[hs.Status] = true
 	return nil
 }
-func (p *earlySettleCaptureProc) Sandboxed() string { return "" }
+func (p *earlySettleCaptureProc) Sandboxed() string                   { return "" }
+func (p *earlySettleCaptureProc) CanMessage(HeadlessStartedData) bool { return false }
+func (p *earlySettleCaptureProc) SendMessage(context.Context, HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func TestEarlySettleEngineEligibilityAndMarker(t *testing.T) {
 	type outT struct {

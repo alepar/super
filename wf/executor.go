@@ -573,6 +573,9 @@ type UnitStatus struct {
 	// HERDR_THREADS_CHILD_LABEL it is an advisory label. Use
 	// herdr-threads seat sessions to resolve it to a child binding ID.
 	Handle string `json:",omitempty"`
+	// LiveMessage reports whether the live supervised headless child currently
+	// accepts in-process stdio messages via Engine.MessageWith / wf message.
+	LiveMessage bool `json:",omitempty"`
 }
 
 // JournalKind is the closed set of journal record kinds.
@@ -1061,6 +1064,7 @@ type RecoveryView struct {
 	// when the offer is of a child the engine started that ended without
 	// done or failed; "" for every other offer (a native child, a failure).
 	Headless      string            `json:"headless,omitempty"`
+	Interrupted   bool              `json:"interrupted,omitempty"`
 	Stream        string            `json:"stream,omitempty"`
 	Ended         string            `json:"ended,omitempty"`
 	EndDetail     string            `json:"endDetail,omitempty"`
@@ -1088,6 +1092,7 @@ type RecoveryOfferedData struct {
 	// Stream, Ended, EndDetail, LimitResets, ExitCode, ErrLog and StreamTail:
 	// a headless child's own report, as RecoveryView documents them.
 	Headless      string    `json:",omitempty"`
+	Interrupted   bool      `json:",omitempty"`
 	Stream        string    `json:",omitempty"`
 	Ended         string    `json:",omitempty"`
 	EndDetail     string    `json:",omitempty"`
@@ -1125,6 +1130,26 @@ type RecoverOptions struct {
 	// ResumeText is extra operator text journaled and surfaced to the resumed
 	// child when answering RecoveryResume.
 	ResumeText string
+}
+
+// InterruptOptions configures Engine.InterruptWith when stopping one live
+// headless child cleanly into recovery.
+type InterruptOptions struct {
+	// Reason is why the child was interrupted, recorded in its recovery cause.
+	Reason string
+	// ResumeText, when non-empty, atomically answers the opened recovery offer
+	// with RecoveryResume and passes this guidance to the resumed child.
+	ResumeText string
+}
+
+// InterruptResult reports the outcome of Engine.Interrupt / Engine.InterruptWith.
+type InterruptResult struct {
+	Unit          string `json:"unit"`
+	Harness       string `json:"harness"`
+	Pid           int    `json:"pid,omitempty"`
+	ResumeSession string `json:"resumeSession,omitempty"`
+	Resumed       bool   `json:"resumed,omitempty"`
+	Summary       string `json:"summary"`
 }
 
 // The recovery choices.
@@ -2027,10 +2052,11 @@ type PromptFetchedData struct {
 // stalled (the engine saw a model turn go quiet past the class threshold),
 // quiet (an unobservable unit passed its lease without a sign of life), asked
 // (a blocking next put the check question to the coordinator: the clock of its
-// rechecks) or died, and who reported it.
+// rechecks), interrupted (an explicit interrupt requested stop and drain of the
+// child process group) or died, and who reported it.
 type HeartbeatData struct {
 	Name    string
-	Status  string    // "active", "stalled", "quiet", "asked" or "died"
+	Status  string    // "active", "stalled", "quiet", "asked", "interrupted" or "died"
 	By      string    `json:",omitempty"`
 	Expires time.Time `json:",omitzero"`
 	// Written is the transcript write a by-transcript heartbeat reports; zero
@@ -2091,6 +2117,10 @@ const (
 	// LostCauseGatewayLost is a gateway-bound headless child lost because its
 	// attached MCP gateway became unhealthy or lost its open run state.
 	LostCauseGatewayLost = "gateway lost"
+	// LostCauseInterrupted is a live headless child explicitly interrupted into
+	// recovery and subsequently restarted. It spends no retry and is exempt
+	// from the lost cap.
+	LostCauseInterrupted = "interrupted"
 )
 
 // WithdrawnData is the payload of withdrawn: a pending or handed unit that left

@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/alepar/super/harness"
 )
 
 type (
@@ -101,7 +104,11 @@ func (p *ssProcess) Stop(HeadlessStartedData) error {
 	p.stopped++
 	return nil
 }
-func (*ssProcess) Sandboxed() string { return "" }
+func (*ssProcess) Sandboxed() string                   { return "" }
+func (*ssProcess) CanMessage(HeadlessStartedData) bool { return false }
+func (*ssProcess) SendMessage(context.Context, HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 type ssRun struct {
 	e     *Engine

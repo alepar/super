@@ -106,6 +106,10 @@ func (c *cycle) expireTimers() error {
 			if err := c.stall(in, d); err != nil {
 				return err
 			}
+		case deadlineToolQuiet:
+			if err := c.toolQuietExpired(in, d); err != nil {
+				return err
+			}
 		case deadlineEffectPoll, deadlineEffectMax:
 			// Journaled by the detached-effect path.
 		case deadlineStallRecheck:

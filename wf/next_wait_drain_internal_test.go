@@ -1,11 +1,14 @@
 package wf
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/alepar/super/harness"
 )
 
 type internalHangHeadlessProc struct {
@@ -49,7 +52,11 @@ func (p *internalHangHeadlessProc) Stop(h HeadlessStartedData) error {
 	return nil
 }
 
-func (p *internalHangHeadlessProc) Sandboxed() string { return "" }
+func (p *internalHangHeadlessProc) Sandboxed() string                   { return "" }
+func (p *internalHangHeadlessProc) CanMessage(HeadlessStartedData) bool { return false }
+func (p *internalHangHeadlessProc) SendMessage(context.Context, HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func TestDrainEndedHeadlessAndNextWaitClampToJournalLockDeadline(t *testing.T) {
 	type (

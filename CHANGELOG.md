@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- Add live coordinator-to-worker stdio messaging via `message <run> <unit> (--text <msg> | --stdin) [--interrupt] [--json]` and operator `dev message` (`Engine.Message`, `Engine.MessageWith`, `UnitStatus.LiveMessage`), backed by a `safefs`-anchored `<status>.ctl/` supervisor request/ack mailbox. Without `--interrupt`, messages gently steer or queue into the active headless session while keeping running tools alive; with `--interrupt`, the driver cancels the in-flight turn/tool in-process and immediately starts a follow-up turn. Confirmed deliveries append an `active` heartbeat note that clears `quiet`/`stalled` and rearms liveness windows, `next` shows a one-time `headless child controls` reference on each session's first headless offer, and `quiet`/`stalled` check-ins surface `message` commands ahead of `interrupt`.
+- Drive headless Codex (`SUPER_WF_CODEX_TRANSPORT=auto|app-server|exec`), Claude (`SUPER_WF_CLAUDE_TRANSPORT=auto|stream-json|pipe`), and Antigravity (`SUPER_WF_AGY_TRANSPORT=auto|acp|print`) launches over bidirectional stdio by default when supported (`codex app-server --stdio`, `claude -p --input-format stream-json --replay-user-messages`, and `agy acp --stdio`), with accurate multi-turn token usage accounting, structured Go-side `session/request_permission` policy evaluation for `agy acp` (`form.AgyPermissionRule`, rejecting shell chaining on `command(...)` rules), and automatic print-mode fallback when `skills=none` requires `--disable-slash-commands`.
+- Bound active-tool stall suppression at 20 minutes by default (`wf.DefaultToolQuietAfter`, configurable via `wf.EngineOptions.ToolQuietAfter`). When a live child stays inside a tool call with no new stream or transcript output past that bound, the unit enters `quiet` and surfaces check-in guidance through `next` and `drive` without terminating the child or spending retries; `heartbeat active` rearms another quiet window.
+- Add `interrupt <run> <unit> [--reason <text>] [--resume-text <text>]` and operator `dev interrupt` (`Engine.Interrupt`, `Engine.InterruptWith`) to stop and drain one live headless child's process group through its supervisor without disturbing sibling units, opening a coordinator-interrupted recovery offer (`RecoveryView.Interrupted`, exempt from `LostCap` on `restart`, or queued immediately for in-place session resume when `--resume-text` is passed on a resumable session).
+- Always mint a fresh opaque `wf-<16hex>` process handle on every headless worker launch and in-place resume, scrub inherited `SUPER_WF_HANDLE` (`harness.HandleVar`), export `SUPER_WF_HANDLE` alongside `SUPER_WF_PARENT` (copying the same value to `--child-handle-env NAME` when configured), scrub inherited `SUPER_WF_PARENT`/`SUPER_WF_CLAIM`/`SUPER_WF_HANDLE` on 1-turn `SeedShared` bridge seeds while re-exporting only the run's valid `SUPER_WF_PARENT` marker (without minting a seed handle), strip all three across `fanout` boundaries, and display `handle=wf-…` in text `status` (`wf.RenderStatus`) in addition to `Units[].Handle` in `status --json`.
+
+### Upgrading
+
+- Historical journals remain supported. `interrupt` and `dev interrupt` record `heartbeat` status `"interrupted"`, which `v0.51.0` and earlier journal readers reject as unknown (`ErrCorruptJournal`); do not read or drive a run with an older engine binary after recording an interrupt.
+
 ## v0.51.0
 
 The Go module is `github.com/alepar/super` at tag `v0.51.0`. GitHub plugin installs use `plugin-v0.51.0`.

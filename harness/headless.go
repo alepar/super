@@ -29,6 +29,10 @@ const ParentVar = "SUPER_WF_PARENT"
 // ClaimVar names the claim token a headless child was started for.
 const ClaimVar = "SUPER_WF_CLAIM"
 
+// HandleVar names the opaque non-secret process handle ("wf-<16hex>") the
+// engine's spawn verb mints for each headless child launch.
+const HandleVar = "SUPER_WF_HANDLE"
+
 // SettleFileVar names the settled marker file path watched by early-settle
 // hooks (e.g. Claude PostToolUse) once wf done or terminal wf failed commits.
 const SettleFileVar = "SUPER_WF_SETTLE_FILE"
@@ -120,8 +124,9 @@ type HeadlessCapabilities struct {
 	InitMCPStatus Capability
 	InitToolList  Capability
 
-	// Lifecycle
+	// Lifecycle & live messaging
 	EarlySettle Capability
+	LiveMessage Capability
 }
 
 // StreamAccounting describes whether a harness's forked/resumed event stream
@@ -206,9 +211,72 @@ type UnsupportedOption struct {
 // session driven by the supervisor. Credentials MUST NEVER appear in Config;
 // pass secrets via LaunchPlan.Env.
 type LaunchDriver struct {
-	Harness string          `json:"harness"`
-	Kind    string          `json:"kind"`
-	Config  json.RawMessage `json:"config,omitempty"`
+	Harness     string          `json:"harness"`
+	Kind        string          `json:"kind"`
+	Config      json.RawMessage `json:"config,omitempty"`
+	LiveMessage bool            `json:"liveMessage,omitempty"`
+}
+
+// DriveMessage is one live coordinator or operator message delivered to a
+// protocol-driven supervised headless child over stdio.
+type DriveMessage struct {
+	ID        string    `json:"id"`
+	Text      string    `json:"text"`
+	Interrupt bool      `json:"interrupt,omitempty"`
+	SentAt    time.Time `json:"sentAt,omitzero"`
+}
+
+// DriveMessageAck is the driver's or supervisor's acknowledgement of one
+// DriveMessage.
+type DriveMessageAck struct {
+	ID       string `json:"id"`
+	OK       bool   `json:"ok"`
+	Delivery string `json:"delivery,omitempty"` // "steered" | "queued" | "interrupted_and_sent" | "started_turn"
+	Code     string `json:"code,omitempty"`     // "ended" | "unsupported" | "rpc_error" | "timeout"
+	Error    string `json:"error,omitempty"`
+}
+
+// DriveMessageDelivery pairs an inbound DriveMessage with a reply channel back
+// to the supervisor.
+type DriveMessageDelivery struct {
+	Message DriveMessage
+	Reply   chan<- DriveMessageAck
+}
+
+// Respond delivers ack on d.Reply without blocking if the caller has moved on.
+func (d DriveMessageDelivery) Respond(ack DriveMessageAck) {
+	if d.Reply == nil {
+		return
+	}
+	if ack.ID == "" {
+		ack.ID = d.Message.ID
+	}
+	select {
+	case d.Reply <- ack:
+	default:
+	}
+}
+
+func drainUnreadLiveMessages(ch <-chan DriveMessageDelivery) {
+	if ch == nil {
+		return
+	}
+	for {
+		select {
+		case del, ok := <-ch:
+			if !ok {
+				return
+			}
+			del.Respond(DriveMessageAck{
+				ID:    del.Message.ID,
+				OK:    false,
+				Code:  "ended",
+				Error: "driver exited",
+			})
+		default:
+			return
+		}
+	}
 }
 
 // LaunchPlan is the command vector, extra environment bindings, optional
@@ -226,12 +294,13 @@ type LaunchPlan struct {
 type HeadlessDriveIO struct {
 	Kind        string
 	Config      json.RawMessage
-	Brief       io.Reader      // prompt/brief file (.brief)
-	ChildStdin  io.WriteCloser // pipe to child's stdin
-	ChildStdout io.Reader      // pipe from child's stdout
-	StreamOut   io.Writer      // normalized JSONL output (.stdout)
-	Log         io.Writer      // diagnostic log (.stderr)
-	SettledPath string         // early-settle marker path (<status>.settled), empty when disabled
+	Brief       io.Reader                   // prompt/brief file (.brief)
+	ChildStdin  io.WriteCloser              // pipe to child's stdin
+	ChildStdout io.Reader                   // pipe from child's stdout
+	StreamOut   io.Writer                   // normalized JSONL output (.stdout)
+	Log         io.Writer                   // diagnostic log (.stderr)
+	SettledPath string                      // early-settle marker path (<status>.settled), empty when disabled
+	Messages    <-chan DriveMessageDelivery // optional live coordinator messages (nil when disabled)
 	// OnInit, when non-nil, is called synchronously by the driver after
 	// emitting the byte-0 init event to StreamOut and before starting the
 	// model turn, passing the observed HeadlessInit reading directly.
@@ -527,6 +596,7 @@ func validateHeadless(name string, hl Headless) error {
 		{"InitMCPStatus", caps.InitMCPStatus},
 		{"InitToolList", caps.InitToolList},
 		{"EarlySettle", caps.EarlySettle},
+		{"LiveMessage", caps.LiveMessage},
 	}
 	for _, chk := range checks {
 		if err := validateCapability(name, chk.field, chk.cap); err != nil {
@@ -643,10 +713,10 @@ func HeadlessLoginArgv(hl Headless, bin string) ([]string, func([]byte, int) boo
 
 // HeadlessScrub returns every environment variable pattern scrubbed from
 // headless children (every registered harness's markers, ParentVar, ClaimVar,
-// SettleFileVar, and every headless harness's IdentityVars).
+// HandleVar, SettleFileVar, and every headless harness's IdentityVars).
 func HeadlessScrub() []string {
 	registryRead.Store(true)
-	out := append(MarkerNames(), ParentVar, ClaimVar, SettleFileVar)
+	out := append(MarkerNames(), ParentVar, ClaimVar, HandleVar, SettleFileVar)
 	for _, a := range registry {
 		if hl := a.Headless(); hl != nil {
 			out = append(out, hl.Spec().Env.IdentityVars...)
@@ -786,6 +856,7 @@ func (codexHeadless) Spec() HeadlessSpec {
 			InitMCPStatus:   Native("codex app-server --stdio emits normalized byte-0 init from mcpServerStatus/list (older binaries or --headless-profile fall back to codex exec --json without init visibility)"),
 			InitToolList:    Native("codex app-server --stdio emits observed MCP tools and per-server tool counts from mcpServerStatus/list (codex exec fallback omits tool inventory)"),
 			EarlySettle:     Native("app-server driver interrupts the turn cleanly when the settled marker is present; codex exec falls back to natural turn end"),
+			LiveMessage:     Native("app-server --stdio driver supports live in-process turn/steer and turn/interrupt + turn/start over supervisor control mailbox (codex exec fallback requires interrupt into recovery)"),
 		},
 		Accounting: StreamAccounting{
 			CumulativeTokens:   true,
@@ -1080,6 +1151,7 @@ func (claudeHeadless) Spec() HeadlessSpec {
 			InitMCPStatus:   Native("byte-0 system/init reports per-server mcp_servers connection status"),
 			InitToolList:    Native("byte-0 system/init reports full observed tools array and per-server tool counts"),
 			EarlySettle:     Native("PostToolUse Bash hook stops before the next model turn when the settled marker is present"),
+			LiveMessage:     Native("claude --input-format stream-json driver supports live user messages and control_request interrupt; pipe fallback does not"),
 		},
 		Accounting: StreamAccounting{
 			CumulativeTokens:   false,
@@ -1258,11 +1330,15 @@ func ceilMillis(d time.Duration) int64 {
 	return ms
 }
 
-func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchPlan, error) {
+func (h claudeHeadless) BuildLaunch(ctx LaunchContext, req HeadlessSpawn) (LaunchPlan, error) {
 	if err := req.Validate(); err != nil {
 		return LaunchPlan{}, err
 	}
 	bin := cmp.Or(req.Bin, "claude")
+	useStreamDriver, err := selectClaudeTransport(ctx, req, bin)
+	if err != nil {
+		return LaunchPlan{}, err
+	}
 	unsup := UnsupportedFor(h, req)
 
 	argv := []string{bin, "-p"}
@@ -1363,6 +1439,15 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	if extraTmp := extraTmpDir(req.TmpDir, req.StateDir); extraTmp != "" {
 		argv = append(argv, "--add-dir", extraTmp)
 	}
+	var driver *LaunchDriver
+	if useStreamDriver {
+		argv = append(argv, "--input-format", "stream-json", "--replay-user-messages")
+		driver = &LaunchDriver{
+			Harness:     "claude",
+			Kind:        claudeDriverKindStreamJSON,
+			LiveMessage: true,
+		}
+	}
 	argv = append(argv, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--allowedTools")
 	if req.WF != "" {
 		argv = append(argv, "Bash("+req.WF+" *)")
@@ -1379,12 +1464,13 @@ func (h claudeHeadless) BuildLaunch(_ LaunchContext, req HeadlessSpawn) (LaunchP
 	return LaunchPlan{
 		Argv:        append(argv, normalizeClaudeToolRules(req.Tools.AllowedTools, knownServers)...),
 		Env:         launchEnv,
+		Driver:      driver,
 		Unsupported: unsup,
 	}, nil
 }
 
-func (claudeHeadless) DriveLaunch(context.Context, HeadlessDriveIO) error {
-	return errors.New("claude headless does not use a supervisor protocol driver")
+func (claudeHeadless) DriveLaunch(ctx context.Context, dio HeadlessDriveIO) error {
+	return driveClaudeLaunch(ctx, dio)
 }
 func (claudeHeadless) ReadStream(ctx StreamReadContext, stdout string) HeadlessReading {
 	return claudeHeadlessReadWith(stdout, ctx.ForkParentContext)

@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/alepar/super/childenv"
+	"github.com/alepar/super/form"
 	"github.com/alepar/super/harness"
 	"github.com/alepar/super/internal/safefs"
 )
@@ -42,6 +45,11 @@ var headlessStartWait = 10 * time.Second
 // end of the child's group.
 const headlessPoll = 200 * time.Millisecond
 
+// headlessControlPoll is how often the supervisor checks <status>.ctl for
+// inbound live coordinator messages when LiveMessage is active (a var: a test
+// seam).
+var headlessControlPoll = 50 * time.Millisecond
+
 // driverExitGrace is how long the supervisor waits for a protocol-driven child
 // process to exit on its own after its driver closes stdin cleanly before
 // nudging it with SIGINT (a var: a test seam).
@@ -66,6 +74,9 @@ type headlessStatus struct {
 	// Exited alone says only that the child itself exited: its tool
 	// processes may still run, while the supervisor stops them.
 	Quiet bool `json:",omitempty"`
+	// LiveMessage reports that this supervised child runs under a protocol
+	// driver with an active <status>.ctl live-message mailbox.
+	LiveMessage bool `json:",omitempty"`
 	// MCPFailed records MCP servers that failed initialization in the child's
 	// byte-0 init event when init health checking is enabled.
 	MCPFailed []harness.HeadlessMCPServer `json:",omitempty"`
@@ -309,6 +320,68 @@ func headlessStopPath(status string) string { return status + ".stop" }
 // or terminal wf failed commits, watched by early-settle hooks/drivers.
 func headlessSettledPath(status string) string { return status + ".settled" }
 
+// headlessControlDirPath is the supervisor's live-message mailbox directory
+// (<status>.ctl), created when LaunchDriver.LiveMessage is true.
+func headlessControlDirPath(status string) string { return status + ".ctl" }
+
+type controlReqEntry struct {
+	reqName string
+	id      string
+}
+
+type inFlightControlReq struct {
+	reqName string
+	id      string
+	replyCh chan harness.DriveMessageAck
+}
+
+func listPendingControlReqs(ctlDir *safefs.Dir) ([]controlReqEntry, error) {
+	names, err := ctlDir.Readdirnames()
+	if err != nil {
+		return nil, err
+	}
+	var entries []controlReqEntry
+	for _, name := range names {
+		_, id, err := form.ParseControlReqName(name)
+		if err != nil {
+			continue
+		}
+		entries = append(entries, controlReqEntry{reqName: name, id: id})
+	}
+	slices.SortFunc(entries, func(a, b controlReqEntry) int {
+		return cmp.Compare(a.reqName, b.reqName)
+	})
+	return entries, nil
+}
+
+func writeControlAck(ctlDir *safefs.Dir, id string, ack harness.DriveMessageAck) error {
+	ack.ID = cmp.Or(ack.ID, id)
+	raw, err := json.Marshal(ack)
+	if err != nil {
+		return err
+	}
+	return ctlDir.WriteFileAtomic(form.FormatControlAckName(id), raw, 0o600, false)
+}
+
+func sweepEndedControlReqs(ctlDir *safefs.Dir) {
+	if ctlDir == nil {
+		return
+	}
+	entries, err := listPendingControlReqs(ctlDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		_ = writeControlAck(ctlDir, ent.id, harness.DriveMessageAck{
+			ID:    ent.id,
+			OK:    false,
+			Code:  "ended",
+			Error: "headless child already ended",
+		})
+		_ = ctlDir.Remove(ent.reqName)
+	}
+}
+
 // startSupervised starts this binary as the supervisor of argv in its own
 // session, its diagnostics appended to the child's stderr file, and waits
 // for it to record the child's start.
@@ -344,7 +417,7 @@ func startSupervisedWithCleanup(argv, env []string, dir, stdin, stdout, stderr, 
 	}
 	defer supDir.Close()
 
-	for _, name := range []string{statusBase, statusBase + ".alive", statusBase + ".stop", statusBase + ".settled"} {
+	for _, name := range []string{statusBase, statusBase + ".alive", statusBase + ".stop", statusBase + ".settled", statusBase + ".ctl"} {
 		if err := supDir.RemoveTree(name); err != nil {
 			return 0, 0, err
 		}
@@ -742,6 +815,17 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 	}
 	defer errf.Close()
 
+	var ctlDir *safefs.Dir
+	var driverMsgCh chan harness.DriveMessageDelivery
+	if driverHL != nil && drv.LiveMessage {
+		ctlDir, err = safefs.OpenDir(statusRoot, headlessControlDirPath(status), true, 0o700)
+		if err != nil {
+			return fail(err)
+		}
+		defer ctlDir.Close()
+		driverMsgCh = make(chan harness.DriveMessageDelivery, 1)
+	}
+
 	var inR, inW, outR, outW *os.File
 	var closeStdinOnce sync.Once
 	closeChildStdin := func() {
@@ -787,7 +871,7 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		_ = outW.Close()
 	}
 	pid := cmd.Process.Pid
-	running := headlessStatus{Pid: pid, Start: procStart(pid)}
+	running := headlessStatus{Pid: pid, Start: procStart(pid), LiveMessage: ctlDir != nil}
 	_ = supDir.Touch(aliveBase, 0o600)
 	if err := writeHeadlessStatusDir(supDir, statusBase, running); err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
@@ -840,6 +924,7 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 				StreamOut:   out,
 				Log:         errf,
 				SettledPath: headlessSettledPath(status),
+				Messages:    driverMsgCh,
 				OnInit:      syncOnInit,
 			})
 		}()
@@ -847,6 +932,18 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 
 	tick := time.NewTicker(headlessPoll)
 	defer tick.Stop()
+	var ctlTick *time.Ticker
+	var ctlTickCh <-chan time.Time
+	if ctlDir != nil {
+		ctlTick = time.NewTicker(headlessControlPoll)
+		defer ctlTick.Stop()
+		ctlTickCh = ctlTick.C
+	}
+	var inFlight *inFlightControlReq
+	var inFlightReplyCh <-chan harness.DriveMessageAck
+	var idleCtlModTime time.Time
+	hasIdleCtlModTime := false
+
 	childExited, exitRecorded, lastBeat := false, false, time.Now()
 	childCode := 0
 	var driverErr error
@@ -864,6 +961,81 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			graceTimer.Stop()
 		}
 	}()
+
+	drainControlOnEnd := func() {
+		if ctlDir == nil {
+			return
+		}
+		if inFlight != nil {
+			select {
+			case ack := <-inFlight.replyCh:
+				_ = writeControlAck(ctlDir, inFlight.id, ack)
+			default:
+				_ = writeControlAck(ctlDir, inFlight.id, harness.DriveMessageAck{
+					ID:    inFlight.id,
+					OK:    false,
+					Code:  "ended",
+					Error: "headless child ended before processing message",
+				})
+			}
+			_ = ctlDir.Remove(inFlight.reqName)
+			inFlight = nil
+			inFlightReplyCh = nil
+		}
+		sweepEndedControlReqs(ctlDir)
+	}
+
+	dispatchNextControlReq := func(forceScan bool) {
+		if ctlDir == nil || driverMsgCh == nil || inFlight != nil || driverFinished || childExited || !termAt.IsZero() {
+			return
+		}
+		modTime, modErr := ctlDir.ModTime()
+		if !forceScan && modErr == nil && hasIdleCtlModTime && modTime.Equal(idleCtlModTime) {
+			return
+		}
+		hasIdleCtlModTime = false
+		entries, err := listPendingControlReqs(ctlDir)
+		if err != nil {
+			return
+		}
+		for _, ent := range entries {
+			raw, rerr := ctlDir.ReadFileNoFollow(ent.reqName)
+			if errors.Is(rerr, os.ErrNotExist) && !errors.Is(rerr, safefs.ErrUnsafePath) {
+				continue
+			}
+			if rerr != nil {
+				_ = writeControlAck(ctlDir, ent.id, harness.DriveMessageAck{
+					ID:    ent.id,
+					OK:    false,
+					Code:  "invalid_request",
+					Error: rerr.Error(),
+				})
+				_ = ctlDir.Remove(ent.reqName)
+				continue
+			}
+			var msg harness.DriveMessage
+			if jerr := json.Unmarshal(raw, &msg); jerr != nil {
+				_ = writeControlAck(ctlDir, ent.id, harness.DriveMessageAck{
+					ID:    ent.id,
+					OK:    false,
+					Code:  "invalid_request",
+					Error: jerr.Error(),
+				})
+				_ = ctlDir.Remove(ent.reqName)
+				continue
+			}
+			msg.ID = ent.id
+			replyCh := make(chan harness.DriveMessageAck, 1)
+			driverMsgCh <- harness.DriveMessageDelivery{Message: msg, Reply: replyCh}
+			inFlight = &inFlightControlReq{reqName: ent.reqName, id: ent.id, replyCh: replyCh}
+			inFlightReplyCh = replyCh
+			return
+		}
+		if modErr == nil && time.Since(modTime) > 20*time.Millisecond {
+			idleCtlModTime = modTime
+			hasIdleCtlModTime = true
+		}
+	}
 
 	stopChild := func() {
 		cancelDriver()
@@ -952,6 +1124,7 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 		end = running
 		end.Exited, end.Code, end.At = true, finalCode, time.Now()
 		exitRecorded = true
+		drainControlOnEnd()
 		if err := writeHeadlessStatusDir(supDir, statusBase, end); err != nil {
 			fmt.Fprintf(stderr, "%s: %v\n", HeadlessSupervisorVerb, err)
 		}
@@ -965,6 +1138,20 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			} else {
 				req.reply <- nil
 			}
+		case ack := <-inFlightReplyCh:
+			if inFlight != nil && ctlDir != nil {
+				_ = writeControlAck(ctlDir, inFlight.id, ack)
+				_ = ctlDir.Remove(inFlight.reqName)
+			}
+			inFlight = nil
+			inFlightReplyCh = nil
+			dispatchNextControlReq(true)
+		case <-ctlTickCh:
+			if driverFinished || childExited || !termAt.IsZero() {
+				sweepEndedControlReqs(ctlDir)
+			} else {
+				dispatchNextControlReq(false)
+			}
 		case code := <-done:
 			done = nil
 			childExited = true
@@ -975,6 +1162,7 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			driverFinished = true
 			driverErr = err
 			closeChildStdin()
+			drainControlOnEnd()
 			if err == nil && !initChecked && pol.active() && !stopRequested {
 				checkDriverInit(driverHL.ReadInit(stdout), true)
 			}
@@ -1006,6 +1194,7 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			// The whole group is gone, by an observation that succeeded
 			// (groupMembers is true for a group that could not be
 			// observed): only now is the launch quiet.
+			drainControlOnEnd()
 			cleanupTmp()
 			end.Quiet = true
 			if err := writeHeadlessStatusDir(supDir, statusBase, end); err != nil {

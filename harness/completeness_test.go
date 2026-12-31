@@ -170,7 +170,7 @@ func sameLaunchDriver(a, b *LaunchDriver) bool {
 	if a == nil {
 		return true
 	}
-	return a.Harness == b.Harness && a.Kind == b.Kind && bytes.Equal(bytes.TrimSpace(a.Config), bytes.TrimSpace(b.Config))
+	return a.Harness == b.Harness && a.Kind == b.Kind && a.LiveMessage == b.LiveMessage && bytes.Equal(bytes.TrimSpace(a.Config), bytes.TrimSpace(b.Config))
 }
 
 func sameLaunchBehavior(a, b LaunchPlan) bool {
@@ -180,9 +180,13 @@ func sameLaunchBehavior(a, b LaunchPlan) bool {
 func TestHeadlessBuildLaunchContract(t *testing.T) {
 	ResetCodexMCPListCache()
 	ResetCodexAppServerProbeCache()
+	ResetClaudeStreamInputProbeCache()
+	ResetAgyACPProbeCache()
 	t.Cleanup(func() {
 		ResetCodexMCPListCache()
 		ResetCodexAppServerProbeCache()
+		ResetClaudeStreamInputProbeCache()
+		ResetAgyACPProbeCache()
 	})
 
 	mcpConfigPath := filepath.Join(t.TempDir(), "mcp.json")
@@ -593,6 +597,128 @@ func TestHeadlessBuildLaunchContract(t *testing.T) {
 		}
 		if !slices.Contains(plan.Argv, "exec") || !hasUnsupportedFeature(plan.Unsupported, "min-mcp-tools") {
 			t.Fatalf("fallback LaunchPlan must use codex exec and surface min-mcp-tools warning: %+v", plan)
+		}
+	})
+
+	t.Run("claude-stream-json", func(t *testing.T) {
+		ResetClaudeStreamInputProbeCache()
+		t.Cleanup(ResetClaudeStreamInputProbeCache)
+
+		cl := HeadlessFor("claude")
+		streamCtx := LaunchContext{
+			Dir: t.TempDir(),
+			RunCheck: func(argv, _ []string, _ string) ([]byte, int) {
+				if slices.Contains(argv, "--help") {
+					return []byte("Usage: claude [options]\n  --input-format <format>\n  --replay-user-messages\n"), 0
+				}
+				return nil, 1
+			},
+		}
+		plan, err := cl.BuildLaunch(streamCtx, HeadlessSpawn{
+			Workspace:   "/w",
+			StateDir:    "/s",
+			WF:          "/bin/wf",
+			SettledPath: "/s/unit.status.settled",
+		})
+		if err != nil {
+			t.Fatalf("claude stream-json BuildLaunch: %v", err)
+		}
+		if plan.Driver == nil || plan.Driver.Harness != "claude" || plan.Driver.Kind != claudeDriverKindStreamJSON || !plan.Driver.LiveMessage || plan.NoInitEvent {
+			t.Fatalf("claude stream-json LaunchPlan.Driver = %+v (NoInitEvent=%v), want claude/%s LiveMessage=true NoInitEvent=false",
+				plan.Driver, plan.NoInitEvent, claudeDriverKindStreamJSON)
+		}
+		inIdx := slices.Index(plan.Argv, "--input-format")
+		replayIdx := slices.Index(plan.Argv, "--replay-user-messages")
+		outIdx := slices.Index(plan.Argv, "--output-format")
+		if inIdx < 0 || inIdx+1 >= len(plan.Argv) || plan.Argv[inIdx+1] != "stream-json" || replayIdx != inIdx+2 || outIdx != replayIdx+1 {
+			t.Fatalf("expected --input-format stream-json --replay-user-messages immediately before --output-format: %v", plan.Argv)
+		}
+		if !slices.Contains(plan.Argv, "--settings") || !slices.Contains(plan.Env, SettleFileVar+"=/s/unit.status.settled") {
+			t.Fatalf("claude stream-json LaunchPlan dropped EarlySettle settings/env: argv=%v env=%v", plan.Argv, plan.Env)
+		}
+
+		// LaunchBridgeSeed always stays 1-turn without live driver even when stream-json is supported.
+		seedPlan, err := cl.BuildLaunch(streamCtx, HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Mode:      LaunchBridgeSeed,
+		})
+		if err != nil {
+			t.Fatalf("claude LaunchBridgeSeed BuildLaunch: %v", err)
+		}
+		if seedPlan.Driver != nil || slices.Contains(seedPlan.Argv, "--replay-user-messages") {
+			t.Fatalf("LaunchBridgeSeed must stay 1-turn without Driver or --replay-user-messages: %+v", seedPlan)
+		}
+	})
+
+	t.Run("agy-acp", func(t *testing.T) {
+		ResetAgyACPProbeCache()
+		t.Cleanup(ResetAgyACPProbeCache)
+
+		ag := HeadlessFor("agy")
+		acpCtx := LaunchContext{
+			Dir: t.TempDir(),
+			RunCheck: func(argv, _ []string, _ string) ([]byte, int) {
+				if slices.Contains(argv, "acp") && slices.Contains(argv, "--help") {
+					return []byte("Usage: agy acp [options]\n  --stdio\n"), 0
+				}
+				return nil, 1
+			},
+		}
+		plan, err := ag.BuildLaunch(acpCtx, HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			TmpDir:    "/short-tmp",
+			WF:        "/bin/wf",
+		})
+		if err != nil {
+			t.Fatalf("agy acp BuildLaunch: %v", err)
+		}
+		if plan.Driver == nil || plan.Driver.Harness != "agy" || plan.Driver.Kind != agyDriverKindACP || !plan.Driver.LiveMessage || plan.NoInitEvent {
+			t.Fatalf("agy acp LaunchPlan.Driver = %+v (NoInitEvent=%v), want agy/%s LiveMessage=true NoInitEvent=false",
+				plan.Driver, plan.NoInitEvent, agyDriverKindACP)
+		}
+		wantArgv := []string{"agy", "acp", "--stdio", "--dangerously-skip-permissions", "--add-dir", "/s", "--add-dir", "/short-tmp"}
+		if !slices.Equal(plan.Argv, wantArgv) {
+			t.Fatalf("agy acp default argv = %v, want %v", plan.Argv, wantArgv)
+		}
+
+		// ConfinedReadOnly / policy rules omit --dangerously-skip-permissions and add --sandbox where requested.
+		roPlan, err := ag.BuildLaunch(acpCtx, HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			WF:        "/bin/wf",
+			Sandbox:   SandboxReadOnly,
+		})
+		if err != nil {
+			t.Fatalf("agy acp SandboxReadOnly BuildLaunch: %v", err)
+		}
+		if slices.Contains(roPlan.Argv, "--dangerously-skip-permissions") || !slices.Contains(roPlan.Argv, "--sandbox") {
+			t.Fatalf("agy acp SandboxReadOnly argv = %v, want --sandbox without --dangerously-skip-permissions", roPlan.Argv)
+		}
+
+		// SkillsNone under auto falls back cleanly to print mode (--disable-slash-commands).
+		noSkillsPlan, err := ag.BuildLaunch(acpCtx, HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Tools:     ToolPolicy{Skills: SkillPolicy{Mode: SkillsNone}},
+		})
+		if err != nil {
+			t.Fatalf("agy auto SkillsNone BuildLaunch: %v", err)
+		}
+		if noSkillsPlan.Driver != nil || !slices.Contains(noSkillsPlan.Argv, "--disable-slash-commands") {
+			t.Fatalf("agy auto SkillsNone must fall back to print mode with --disable-slash-commands: %+v", noSkillsPlan)
+		}
+
+		// Explicit SUPER_WF_AGY_TRANSPORT=acp refuses SkillsNone clearly.
+		explicitACPCtx := acpCtx
+		explicitACPCtx.Env = []string{AgyTransportVar + "=acp"}
+		if _, err := ag.BuildLaunch(explicitACPCtx, HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Tools:     ToolPolicy{Skills: SkillPolicy{Mode: SkillsNone}},
+		}); err == nil {
+			t.Fatal("expected explicit SUPER_WF_AGY_TRANSPORT=acp + SkillsNone to return an error")
 		}
 	})
 }

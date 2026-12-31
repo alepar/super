@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -407,5 +409,89 @@ func TestTouchFDDoesNotFollowReplacedPathSymlink(t *testing.T) {
 	}
 	if !st.ModTime().Equal(newTime) {
 		t.Fatalf("open fd mtime = %v, want %v", st.ModTime(), newTime)
+	}
+}
+
+func TestDirReaddirnamesAndModTime(t *testing.T) {
+	sentinel, wantBytes, wantMod := makeExternalSentinel(t)
+	dangling := filepath.Join(t.TempDir(), "never-created.json")
+
+	root := t.TempDir()
+	ctlPath := filepath.Join(root, "child-logs", "r1", "wf-c1.status.ctl")
+	dir, err := safefs.OpenDir(root, ctlPath, true, 0o700)
+	if err != nil {
+		t.Fatalf("OpenDir: %v", err)
+	}
+
+	// Empty directory returns zero names.
+	names, err := dir.Readdirnames()
+	if err != nil || len(names) != 0 {
+		t.Fatalf("empty Readdirnames() = (%v, %v), want ([], nil)", names, err)
+	}
+	mt0, err := dir.ModTime()
+	if err != nil || mt0.IsZero() {
+		t.Fatalf("ModTime() = (%v, %v)", mt0, err)
+	}
+
+	// Populate regular files, live symlink, dangling symlink, and subdirectory.
+	if err := dir.WriteFileAtomic("req-0000000000000000001-m-0123456789abcdef.json", []byte("{}\n"), 0o600, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.WriteFileAtomic("ack-m-0123456789abcdef.json", []byte("{}\n"), 0o600, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.Symlink(sentinel, "planted-live"); err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.Symlink(dangling, "planted-dangling"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(ctlPath, "subdir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{
+		"ack-m-0123456789abcdef.json",
+		"planted-dangling",
+		"planted-live",
+		"req-0000000000000000001-m-0123456789abcdef.json",
+		"subdir",
+	}
+
+	// Repeated and concurrent calls must return the full list every time (d.fd offset untouched).
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 5 {
+				got, rerr := dir.Readdirnames()
+				if rerr != nil {
+					t.Errorf("concurrent Readdirnames: %v", rerr)
+					return
+				}
+				slices.Sort(got)
+				if !slices.Equal(got, want) {
+					t.Errorf("concurrent Readdirnames = %v, want %v", got, want)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	assertSentinelUntouched(t, sentinel, wantBytes, wantMod)
+	if _, err := os.Lstat(dangling); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dangling symlink target was created: %v", err)
+	}
+
+	if err := dir.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := dir.Readdirnames(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closed Dir.Readdirnames() = %v, want os.ErrClosed", err)
+	}
+	if _, err := dir.ModTime(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closed Dir.ModTime() = %v, want os.ErrClosed", err)
 	}
 }

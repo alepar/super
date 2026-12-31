@@ -10,6 +10,10 @@ import (
 	"github.com/alepar/super/harness"
 )
 
+// DefaultToolQuietAfter is how long an active tool call suppresses quiet checks
+// with no stream or transcript writes before surfacing UnitQuiet.
+const DefaultToolQuietAfter = 20 * time.Minute
+
 type livenessSource uint8
 
 const (
@@ -230,7 +234,7 @@ func (c *cycle) sampleTranscripts() error {
 	due := map[string]bool{}
 	now := c.now()
 	for _, d := range c.deadlines(now) {
-		if (d.Kind == deadlineStall || d.Kind == deadlineLease) && d.Unit != "" && !now.Before(d.Due) {
+		if (d.Kind == deadlineStall || d.Kind == deadlineLease || d.Kind == deadlineToolQuiet) && d.Unit != "" && !now.Before(d.Due) {
 			due[d.Unit] = true
 		}
 	}
@@ -292,6 +296,27 @@ func (c *cycle) stallThreshold(in *instance) time.Duration {
 	return c.e.opts.StallDefault
 }
 
+// toolQuietThreshold is how long an active tool execution may run with no new
+// stream or transcript writes before surfacing UnitQuiet.
+func (c *cycle) toolQuietThreshold() time.Duration {
+	if c != nil && c.e != nil && c.e.opts.ToolQuietAfter > 0 {
+		return c.e.opts.ToolQuietAfter
+	}
+	return DefaultToolQuietAfter
+}
+
+// toolQuietExpired transitions in's unit to UnitQuiet once an observed tool
+// execution remains silent past toolQuietThreshold. Silence never kills the
+// child or spends retry budget.
+func (c *cycle) toolQuietExpired(in *instance, d deadline) error {
+	if u := in.Unit; u != nil && u.Name == d.Unit && !u.FetchedAt.IsZero() && !u.waveClaim() && (u.State == UnitStarted || u.State == UnitRunning) {
+		if c.livenessOf(in).suppressesStall() {
+			return c.markQuiet(in, d)
+		}
+	}
+	return nil
+}
+
 // watched reports whether the engine observes an active model turn on in's
 // unit this cycle. Only a watched unit has a stall deadline and can be flagged
 // UnitStalled.
@@ -331,7 +356,7 @@ func (c *cycle) leaseExpired(in *instance, d deadline) error {
 func (c *cycle) stallRecheck(in *instance) (time.Time, bool) {
 	u := in.Unit
 	every := c.recheckEvery(in)
-	if u == nil || in.Settled || !u.State.needsCheck() || u.PendingResume != nil || every <= 0 {
+	if u == nil || in.Settled || !u.State.needsCheck() || u.Recovery != nil || u.PendingResume != nil || every <= 0 {
 		return time.Time{}, false
 	}
 	if u.AskedAt.IsZero() {
@@ -360,17 +385,41 @@ func (c *cycle) askStalled(in *instance, now time.Time) (*StalledView, bool, err
 		Unprogressed: u.Unprogressed,
 		Asks:         u.Asks,
 	}
+	lv := c.livenessOf(in)
+	if u.State == UnitQuiet && lv.suppressesStall() {
+		v.ToolQuiet = true
+	}
+	if hs := headlessOf(u); hs != nil {
+		v.Headless = hs.Harness
+		v.Handle = hs.Handle
+		v.LiveMessaging = c.headlessProc().CanMessage(*hs)
+		if hs.Out != "" && !lv.customCmd {
+			if hl := harness.HeadlessFor(normalizeHarness(hs.Harness)); hl != nil {
+				v.LastTool = hl.ReadTail(hs.Out).LastTool
+			}
+		}
+	} else if u.Claim != nil && u.Claim.Transcript != "" {
+		if tr := harness.For(u.Claim.Harness).Transcripts(); tr != nil && tr.Telemetry() != nil {
+			v.LastTool, _ = tr.Telemetry().Tail(u.Claim.Transcript)
+		}
+	}
 	v.Recheck, _ = c.stallRecheck(in)
 	return v, u.State == UnitQuiet, nil
 }
 
 // recheckEvery is the interval of stallRecheck: the unit's lease length,
-// else its stall threshold.
+// else its stall threshold (capped at toolQuietThreshold while in tool execution).
 func (c *cycle) recheckEvery(in *instance) time.Duration {
-	if every := c.leaseLength(in); every > 0 {
-		return every
+	every := c.leaseLength(in)
+	if every <= 0 {
+		every = c.stallThreshold(in)
 	}
-	return c.stallThreshold(in)
+	if c.livenessOf(in).suppressesStall() {
+		if tq := c.toolQuietThreshold(); tq > 0 && (every <= 0 || tq < every) {
+			return tq
+		}
+	}
+	return every
 }
 
 // leaseLength is how long a fetched unit of in's class lives past its last
@@ -401,7 +450,7 @@ func (c *cycle) toolPollInterval() time.Duration {
 			continue
 		}
 		u := in.Unit
-		if u == nil || !u.State.claimed() || u.State.needsCheck() || u.PendingResume != nil || u.waveClaim() {
+		if u == nil || !u.State.claimed() || u.Recovery != nil || u.PendingResume != nil || u.waveClaim() {
 			continue
 		}
 		if !c.livenessOf(in).suppressesStall() {

@@ -99,6 +99,7 @@ func TestRunIsolatedValidationDisjointStateRootEnvScrubbingAndNoGatewayInheritan
 		"PATH=/usr/bin",
 		harness.ParentVar + "=claude:parent-sess",
 		harness.ClaimVar + "=claim-123",
+		harness.HandleVar + "=wf-0123456789abcdef",
 		harness.SettleFileVar + "=/tmp/settled",
 		MCPGatewayControlVar + "=/tmp/parent-ctrl.json",
 		"SUPER_WF_STATE_DIR=" + parentRoot,
@@ -113,6 +114,7 @@ func TestRunIsolatedValidationDisjointStateRootEnvScrubbingAndNoGatewayInheritan
 	for _, stripped := range []string{
 		harness.ParentVar,
 		harness.ClaimVar,
+		harness.HandleVar,
 		harness.SettleFileVar,
 		MCPGatewayControlVar,
 		"SUPER_WF_STATE_DIR",

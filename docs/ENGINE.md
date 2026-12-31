@@ -456,6 +456,67 @@ both server timeouts and client-disconnect aborts), `MCPCancelCount`, and
 interval-unioned `MCPWaitMS` onto `LabelUsage` and conditionally renders
 `MCP CALLS`, `MCP TIMEOUTS`, and `MCP WAIT` columns in `wf.RenderUsage`.
 
+### Headless live stdio messaging
+
+Coordinators and operators can steer or interrupt a live, protocol-driven
+supervised headless child over stdio without terminating its OS process group
+or opening a recovery offer:
+
+- **CLI and Go API:** `workflow message <run> <unit> (--text <msg> | --stdin) [--interrupt] [--json]`
+  and operator `workflow dev message <run> <unit> (--text <msg> | --stdin) [--interrupt] [--json]`
+  (`Engine.Message`, `Engine.MessageWith` taking `wf.MessageOptions` and
+  returning `wf.MessageResult`). Without `--interrupt` (`wf.MessageSteer`), the
+  driver steers or queues `<msg>` into the live session while keeping any
+  in-flight tool or background command running; with `--interrupt`
+  (`wf.MessageInterrupt`), the driver cancels the active turn/tool in-process
+  and starts the follow-up turn immediately with `<msg>`.
+- **Supervisor `<status>.ctl/` mailbox and backward-compatible journaling:**
+  When `LaunchDriver.LiveMessage` is true, the supervisor creates a
+  `safefs`-anchored `0o700` `<status>.ctl/` control directory and sets
+  `UnitStatus.LiveMessage` (`status --json`). Senders write atomic
+  `req-<19-digit-unix-nano>-m-<16hex>.json` files without holding the run
+  flock, and the supervisor dispatches requests in FIFO order and writes atomic
+  `ack-m-<16hex>.json` replies (sweeping remaining requests with `code: "ended"`
+  on child exit). Confirmed deliveries append an ordinary `JournalHeartbeat`
+  (`Status: "active"`, `By: "coordinator" | "operator"`, carrying the mode and
+  message preview in `Note`), clearing `UnitQuiet` / `UnitStalled` and
+  rearming liveness windows with zero new journal record kinds. Non-driven
+  children (`codex exec`, `claude` pipe fallback, `agy` print fallback, custom
+  `--headless-cmd`, or native subagents) fail closed with `wf.ErrRejected`
+  (exit 4) and an actionable `interrupt` command.
+- **Transport environment selectors across built-in headless harnesses:**
+  - **Codex (`SUPER_WF_CODEX_TRANSPORT=auto|app-server|exec`):** Defaults to
+    `codex app-server --stdio` when supported and no `--headless-profile` is
+    set (`turn/steer` for gentle delivery, falling back to `turn/start` on a
+    turn-completion race; `turn/interrupt` + `turn/start` for `--interrupt`,
+    emitting `turn.completed` once on final exit).
+  - **Claude (`SUPER_WF_CLAUDE_TRANSPORT=auto|stream-json|pipe`):** Probes
+    `claude --help` for `--input-format` and `--replay-user-messages` under
+    `auto` (keeping 1-turn `LaunchBridgeSeed` launches on one-shot stdin),
+    streaming `user` NDJSON frames for gentle queuing and `control_request`
+    (`subtype: "interrupt"`) for `--interrupt` while tagging intermediate turn
+    results `"wf_superseded": true` and preserving `SUPER_WF_SETTLE_FILE` early
+    settle.
+  - **Antigravity (`SUPER_WF_AGY_TRANSPORT=auto|acp|print`):** Probes
+    `agy acp --help` for `--stdio` under `auto`, normalizing ACP `session/update`
+    notifications into `init`, `step_update`, and a single final `result` event,
+    splitting model slugs via `form.SplitAgyModelEffort` into `model` and
+    `thought_level` config options, steering via concurrent `session/prompt`,
+    interrupting via `session/cancel` (marking open tools `CANCELLED`) followed
+    by `session/prompt`, and enforcing `AllowedTools`, `DisallowedTools`,
+    `SandboxWorkspaceWrite`, and read-only confinement in Go on
+    `session/request_permission` callbacks via `form.AgyPermissionRule`
+    (`--dangerously-skip-permissions` is passed only when unsandboxed with no
+    policy rules; `SkillsNone` falls back automatically to print mode
+    `--disable-slash-commands` under `auto` and errors under explicit `acp`).
+- **Low-noise coordinator discovery:** `wf next` prints a one-time
+  `headless child controls (while a spawned child runs):` block on each
+  coordinator session's first headless offer in a segment (including `message`
+  whenever an offered built-in target harness supports `LiveMessage`), and
+  `UnitQuiet` / `UnitStalled` check-ins list `message` and
+  `message --interrupt` ahead of `interrupt` whenever `LiveMessaging` is active
+  on that child.
+
 ### MCP gateway (`mcpgw`), dual hosting, and `wf.RunIsolated`
 
 The standalone `mcpgw` layer (`mcpgw`, `mcpgw/fsstore`, `mcpgw/storetest`,
@@ -950,7 +1011,26 @@ exits without `done` or `failed` on a harness whose `harness.Headless.Resume()`
 is non-nil and a session ID is available, the ended-child recovery offer also enables
 in-place headless session resume (`recover <run> <unit> resume [--resume-text ...]`,
 relaunched via the next `spawn --claim <token>` while accumulating per-unit usage
-deltas across launches). When a workflow
+deltas across launches). Every headless worker launch in `SpawnWith` (plain starts, restarts, and
+in-place session resumes) mints a fresh opaque `wf-<16hex>` handle, scrubs any
+inherited `harness.HandleVar` (`SUPER_WF_HANDLE`), exports `SUPER_WF_HANDLE=<handle>`
+alongside `SUPER_WF_PARENT`, records `HeadlessStartedData.Handle`, and surfaces
+`handle=wf-…` in `wf.RenderStatus` as well as `Units[].Handle` in `status --json`
+(with `--child-handle-env NAME` / `headless.handle_env` mirroring the same
+minted handle into `NAME`); 1-turn `SeedShared` bridge seeds scrub inherited
+`SUPER_WF_PARENT`/`SUPER_WF_CLAIM`/`SUPER_WF_HANDLE` and re-export only their
+valid `SUPER_WF_PARENT` marker without minting a handle, and `fanout` scrubs
+all three from independent fork coordinators. Active tool execution suppresses short stall and lease
+deadlines up to `EngineOptions.ToolQuietAfter` (`wf.DefaultToolQuietAfter`,
+20m), after which `next` and `drive` surface `UnitQuiet` without auto-killing;
+`Engine.Interrupt` / `Engine.InterruptWith` (`interrupt <run> <unit> [--reason ...] [--resume-text ...]`
+and operator `dev interrupt`) drains one live headless child's process group via
+its supervisor and opens a coordinator-interrupted recovery offer (`RecoveryView.Interrupted`,
+exempt from `LostCap` via `LostCauseInterrupted` if restarted, or queued immediately
+for in-place resume when `--resume-text` is supplied). Note that recording an
+interrupt appends `heartbeat` status `"interrupted"`, so runs that have used
+`interrupt` / `dev interrupt` require an engine version with interrupt support
+(`v0.51.0` and earlier journal readers reject unknown heartbeat statuses). When a workflow
 handles recovery in its own graph instead, call `.GraphRecovery()` on the
 agent's `wf.RetryPolicy` (`.NoRecovery()` is deprecated as an alias): failure
 edges then run immediately without a coordinator recovery offer, and lint rule

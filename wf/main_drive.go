@@ -66,6 +66,9 @@ func driveChoice(v RecoveryView) (choice, pause string) {
 	if v.Headless == "" {
 		return "", "its recovery is a judgment on the failure's cause"
 	}
+	if v.Interrupted {
+		return "", "it was interrupted and awaits recovery"
+	}
 	switch harness.HeadlessEnd(v.Ended) {
 	case harness.HeadlessEndTurn:
 		return RecoveryRestart, ""
@@ -687,7 +690,11 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 			}
 		}
 	}
+	hasActionable := false
 	for i, in := range ins {
+		if in.Kind != InstructionWait {
+			hasActionable = true
+		}
 		if d.Ctx != nil && d.Ctx.Err() != nil {
 			savePending(ins[i:])
 			return DriveGoing, d.Ctx.Err()
@@ -755,6 +762,19 @@ func (d *RunDriver) Step(e *Engine) (DriveState, error) {
 				pause(in, in.Breakpoint.summary())
 			} else {
 				pause(in, "it needs a person")
+			}
+		}
+	}
+	if !paused && !locked && !hasActionable && len(d.pending) == 0 {
+		checks, cerr := e.dueDriveChecks(d.Run, co)
+		switch {
+		case errors.Is(cerr, ErrRunLocked):
+			locked = true
+		case cerr != nil:
+			return DriveGoing, cerr
+		default:
+			for _, chk := range checks {
+				pause(chk.ins, chk.reason)
 			}
 		}
 	}
@@ -1117,7 +1137,7 @@ func (d *RunDriver) status(e *Engine) {
 		return
 	}
 	d.shown = view
-	fmt.Fprint(d.Out, view)
+	fmt.Fprint(cmp.Or(d.Out, io.Discard), view)
 }
 
 // RenderDriveStatus is the driver's status block: one line per unit that

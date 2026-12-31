@@ -1657,3 +1657,583 @@ func TestCodexAppServerStreamTouchAndSpillIgnorePlantedSymlinks(t *testing.T) {
 		t.Fatalf("expectedSpillFile lstat = %v, %v; want regular file", spillInfo, err)
 	}
 }
+
+func runFakeCodexLivePeer(
+	t *testing.T,
+	ctx context.Context,
+	plan harness.LaunchPlan,
+	brief string,
+	settledPath string,
+	messages <-chan harness.DriveMessageDelivery,
+	peerFn func(t *testing.T, outPath string, r *bufio.Reader, writeFrame func(v any), recorded *[]fakeRPCFrame),
+) (outPath string, logText string, recorded []fakeRPCFrame, driveErr error) {
+	t.Helper()
+	if plan.Driver == nil || !plan.Driver.LiveMessage {
+		t.Fatalf("expected LaunchPlan.Driver with LiveMessage=true, got %+v", plan.Driver)
+	}
+	cx := harness.HeadlessFor("codex")
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	outPath = filepath.Join(t.TempDir(), "child.stdout")
+	outFile, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outFile.Close()
+
+	var logBuf bytes.Buffer
+	var writeMu, recMu sync.Mutex
+	writeFrame := func(v any) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Errorf("marshal fake peer frame: %v", err)
+			return
+		}
+		b = append(b, '\n')
+		writeMu.Lock()
+		_, _ = outW.Write(b)
+		writeMu.Unlock()
+	}
+
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		defer outW.Close()
+		defer inR.Close()
+		br := bufio.NewReaderSize(inR, 64<<10)
+		var localRec []fakeRPCFrame
+		peerFn(t, outPath, br, writeFrame, &localRec)
+		recMu.Lock()
+		recorded = localRec
+		recMu.Unlock()
+	}()
+
+	driveErr = cx.DriveLaunch(ctx, harness.HeadlessDriveIO{
+		Kind:        plan.Driver.Kind,
+		Config:      plan.Driver.Config,
+		Brief:       strings.NewReader(brief),
+		ChildStdin:  inW,
+		ChildStdout: outR,
+		StreamOut:   outFile,
+		Log:         &logBuf,
+		SettledPath: settledPath,
+		Messages:    messages,
+	})
+	_ = inW.Close()
+	_ = outR.Close()
+	<-peerDone
+	recMu.Lock()
+	defer recMu.Unlock()
+	return outPath, logBuf.String(), slices.Clone(recorded), driveErr
+}
+
+func countStreamEventType(t *testing.T, outPath, wantType string) int {
+	t.Helper()
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", outPath, err)
+	}
+	n := 0
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var ev struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(trimmed, &ev) == nil && ev.Type == wantType {
+			n++
+		}
+	}
+	return n
+}
+
+func TestCodexAppServerLiveMessagingSteerInterruptFallbackAndSettledGuard(t *testing.T) {
+	cx := harness.HeadlessFor("codex")
+	if !cx.Spec().Capabilities.LiveMessage.Supported() {
+		t.Fatalf("codex LiveMessage capability = %+v, want Supported", cx.Spec().Capabilities.LiveMessage)
+	}
+	ctx := appServerProbeCtx(t)
+
+	t.Run("gentle turn/steer into active turn", func(t *testing.T) {
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Model:     "gpt-6.3-astra",
+		})
+		if err != nil {
+			t.Fatalf("BuildLaunch: %v", err)
+		}
+		msgCh := make(chan harness.DriveMessageDelivery, 1)
+		turnStartedReady := make(chan struct{})
+		ackDone := make(chan harness.DriveMessageAck, 1)
+
+		var steerParams struct {
+			ThreadID       string `json:"threadId"`
+			ExpectedTurnID string `json:"expectedTurnId"`
+			Input          []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"input"`
+		}
+
+		go func() {
+			<-turnStartedReady
+			reply := make(chan harness.DriveMessageAck, 1)
+			msgCh <- harness.DriveMessageDelivery{
+				Message: harness.DriveMessage{ID: "m-0000000000000001", Text: "Use fixture B instead."},
+				Reply:   reply,
+			}
+			ackDone <- <-reply
+		}()
+
+		outPath, _, _, driveErr := runFakeCodexLivePeer(t, context.Background(), plan, "Initial brief", "", msgCh,
+			func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"model": "gpt-6.3-astra", "thread": map[string]any{"id": "tid-steer"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+					case "turn/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+						close(turnStartedReady)
+					case "turn/steer":
+						_ = json.Unmarshal(f.Params, &steerParams)
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turnId": "turn-1"}})
+						writeFrame(map[string]any{
+							"method": "thread/tokenUsage/updated",
+							"params": map[string]any{
+								"threadId": "tid-steer",
+								"turnId":   "turn-1",
+								"tokenUsage": map[string]any{
+									"last":  map[string]any{"inputTokens": 4000, "cachedInputTokens": 3000, "outputTokens": 80, "totalTokens": 4080},
+									"total": map[string]any{"inputTokens": 4000, "cachedInputTokens": 3000, "outputTokens": 80, "totalTokens": 4080},
+								},
+							},
+						})
+						writeFrame(map[string]any{
+							"method": "item/completed",
+							"params": map[string]any{"item": map[string]any{"id": "m1", "type": "agentMessage", "text": "Steered cleanly"}},
+						})
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "tid-steer", "turn": map[string]any{"id": "turn-1", "status": "completed"}},
+						})
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+		if driveErr != nil {
+			t.Fatalf("DriveLaunch: %v", driveErr)
+		}
+		ack := <-ackDone
+		if !ack.OK || ack.Delivery != "steered" || ack.ID != "m-0000000000000001" {
+			t.Fatalf("ack = %+v, want OK=true Delivery=steered", ack)
+		}
+		if steerParams.ThreadID != "tid-steer" || steerParams.ExpectedTurnID != "turn-1" ||
+			len(steerParams.Input) != 1 || steerParams.Input[0].Type != "text" || steerParams.Input[0].Text != "Use fixture B instead." {
+			t.Fatalf("turn/steer params = %+v", steerParams)
+		}
+		if got := countStreamEventType(t, outPath, "turn.completed"); got != 1 {
+			t.Fatalf("turn.completed count = %d, want 1", got)
+		}
+		reading := cx.ReadStream(harness.StreamReadContext{}, outPath)
+		if reading.End != harness.HeadlessEndTurn || reading.Usage.InputTokens != 1000 || reading.Usage.CacheReadTokens != 3000 || reading.Usage.OutputTokens != 80 {
+			t.Fatalf("ReadStream = %+v", reading)
+		}
+	})
+
+	t.Run("expectedTurnId race falls back to turn/start without double-counting usage", func(t *testing.T) {
+		for _, completedBeforeErr := range []bool{false, true} {
+			name := "turn_completed_after_steer_error"
+			if completedBeforeErr {
+				name = "turn_completed_before_steer_error"
+			}
+			t.Run(name, func(t *testing.T) {
+				plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+					Workspace: "/w",
+					StateDir:  "/s",
+					Model:     "gpt-6.3-astra",
+				})
+				if err != nil {
+					t.Fatalf("BuildLaunch: %v", err)
+				}
+				msgCh := make(chan harness.DriveMessageDelivery, 1)
+				turn1Ready := make(chan struct{})
+				ackDone := make(chan harness.DriveMessageAck, 1)
+
+				go func() {
+					<-turn1Ready
+					reply := make(chan harness.DriveMessageAck, 1)
+					msgCh <- harness.DriveMessageDelivery{
+						Message: harness.DriveMessage{ID: "m-0000000000000002", Text: "Now run phase 2."},
+						Reply:   reply,
+					}
+					ackDone <- <-reply
+				}()
+
+				var turnStarts int
+				var secondTurnText string
+				outPath, _, _, driveErr := runFakeCodexLivePeer(t, context.Background(), plan, "Phase 1", "", msgCh,
+					func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+						for {
+							f, ok := readPeerFrame(r, rec)
+							if !ok {
+								return
+							}
+							switch f.Method {
+							case "initialize":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+							case "thread/start":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"model": "gpt-6.3-astra", "thread": map[string]any{"id": "tid-race"}}})
+							case "mcpServerStatus/list":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+							case "turn/start":
+								turnStarts++
+								if turnStarts == 1 {
+									writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+									writeFrame(map[string]any{
+										"method": "thread/tokenUsage/updated",
+										"params": map[string]any{
+											"threadId": "tid-race",
+											"turnId":   "turn-1",
+											"tokenUsage": map[string]any{
+												"last":  map[string]any{"inputTokens": 5000, "cachedInputTokens": 4000, "outputTokens": 60, "totalTokens": 5060},
+												"total": map[string]any{"inputTokens": 5000, "cachedInputTokens": 4000, "outputTokens": 60, "totalTokens": 5060},
+											},
+										},
+									})
+									close(turn1Ready)
+								} else {
+									var tp struct {
+										Input []struct {
+											Text string `json:"text"`
+										} `json:"input"`
+									}
+									_ = json.Unmarshal(f.Params, &tp)
+									if len(tp.Input) > 0 {
+										secondTurnText = tp.Input[0].Text
+									}
+									writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-2"}}})
+									// Cumulative thread totals across Turn 1 + Turn 2:
+									writeFrame(map[string]any{
+										"method": "thread/tokenUsage/updated",
+										"params": map[string]any{
+											"threadId": "tid-race",
+											"turnId":   "turn-2",
+											"tokenUsage": map[string]any{
+												"last":  map[string]any{"inputTokens": 5500, "cachedInputTokens": 5000, "outputTokens": 40, "totalTokens": 5540},
+												"total": map[string]any{"inputTokens": 10500, "cachedInputTokens": 9000, "outputTokens": 100, "totalTokens": 10600},
+											},
+										},
+									})
+									writeFrame(map[string]any{
+										"method": "turn/completed",
+										"params": map[string]any{"threadId": "tid-race", "turn": map[string]any{"id": "turn-2", "status": "completed"}},
+									})
+								}
+							case "turn/steer":
+								if completedBeforeErr {
+									writeFrame(map[string]any{
+										"method": "turn/completed",
+										"params": map[string]any{"threadId": "tid-race", "turn": map[string]any{"id": "turn-1", "status": "completed"}},
+									})
+								}
+								writeFrame(map[string]any{
+									"id":    f.ID,
+									"error": map[string]any{"code": -32600, "message": "expectedTurnId turn-1 is no longer active"},
+								})
+								if !completedBeforeErr {
+									writeFrame(map[string]any{
+										"method": "turn/completed",
+										"params": map[string]any{"threadId": "tid-race", "turn": map[string]any{"id": "turn-1", "status": "completed"}},
+									})
+								}
+							case "thread/unsubscribe":
+								writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+								return
+							}
+						}
+					})
+				if driveErr != nil {
+					t.Fatalf("DriveLaunch: %v", driveErr)
+				}
+				ack := <-ackDone
+				if !ack.OK || ack.Delivery != "started_turn" {
+					t.Fatalf("ack = %+v, want OK=true Delivery=started_turn", ack)
+				}
+				if turnStarts != 2 || secondTurnText != "Now run phase 2." {
+					t.Fatalf("turnStarts=%d secondTurnText=%q, want 2 and 'Now run phase 2.'", turnStarts, secondTurnText)
+				}
+				if got := countStreamEventType(t, outPath, "turn.completed"); got != 1 {
+					t.Fatalf("turn.completed count = %d, want 1 (no intermediate turn.completed)", got)
+				}
+				reading := cx.ReadStream(harness.StreamReadContext{}, outPath)
+				// Exact cumulative thread total: uncached input = 10500 - 9000 = 1500, cached = 9000, output = 100.
+				if reading.Usage.InputTokens != 1500 || reading.Usage.CacheReadTokens != 9000 || reading.Usage.OutputTokens != 100 {
+					t.Fatalf("ReadStream usage double-counted or wrong: %+v", reading.Usage)
+				}
+			})
+		}
+	})
+
+	t.Run("--interrupt cancels Turn 1 cleanly without turn.failed flash and starts Turn 2 with exact usage", func(t *testing.T) {
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace: "/w",
+			StateDir:  "/s",
+			Model:     "gpt-6.3-astra",
+		})
+		if err != nil {
+			t.Fatalf("BuildLaunch: %v", err)
+		}
+		msgCh := make(chan harness.DriveMessageDelivery, 1)
+		toolRunning := make(chan struct{})
+		turn2Entered := make(chan struct{})
+		releaseTurn2 := make(chan struct{})
+		ackDone := make(chan harness.DriveMessageAck, 1)
+
+		var sawTurnInterrupt atomic.Bool
+		var streamPathHolder atomic.Value
+		var activityDuringTurn2 harness.TurnActivity
+		var tailDuringTurn2 harness.HeadlessReading
+
+		go func() {
+			<-toolRunning
+			reply := make(chan harness.DriveMessageAck, 1)
+			msgCh <- harness.DriveMessageDelivery{
+				Message: harness.DriveMessage{
+					ID:        "m-0000000000000003",
+					Text:      "Abort infinite suite and run unit test only.",
+					Interrupt: true,
+				},
+				Reply: reply,
+			}
+			ack := <-reply
+			<-turn2Entered
+			sp := streamPathHolder.Load().(string)
+			activityDuringTurn2 = cx.ReadActivity(sp)
+			tailDuringTurn2 = cx.ReadTail(sp)
+			ackDone <- ack
+			close(releaseTurn2)
+		}()
+
+		outPath, _, _, driveErr := runFakeCodexLivePeer(t, context.Background(), plan, "Run full suite", "", msgCh,
+			func(t *testing.T, streamPath string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				streamPathHolder.Store(streamPath)
+				turnStarts := 0
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"model": "gpt-6.3-astra", "thread": map[string]any{"id": "tid-int"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+					case "turn/start":
+						turnStarts++
+						if turnStarts == 1 {
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+							// Open tool in Turn 1 (never completed before turn/interrupt!):
+							writeFrame(map[string]any{
+								"method": "item/started",
+								"params": map[string]any{
+									"threadId": "tid-int",
+									"turnId":   "turn-1",
+									"item":     map[string]any{"id": "cmd-hang", "type": "commandExecution", "command": "pytest --forever", "status": "inProgress"},
+								},
+							})
+							writeFrame(map[string]any{
+								"method": "thread/tokenUsage/updated",
+								"params": map[string]any{
+									"threadId": "tid-int",
+									"turnId":   "turn-1",
+									"tokenUsage": map[string]any{
+										"last":  map[string]any{"inputTokens": 5000, "cachedInputTokens": 4000, "outputTokens": 40, "totalTokens": 5040},
+										"total": map[string]any{"inputTokens": 5000, "cachedInputTokens": 4000, "outputTokens": 40, "totalTokens": 5040},
+									},
+								},
+							})
+							close(toolRunning)
+						} else {
+							writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-2"}}})
+							close(turn2Entered)
+							<-releaseTurn2
+							writeFrame(map[string]any{
+								"method": "thread/tokenUsage/updated",
+								"params": map[string]any{
+									"threadId": "tid-int",
+									"turnId":   "turn-2",
+									"tokenUsage": map[string]any{
+										"last":  map[string]any{"inputTokens": 4000, "cachedInputTokens": 3500, "outputTokens": 70, "totalTokens": 4070},
+										"total": map[string]any{"inputTokens": 9000, "cachedInputTokens": 7500, "outputTokens": 110, "totalTokens": 9110},
+									},
+								},
+							})
+							writeFrame(map[string]any{
+								"method": "item/completed",
+								"params": map[string]any{"threadId": "tid-int", "turnId": "turn-2", "item": map[string]any{"id": "m2", "type": "agentMessage", "text": "Unit test green"}},
+							})
+							writeFrame(map[string]any{
+								"method": "turn/completed",
+								"params": map[string]any{"threadId": "tid-int", "turn": map[string]any{"id": "turn-2", "status": "completed"}},
+							})
+						}
+					case "turn/interrupt":
+						sawTurnInterrupt.Store(true)
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						writeFrame(map[string]any{
+							"method": "error",
+							"params": map[string]any{
+								"threadId":  "tid-int",
+								"turnId":    "turn-1",
+								"willRetry": false,
+								"error":     map[string]any{"message": "turn interrupted"},
+							},
+						})
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "tid-int", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+						})
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+
+		if driveErr != nil {
+			t.Fatalf("DriveLaunch: %v", driveErr)
+		}
+		ack := <-ackDone
+		if !ack.OK || ack.Delivery != "interrupted_and_sent" || ack.ID != "m-0000000000000003" {
+			t.Fatalf("ack = %+v, want OK=true Delivery=interrupted_and_sent", ack)
+		}
+		if !sawTurnInterrupt.Load() {
+			t.Fatal("expected turn/interrupt before Turn 2 turn/start")
+		}
+		// While Turn 2 was live (after Turn 1's open tool was interrupted), turn.started
+		// must have cleared openTools -> ActivityModelTurn and cleared End -> HeadlessEndNone.
+		if activityDuringTurn2 != harness.ActivityModelTurn {
+			t.Fatalf("ReadActivity during Turn 2 = %v, want ActivityModelTurn (open tool cleared)", activityDuringTurn2)
+		}
+		if tailDuringTurn2.End != harness.HeadlessEndNone {
+			t.Fatalf("ReadTail during Turn 2 End = %q (%q), want HeadlessEndNone", tailDuringTurn2.End, tailDuringTurn2.Detail)
+		}
+		if got := countStreamEventType(t, outPath, "turn.failed"); got != 0 {
+			t.Fatalf("turn.failed count = %d, want 0", got)
+		}
+		if got := countStreamEventType(t, outPath, "error"); got != 0 {
+			t.Fatalf("error event count = %d, want 0", got)
+		}
+		if got := countStreamEventType(t, outPath, "turn.started"); got != 2 {
+			t.Fatalf("turn.started count = %d, want 2", got)
+		}
+		if got := countStreamEventType(t, outPath, "turn.completed"); got != 1 {
+			t.Fatalf("turn.completed count = %d, want 1", got)
+		}
+		reading := cx.ReadStream(harness.StreamReadContext{}, outPath)
+		if reading.End != harness.HeadlessEndTurn || reading.LastMessage != "Unit test green" {
+			t.Fatalf("ReadStream = %+v", reading)
+		}
+		// Exact thread-cumulative usage: uncached input = 9000 - 7500 = 1500, cached = 7500, output = 110.
+		if reading.Usage.InputTokens != 1500 || reading.Usage.CacheReadTokens != 7500 || reading.Usage.OutputTokens != 110 {
+			t.Fatalf("ReadStream usage double-counted or wrong: %+v", reading.Usage)
+		}
+	})
+
+	t.Run("settled marker guard rejects racing live message with Code ended", func(t *testing.T) {
+		settled := filepath.Join(t.TempDir(), "unit.status.settled")
+		plan, err := cx.BuildLaunch(ctx, harness.HeadlessSpawn{
+			Workspace:   "/w",
+			StateDir:    "/s",
+			Model:       "gpt-6.3-astra",
+			SettledPath: settled,
+		})
+		if err != nil {
+			t.Fatalf("BuildLaunch: %v", err)
+		}
+		msgCh := make(chan harness.DriveMessageDelivery, 1)
+		turnReady := make(chan struct{})
+		ackDone := make(chan harness.DriveMessageAck, 1)
+		msgHandled := make(chan struct{})
+
+		go func() {
+			defer close(msgHandled)
+			<-turnReady
+			if err := os.WriteFile(settled, []byte("settled\n"), 0o600); err != nil {
+				t.Errorf("write settled: %v", err)
+				return
+			}
+			reply := make(chan harness.DriveMessageAck, 1)
+			msgCh <- harness.DriveMessageDelivery{
+				Message: harness.DriveMessage{ID: "m-0000000000000004", Text: "Too late"},
+				Reply:   reply,
+			}
+			ackDone <- <-reply
+		}()
+
+		var sawSteer atomic.Bool
+		var turnStarts atomic.Int32
+		_, _, _, driveErr := runFakeCodexLivePeer(t, context.Background(), plan, "Do work", settled, msgCh,
+			func(t *testing.T, _ string, r *bufio.Reader, writeFrame func(v any), rec *[]fakeRPCFrame) {
+				for {
+					f, ok := readPeerFrame(r, rec)
+					if !ok {
+						return
+					}
+					switch f.Method {
+					case "initialize":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+					case "thread/start":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"model": "gpt-6.3-astra", "thread": map[string]any{"id": "tid-settled"}}})
+					case "mcpServerStatus/list":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{}}})
+					case "turn/start":
+						turnStarts.Add(1)
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+						close(turnReady)
+					case "turn/steer":
+						sawSteer.Store(true)
+					case "turn/interrupt":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						// Hold turn/completed until the racing live message is processed
+						// so the early-settle ticker cannot exit driveCodexAppServer first.
+						<-msgHandled
+						writeFrame(map[string]any{
+							"method": "turn/completed",
+							"params": map[string]any{"threadId": "tid-settled", "turn": map[string]any{"id": "turn-1", "status": "interrupted"}},
+						})
+					case "thread/unsubscribe":
+						writeFrame(map[string]any{"id": f.ID, "result": map[string]any{}})
+						return
+					}
+				}
+			})
+		if driveErr != nil {
+			t.Fatalf("DriveLaunch: %v", driveErr)
+		}
+		ack := <-ackDone
+		if ack.OK || ack.Code != "ended" || ack.ID != "m-0000000000000004" {
+			t.Fatalf("ack = %+v, want OK=false Code=ended", ack)
+		}
+		if sawSteer.Load() || turnStarts.Load() != 1 {
+			t.Fatalf("settled worker must not steer or start Turn 2: sawSteer=%v turnStarts=%d", sawSteer.Load(), turnStarts.Load())
+		}
+	})
+}

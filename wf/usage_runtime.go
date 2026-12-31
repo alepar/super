@@ -944,6 +944,9 @@ func (c *cycle) captureUnitUsageWithPartial(in *instance, u *unit, explicitToken
 			}
 		}
 		sessionID = cmp.Or(hs.Session, u.Claim.Agent, r.Session)
+		if (u.RecoveryInterrupted || u.InterruptPending != "" || (u.Recovery != nil && u.Recovery.Interrupted)) && r.End == "" && u.RecoveryEnded == "" {
+			partial = true
+		}
 		deltaTokens := 0
 		if streamUsage, rawUsage, ok := normalizeHeadlessLaunchUsage(r, *hs, unitHarness, fallbackModel); ok {
 			usage = streamUsage

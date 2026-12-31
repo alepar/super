@@ -2,6 +2,7 @@ package wf
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -220,6 +221,8 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 		"HERDR_THREADS_CHILD_LABEL=stale-label",
 		"HERDR_THREADS_CONTINUITY_KEY=fixture-key",
 		"CODEX_THREAD_ID=fixture-thread",
+		harness.ClaimVar + "=staleclaim000000",
+		harness.HandleVar + "=wf-stale000000000000",
 	}
 
 	// Complete scout first so its session is recorded for ForkFrom bridge seeding.
@@ -241,7 +244,7 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 	}
 	claim := ins[0].Claim
 
-	seeds, err := e.SeedShared(id, []string{claim}, 1, co, env)
+	seeds, err := e.SeedShared(id, []string{claim}, 1, co, append(slices.Clone(env), harness.ParentVar+"=claude:stale-parent"))
 	if err != nil || len(seeds) != 1 {
 		t.Fatalf("SeedShared with additive controls = (%v, %v), want 1 seed", seeds, err)
 	}
@@ -249,18 +252,18 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 		t.Fatalf("want 2 launches (scout + bridge), got %d", len(startedArgvs))
 	}
 	seedEnv := startedEnvs[1]
-	for _, want := range []string{"HERDR_THREADS_CHILD=1", "HERDR_PANE_ID=fixture-pane"} {
+	for _, want := range []string{"HERDR_THREADS_CHILD=1", "HERDR_PANE_ID=fixture-pane", harness.ParentVar + "=codex:s1"} {
 		if !slices.Contains(seedEnv, want) {
 			t.Errorf("bridge seed env lacks %s: %v", want, seedEnv)
 		}
 	}
-	for _, drop := range []string{"HERDR_THREADS_CHILD_LABEL", "HERDR_THREADS_CONTINUITY_KEY", "CODEX_THREAD_ID"} {
+	for _, drop := range []string{"HERDR_THREADS_CHILD_LABEL", "HERDR_THREADS_CONTINUITY_KEY", "CODEX_THREAD_ID", harness.HandleVar, harness.ClaimVar} {
 		if len(harness.ScrubbedEnv(seedEnv, []string{drop})) != len(seedEnv) {
 			t.Errorf("bridge seed env includes scrubbed variable %s: %v", drop, seedEnv)
 		}
 	}
-	if slices.Contains(seedEnv, "HERDR_THREADS_CHILD=0") {
-		t.Errorf("bridge seed env retains inherited child marker: %v", seedEnv)
+	if slices.Contains(seedEnv, "HERDR_THREADS_CHILD=0") || slices.Contains(seedEnv, harness.ParentVar+"=claude:stale-parent") {
+		t.Errorf("bridge seed env retains inherited child or parent marker: %v", seedEnv)
 	}
 	seedJoined := strings.Join(startedArgvs[1], " ")
 	for _, want := range []string{pinnedBin, "--resume " + scoutRes.Session + " --fork-session", "--strict-mcp-config", "--mcp-config /etc/mcp.json", "--disallowedTools WebFetch"} {
@@ -281,6 +284,14 @@ func TestAdditiveControlsPreserveSeedFork(t *testing.T) {
 	}
 	if len(startedArgvs) != 3 {
 		t.Fatalf("want 3 launches (scout + bridge + fork), got %d", len(startedArgvs))
+	}
+	scoutHandle := envValue(startedEnvs[0], harness.HandleVar)
+	forkHandle := envValue(startedEnvs[2], harness.HandleVar)
+	if !strings.HasPrefix(scoutHandle, "wf-") || scoutHandle == "wf-stale000000000000" || !slices.Contains(startedEnvs[0], "HERDR_THREADS_CHILD_LABEL="+scoutHandle) {
+		t.Errorf("scout launch handle/label mismatch: handle=%q env=%v", scoutHandle, startedEnvs[0])
+	}
+	if !strings.HasPrefix(forkHandle, "wf-") || forkHandle == "wf-stale000000000000" || forkHandle == scoutHandle || !slices.Contains(startedEnvs[2], "HERDR_THREADS_CHILD_LABEL="+forkHandle) {
+		t.Errorf("fork launch handle/label mismatch: handle=%q scout=%q env=%v", forkHandle, scoutHandle, startedEnvs[2])
 	}
 	forkJoined := strings.Join(startedArgvs[2], " ")
 	for _, want := range []string{pinnedBin, "--resume " + seeds[0] + " --fork-session", "--strict-mcp-config", "--mcp-config /etc/mcp.json", "--disallowedTools WebFetch", "WebSearch"} {
@@ -311,6 +322,10 @@ func (p *seedOKProcess) Start(argv, env []string, _, _, stdout, _, status string
 func (*seedOKProcess) State(HeadlessStartedData) HeadlessState { return HeadlessExited }
 func (*seedOKProcess) Stop(HeadlessStartedData) error          { return nil }
 func (*seedOKProcess) Sandboxed() string                       { return "" }
+func (*seedOKProcess) CanMessage(HeadlessStartedData) bool     { return false }
+func (*seedOKProcess) SendMessage(context.Context, HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func TestHeadlessAdditiveFlagsValidationAndOrNil(t *testing.T) {
 	badArgs := []struct {

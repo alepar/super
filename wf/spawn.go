@@ -3,6 +3,7 @@ package wf
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -80,6 +82,12 @@ type HeadlessProcess interface {
 	// Sandboxed is the per-command sandbox this process runs inside, "" for
 	// none: a child started from it would be confined by it.
 	Sandboxed() string
+	// CanMessage reports whether the recorded live headless child runs under a
+	// supervisor protocol driver with an active live-message control mailbox.
+	CanMessage(h HeadlessStartedData) bool
+	// SendMessage delivers msg to a live protocol-driven headless child via its
+	// supervisor control mailbox and awaits its driver acknowledgement.
+	SendMessage(ctx context.Context, h HeadlessStartedData, msg harness.DriveMessage) (harness.DriveMessageAck, error)
 }
 
 // HeadlessState is what a headless child's supervisor last said of it.
@@ -203,6 +211,141 @@ const killGrace = 3 * time.Second
 
 func (osProcess) Sandboxed() string {
 	return sandboxedOS()
+}
+
+const headlessSendAckPoll = 25 * time.Millisecond
+
+var lastControlReqNano atomic.Int64
+
+func nextMonotonicControlReqNano() int64 {
+	now := time.Now().UnixNano()
+	for {
+		prev := lastControlReqNano.Load()
+		next := now
+		if next <= prev {
+			next = prev + 1
+		}
+		if lastControlReqNano.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
+
+func (p osProcess) CanMessage(h HeadlessStartedData) bool {
+	if h.Status == "" {
+		return false
+	}
+	root := safefs.AnchorRoot(h.Status, p.roots...)
+	st, err := readHeadlessStatusIn(root, h.Status)
+	if err != nil || st.Exited || st.Err != "" || !st.LiveMessage {
+		return false
+	}
+	if !supervisorBeatsIn(root, h.Status) {
+		return false
+	}
+	ctlDir, err := safefs.OpenDir(root, headlessControlDirPath(h.Status), false, 0)
+	if err != nil {
+		return false
+	}
+	_ = ctlDir.Close()
+	return true
+}
+
+func (p osProcess) SendMessage(ctx context.Context, h HeadlessStartedData, msg harness.DriveMessage) (harness.DriveMessageAck, error) {
+	if h.Status == "" {
+		return harness.DriveMessageAck{}, errors.New("headless launch has no supervisor status file")
+	}
+	root := safefs.AnchorRoot(h.Status, p.roots...)
+	st, err := readHeadlessStatusIn(root, h.Status)
+	if errors.Is(err, safefs.ErrUnsafePath) {
+		return harness.DriveMessageAck{}, err
+	}
+	if err != nil || st.Exited || st.Err != "" {
+		return harness.DriveMessageAck{ID: msg.ID, OK: false, Code: "ended", Error: "headless child is no longer running"}, nil
+	}
+	if !st.LiveMessage {
+		return harness.DriveMessageAck{ID: msg.ID, OK: false, Code: "unsupported", Error: "headless child does not support live messaging"}, nil
+	}
+	if !supervisorBeatsIn(root, h.Status) {
+		return harness.DriveMessageAck{ID: msg.ID, OK: false, Code: "unknown", Error: "headless supervisor heartbeat is stale"}, nil
+	}
+	ctlDir, err := safefs.OpenDir(root, headlessControlDirPath(h.Status), false, 0)
+	if err != nil {
+		return harness.DriveMessageAck{}, err
+	}
+	defer ctlDir.Close()
+
+	if msg.ID == "" {
+		var rnd [8]byte
+		if _, rerr := rand.Read(rnd[:]); rerr != nil {
+			return harness.DriveMessageAck{}, rerr
+		}
+		msg.ID = form.NewControlMessageID(rnd)
+	} else if cerr := form.CheckControlMessageID(msg.ID); cerr != nil {
+		return harness.DriveMessageAck{}, cerr
+	}
+	if msg.SentAt.IsZero() {
+		msg.SentAt = time.Now().UTC()
+	}
+
+	reqName := form.FormatControlReqName(nextMonotonicControlReqNano(), msg.ID)
+	ackName := form.FormatControlAckName(msg.ID)
+	rawReq, err := json.Marshal(msg)
+	if err != nil {
+		return harness.DriveMessageAck{}, err
+	}
+	if err := ctlDir.WriteFileAtomic(reqName, rawReq, 0o600, false); err != nil {
+		return harness.DriveMessageAck{}, err
+	}
+
+	tryReadAck := func() (harness.DriveMessageAck, bool, error) {
+		rawAck, rerr := ctlDir.ReadFileNoFollow(ackName)
+		if errors.Is(rerr, os.ErrNotExist) && !errors.Is(rerr, safefs.ErrUnsafePath) {
+			return harness.DriveMessageAck{}, false, nil
+		}
+		if rerr != nil {
+			return harness.DriveMessageAck{}, false, rerr
+		}
+		_ = ctlDir.Remove(ackName)
+		var ack harness.DriveMessageAck
+		if jerr := json.Unmarshal(rawAck, &ack); jerr != nil {
+			return harness.DriveMessageAck{}, false, jerr
+		}
+		ack.ID = cmp.Or(ack.ID, msg.ID)
+		return ack, true, nil
+	}
+
+	ticker := time.NewTicker(headlessSendAckPoll)
+	defer ticker.Stop()
+	for {
+		if ack, found, rerr := tryReadAck(); rerr != nil || found {
+			return ack, rerr
+		}
+		switch curState := p.State(h); curState {
+		case HeadlessRunning:
+		case HeadlessUnknown:
+			if ack, found, rerr := tryReadAck(); rerr != nil || found {
+				return ack, rerr
+			}
+			_ = ctlDir.Remove(reqName)
+			return harness.DriveMessageAck{ID: msg.ID, OK: false, Code: "unknown", Error: "headless supervisor heartbeat is stale"}, nil
+		default:
+			if ack, found, rerr := tryReadAck(); rerr != nil || found {
+				return ack, rerr
+			}
+			_ = ctlDir.Remove(reqName)
+			return harness.DriveMessageAck{ID: msg.ID, OK: false, Code: "ended", Error: "headless child exited before acknowledging message"}, nil
+		}
+		select {
+		case <-ctx.Done():
+			if ack, found, rerr := tryReadAck(); rerr != nil || found {
+				return ack, rerr
+			}
+			_ = ctlDir.Remove(reqName)
+			return harness.DriveMessageAck{}, ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 func (e *Engine) trustedRoots(run RunID) []string {
@@ -728,10 +871,7 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		if parent == "" {
 			parent = "wf-" + claim // a sessionless coordinator: still never the child's own
 		}
-		handle := ""
-		if cfg := c.headless(); cfg != nil && cfg.HandleEnv != "" {
-			handle = newHandle()
-		}
+		handle := newHandle()
 		childClaim := claim
 		if resuming {
 			childClaim = cmp.Or(unitFinishClaim(u), claim)
@@ -740,7 +880,10 @@ func (e *Engine) SpawnWith(run RunID, claim string, co Coordinator, environ []st
 		// the checks below see what the child gets, and only TMPDIR is set
 		// after them once the child's state directories are created.
 		tokenVar := c.gatewayTokenEnvVar()
-		env := append(childEnv(environ, c.headless(), target, hl, handle, tokenVar), harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent, harness.ClaimVar+"="+childClaim)
+		env := append(childEnv(environ, c.headless(), target, hl, handle, tokenVar),
+			harness.ParentVar+"="+normalizeHarness(co.Harness)+":"+parent,
+			harness.ClaimVar+"="+childClaim,
+			harness.HandleVar+"="+handle)
 		dir := c.workspace()
 		if dir == "" {
 			dir = c.e.opts.StateRoot

@@ -31,6 +31,14 @@ func capWait(d time.Duration) time.Duration {
 	return d
 }
 
+type headlessHintKind uint8
+
+const (
+	headlessHintNone headlessHintKind = iota
+	headlessHintBasic
+	headlessHintLive
+)
+
 // NextResult is what next <n> --wait returns: the instructions for the
 // coordinator (units to spawn, a gate, the ended, stopped or waiting one),
 // a halt that waits on a human, stalled units, quiet check-ins for units whose
@@ -63,6 +71,7 @@ type NextResult struct {
 	// childRunning is a started child of this coordinator in the result's
 	// snapshot. An offer alone does not establish that a child is running.
 	childRunning  bool
+	headlessHint  headlessHintKind
 	continuations *int         // issued Stop decisions for an attached, ended run
 	usage         *UsageReport // grouped-by-label usage summary for an ended run
 }
@@ -88,6 +97,18 @@ type StalledView struct {
 	// Asks is how many times next has put this episode's question, this one
 	// included: above 1, the earlier asks went unanswered (inconclusive).
 	Asks int `json:",omitempty"`
+	// ToolQuiet reports that the unit entered UnitQuiet because an observed
+	// tool execution went without stream or transcript writes past ToolQuietAfter.
+	ToolQuiet bool `json:",omitempty"`
+	// LastTool is the latest tool call observed on the unit's stream or transcript.
+	LastTool string `json:",omitempty"`
+	// Headless names the headless child harness when engine-supervised.
+	Headless string `json:",omitempty"`
+	// Handle is the headless child's minted opaque handle when configured.
+	Handle string `json:",omitempty"`
+	// LiveMessaging reports whether the supervised headless child currently
+	// accepts live in-process stdio messages via wf message.
+	LiveMessaging bool `json:",omitempty"`
 }
 
 // unprogressedAsk is the count of active answers in a row with no progress
@@ -166,16 +187,24 @@ func (e *Engine) NextWait(run RunID, n int, co Coordinator, timeout time.Duratio
 			if release == nil {
 				release = e.holdCoordinatorLock(run, co.Session)
 			}
+			preSeq := c.lastSeq
 			ins, err := c.handOutCycle(n, co)
 			if err != nil {
 				return err
 			}
 			res.Harness, res.workspace = c.caller.Harness, c.workspace()
 			res.Offer, res.More = c.offer, c.more
+			var headlessTargets []string
 			for _, in := range ins {
 				if in.Kind != InstructionWait {
 					res.Instructions = append(res.Instructions, in)
+					if in.Kind == InstructionAgent && in.Spawn != "" {
+						headlessTargets = append(headlessTargets, string(in.Dispatch.Family))
+					}
 				}
+			}
+			if len(headlessTargets) > 0 {
+				res.headlessHint = c.headlessOfferHintForTargets(headlessTargets, c.caller.Session, preSeq)
 			}
 			if h, ok := c.heldAt(); ok && len(res.Instructions) == 0 {
 				res.Blocked = &BlockedView{State: c.st.qualified(h), Child: h.ID, Reason: h.Reason}
@@ -472,6 +501,9 @@ func RenderNext(r NextResult, harnessName string, l func(verb string, args ...st
 			break
 		}
 	}
+	if hint := renderHeadlessHint(r.headlessHint, l); hint != "" {
+		b.WriteString(hint)
+	}
 	if r.More > 0 && hasAgent(r.Instructions) {
 		fmt.Fprintf(&b, "%d more are ready: %s\n", r.More, NextMore)
 	}
@@ -498,8 +530,13 @@ func RenderNext(r NextResult, harnessName string, l func(verb string, args ...st
 
 func renderStallCheck(b *strings.Builder, s StalledView, quiet bool, l func(verb string, args ...string) string) {
 	claim := ""
-	if s.Claim != "" {
+	switch {
+	case s.Claim != "" && s.Handle != "":
+		claim = " (claim " + s.Claim + ", handle=" + escapeControl(s.Handle) + ")"
+	case s.Claim != "":
 		claim = " (claim " + s.Claim + ")"
+	case s.Handle != "":
+		claim = " (handle=" + escapeControl(s.Handle) + ")"
 	}
 	recheck := "its next recheck"
 	if !s.Recheck.IsZero() {
@@ -516,7 +553,18 @@ func renderStallCheck(b *strings.Builder, s StalledView, quiet bool, l func(verb
 		// A child stuck on a prompt its coordinator could not
 		// see kept its lease on bare liveness answers, forever.
 		fmt.Fprintf(b, "%s %s: you answered active %d times in a row, and its child%s showed the engine no progress in between. Running alone is not enough now: look in the child's own thread.\n", label, s.Name, s.Unprogressed, claim)
+		if s.Headless != "" {
+			fmt.Fprintf(b, "  To inspect its stream tail, run:\n  %s\n", l("tail", s.Name))
+		}
 		fmt.Fprintf(b, "  If you saw it work since the last question (new output, a command still running), say what you saw:\n  %s\n", l("heartbeat", "active", s.Name, "--note", "<what you saw>"))
+		if s.Headless != "" {
+			if s.LiveMessaging {
+				fmt.Fprintf(b, "  To steer this live headless child over stdio without stopping it, or cancel its current turn/tool in-process and start a follow-up turn, run:\n  %s\n  %s\n",
+					l("message", s.Name, "--text", "<guidance>"),
+					l("message", s.Name, "--interrupt", "--text", "<guidance>"))
+			}
+			fmt.Fprintf(b, "  To stop this headless child cleanly into recovery (optional: pass --resume-text '<guidance>' to queue an in-place resume), run:\n  %s\n", l("interrupt", s.Name))
+		}
 		fmt.Fprintf(b, "  If it waits on a pending prompt (an approval or a question), resolve it as your harness allows, then run:\n  %s\n  If it shows an error, or you confirmed it exited without done or failed, run:\n  %s\n  and the unit is offered again.\n",
 			l("heartbeat", "active", s.Name), l("heartbeat", "died", s.Name))
 		// One cannot-tell instruction per round: the first waits for the
@@ -528,13 +576,48 @@ func renderStallCheck(b *strings.Builder, s StalledView, quiet bool, l func(verb
 		}
 		return
 	}
-	if quiet {
+	if quiet && s.ToolQuiet {
+		toolDetail := ""
+		if s.LastTool != "" {
+			toolDetail = "; last tool: " + escapeControl(s.LastTool)
+		}
+		fmt.Fprintf(b, "quiet %s: its child%s has been inside a tool call with no new output since %s%s. Is it still working?\n", s.Name, claim, s.Since.UTC().Format(time.RFC3339), toolDetail)
+	} else if quiet {
 		fmt.Fprintf(b, "quiet %s: its child%s has shown the engine no sign of life since %s (activity phase unknown). Is it still running?\n", s.Name, claim, s.Since.UTC().Format(time.RFC3339))
 	} else {
 		fmt.Fprintf(b, "stalled %s: its child%s has shown the engine no sign of life since %s. Is it still running?\n", s.Name, claim, s.Since.UTC().Format(time.RFC3339))
 	}
+	if s.Headless != "" {
+		fmt.Fprintf(b, "  Inspect its stream without stopping it:\n  %s\n  If it is still doing legitimate long work, rearm the wait:\n  %s\n",
+			l("tail", s.Name), l("heartbeat", "active", s.Name))
+		if s.LiveMessaging {
+			fmt.Fprintf(b, "  To steer this live headless child without stopping its running tool, run:\n  %s\n  To cancel its current turn/tool in-process and start the next turn immediately, run:\n  %s\n",
+				l("message", s.Name, "--text", "<guidance>"),
+				l("message", s.Name, "--interrupt", "--text", "<guidance>"))
+		}
+		fmt.Fprintf(b, "  To stop this headless child cleanly into recovery (optional: pass --resume-text '<guidance>' to queue an in-place resume), run:\n  %s\n  If you want to discard its session and restart fresh, run:\n  %s\n  If you cannot tell yet, run none of them and wait for fresh evidence: %s. Its claim stays pending meanwhile.\n",
+			l("interrupt", s.Name), l("heartbeat", "died", s.Name), again)
+		return
+	}
 	fmt.Fprintf(b, "  Look with your own harness, without stopping it: a quiet child may be inside one long tool call. If it is still working, run:\n  %s\n  If you confirmed it has exited without done or failed, run:\n  %s\n  If you cannot tell (you cannot see it, or your check failed or was refused), run neither and wait for fresh evidence: %s. Its claim stays pending meanwhile. Not seeing a child does not mean it is gone.\n",
 		l("heartbeat", "active", s.Name), l("heartbeat", "died", s.Name), again)
+}
+
+func renderHeadlessHint(kind headlessHintKind, l func(verb string, args ...string) string) string {
+	if kind == headlessHintNone || l == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("headless child controls (while a spawned child runs):\n")
+	b.WriteString("  inspect stream:\n")
+	b.WriteString("  " + l("tail", "<unit>") + "\n")
+	if kind == headlessHintLive {
+		b.WriteString("  live message (steer in-flight, or pass --interrupt to cancel current turn and send):\n")
+		b.WriteString("  " + l("message", "<unit>", "--text", "<guidance>") + "\n")
+	}
+	b.WriteString("  stop into recovery (optional --resume-text '<guidance>'):\n")
+	b.WriteString("  " + l("interrupt", "<unit>") + "\n")
+	return b.String()
 }
 
 func indent(s string) string {

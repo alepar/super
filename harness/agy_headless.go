@@ -75,6 +75,7 @@ func (agyHeadless) Spec() HeadlessSpec {
 			InitMCPStatus:   Unsupported("agy stream-json init omits MCP server connection status"),
 			InitToolList:    Unsupported("agy stream-json init omits observed tool inventory"),
 			EarlySettle:     Unsupported("agy CLI has no protocol driver or pre-next-turn stop hook"),
+			LiveMessage:     Native("agy acp --stdio supports concurrent session/prompt and session/cancel + session/prompt; print fallback does not"),
 		},
 		Accounting: StreamAccounting{
 			ImplicitCacheWrite: true,
@@ -152,6 +153,13 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 	unsup := UnsupportedFor(h, s)
 
 	bin := cmp.Or(s.Bin, "agy")
+	useACP, err := selectAgyTransport(ctx, s, bin)
+	if err != nil {
+		return LaunchPlan{}, err
+	}
+	if useACP {
+		return buildAgyACPLaunchPlan(ctx, bin, s, unsup)
+	}
 	argv := []string{bin, "--no-server"}
 	if s.Mode == LaunchResume {
 		argv = append(argv, "--resume", s.ParentSession)
@@ -226,8 +234,8 @@ func (h agyHeadless) BuildLaunch(ctx LaunchContext, s HeadlessSpawn) (LaunchPlan
 	}, nil
 }
 
-func (agyHeadless) DriveLaunch(context.Context, HeadlessDriveIO) error {
-	return errors.New("agy headless does not use a supervisor protocol driver")
+func (agyHeadless) DriveLaunch(ctx context.Context, dio HeadlessDriveIO) error {
+	return driveAgyLaunch(ctx, dio)
 }
 func (agyHeadless) ReadStream(ctx StreamReadContext, stdout string) HeadlessReading {
 	return agyHeadlessReadWith(stdout, ctx.ForkParentContext)
@@ -526,6 +534,7 @@ func applyAgyHeadlessTail(r *HeadlessReading, st *agyTailState, e *agyStreamEven
 		if su == nil {
 			return
 		}
+		r.End, r.Detail = HeadlessEndNone, ""
 		switch su.StepType {
 		case "agent_response", "tool", "thinking", "thought":
 			r.ResponseStarted = true

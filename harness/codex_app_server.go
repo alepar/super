@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/alepar/super/form"
@@ -46,6 +47,30 @@ const (
 // turn/completed after sending turn/interrupt on an observed .settled marker
 // (a var: a test seam).
 var codexEarlySettleTimeout = 5 * time.Second
+
+// codexMessageInterruptTimeout bounds how long driveCodexAppServer waits for
+// turn/completed after sending turn/interrupt for a live --interrupt message
+// (a var: a test seam).
+var codexMessageInterruptTimeout = 10 * time.Second
+
+// codexSteerDrainTimeout bounds how long driveCodexAppServer waits for a
+// racing turn/completed notification before falling back to turn/start when
+// turn/steer returns an error (a var: a test seam).
+var codexSteerDrainTimeout = 500 * time.Millisecond
+
+var errCodexChildEnded = errors.New("codex app-server closed stdout")
+
+func codexLiveMessageErrCode(err error, ctx context.Context) string {
+	if ctx.Err() != nil ||
+		errors.Is(err, errCodexChildEnded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) {
+		return "ended"
+	}
+	return "rpc_error"
+}
 
 // codexDeltaTouchInterval debounces mtime touches on the stream file when
 // model streaming deltas arrive without emitting a normalized JSONL event
@@ -259,9 +284,10 @@ func buildCodexAppServerLaunchPlan(bin string, req HeadlessSpawn, mcpArgs, mcpEn
 		Argv: argv,
 		Env:  mcpEnv,
 		Driver: &LaunchDriver{
-			Harness: "codex",
-			Kind:    codexDriverKindAppServer,
-			Config:  rawCfg,
+			Harness:     "codex",
+			Kind:        codexDriverKindAppServer,
+			Config:      rawCfg,
+			LiveMessage: true,
 		},
 		Unsupported: unsup,
 	}, nil
@@ -742,6 +768,7 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	if dio.ChildStdin == nil || dio.ChildStdout == nil || dio.StreamOut == nil {
 		return errors.New("codex app-server driver requires non-nil ChildStdin, ChildStdout, and StreamOut")
 	}
+	defer drainUnreadLiveMessages(dio.Messages)
 	var closeOnce sync.Once
 	closeStdin := func() {
 		closeOnce.Do(func() { _ = dio.ChildStdin.Close() })
@@ -895,6 +922,7 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	hasLatestTotal := false
 	var lastFatalErrMsg, lastFatalErrCode string
 	intentionalSettle := false
+	interruptingForMessage := false
 	var settleTicker *time.Ticker
 	var settleTickCh <-chan time.Time
 	var settleDeadlineTimer *time.Timer
@@ -921,6 +949,18 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			Type:  "turn.completed",
 			Usage: usagePtr,
 		})
+	}
+
+	isSettled := func() bool {
+		if intentionalSettle {
+			return true
+		}
+		if cfg.EarlySettle && dio.SettledPath != "" {
+			if _, err := os.Stat(dio.SettledPath); err == nil {
+				return true
+			}
+		}
+		return false
 	}
 
 	maybeTriggerEarlySettle := func() {
@@ -1113,6 +1153,10 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 				logf("codex app-server transient error (willRetry=true, code=%s): %s\n", code, p.Error.Message)
 				return nil
 			}
+			if (intentionalSettle || interruptingForMessage) && !isCodexLimitCode(code) {
+				logf("codex app-server error during intentional interrupt (code=%s): %s\n", code, p.Error.Message)
+				return nil
+			}
 			lastFatalErrMsg = p.Error.Message
 			lastFatalErrCode = code
 			emitErrorEvent(p.Error.Message, code)
@@ -1141,11 +1185,12 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 				return nil
 			}
 			turnCompleted = true
-			terminalEmitted = true
-			if p.Turn.Status == "completed" || (intentionalSettle && p.Turn.Status == "interrupted") {
+			turnActive = false
+			if p.Turn.Status == "completed" || ((intentionalSettle || interruptingForMessage) && (p.Turn.Status == "interrupted" || p.Turn.Status == "cancelled")) {
 				turnCompletedErr = nil
-				return emitCleanTurnCompleted()
+				return nil
 			}
+			terminalEmitted = true
 			var msg, code string
 			if p.Turn.Error != nil {
 				msg = p.Turn.Error.Message
@@ -1232,7 +1277,7 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 				return codexRPCIncoming{}, fmt.Errorf("%s timed out", method)
 			case item, ok := <-readCh:
 				if !ok {
-					return codexRPCIncoming{}, fmt.Errorf("codex app-server closed stdout while awaiting %s", method)
+					return codexRPCIncoming{}, fmt.Errorf("%w while awaiting %s", errCodexChildEnded, method)
 				}
 				if item.err != nil {
 					return codexRPCIncoming{}, item.err
@@ -1566,59 +1611,208 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	}
 
 	// 4. Start model turn (turn/start).
-	turnStartSent = true
 	type turnUserInput struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	}
-	turnResp, err := callRPC("turn/start", struct {
-		ThreadID       string              `json:"threadId"`
-		Input          []turnUserInput     `json:"input"`
-		Cwd            string              `json:"cwd,omitempty"`
-		ApprovalPolicy string              `json:"approvalPolicy"`
-		SandboxPolicy  *codexSandboxPolicy `json:"sandboxPolicy,omitempty"`
-		Model          string              `json:"model,omitempty"`
-		Effort         string              `json:"effort,omitempty"`
-	}{
-		ThreadID:       threadID,
-		Input:          []turnUserInput{{Type: "text", Text: string(briefBytes)}},
-		Cwd:            cfg.Cwd,
-		ApprovalPolicy: "never",
-		SandboxPolicy:  cfg.SandboxPolicy,
-		Model:          cfg.Model,
-		Effort:         cfg.Effort,
-	}, time.Now().Add(codexRPCThreadTimeout), true)
-	if err != nil {
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			emitErrorEvent("codex app-server turn/start failed: "+err.Error(), "")
-		}
-		return err
-	}
-	if turnResp.Error != nil {
-		msg := fmt.Sprintf("codex app-server turn/start error (%d): %s", turnResp.Error.Code, turnResp.Error.Message)
-		emitErrorEvent(msg, "")
-		bestEffortUnsubscribe(codexRPCUnsubTimeout)
-		return errors.New(msg)
-	}
-	var startedTurn struct {
-		Turn struct {
-			ID string `json:"id"`
-		} `json:"turn"`
-	}
-	if json.Unmarshal(turnResp.Result, &startedTurn) == nil && strings.TrimSpace(startedTurn.Turn.ID) != "" {
-		turnID = strings.TrimSpace(startedTurn.Turn.ID)
-	}
-	turnActive = true
-	if !turnStartedEmitted {
-		turnStartedEmitted = true
-		if err := emitEvent(struct {
-			Type string `json:"type"`
-		}{Type: "turn.started"}); err != nil {
+	startTurn := func(text string) error {
+		turnID = ""
+		turnStartSent = true
+		turnActive = false
+		turnStartedEmitted = false
+		turnCompleted = false
+		turnCompletedErr = nil
+		lastFatalErrMsg = ""
+		lastFatalErrCode = ""
+		turnResp, err := callRPC("turn/start", struct {
+			ThreadID       string              `json:"threadId"`
+			Input          []turnUserInput     `json:"input"`
+			Cwd            string              `json:"cwd,omitempty"`
+			ApprovalPolicy string              `json:"approvalPolicy"`
+			SandboxPolicy  *codexSandboxPolicy `json:"sandboxPolicy,omitempty"`
+			Model          string              `json:"model,omitempty"`
+			Effort         string              `json:"effort,omitempty"`
+		}{
+			ThreadID:       threadID,
+			Input:          []turnUserInput{{Type: "text", Text: text}},
+			Cwd:            cfg.Cwd,
+			ApprovalPolicy: "never",
+			SandboxPolicy:  cfg.SandboxPolicy,
+			Model:          cfg.Model,
+			Effort:         cfg.Effort,
+		}, time.Now().Add(codexRPCThreadTimeout), true)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				emitErrorEvent("codex app-server turn/start failed: "+err.Error(), "")
+			}
 			return err
 		}
+		if turnResp.Error != nil {
+			msg := fmt.Sprintf("codex app-server turn/start error (%d): %s", turnResp.Error.Code, turnResp.Error.Message)
+			emitErrorEvent(msg, "")
+			bestEffortUnsubscribe(codexRPCUnsubTimeout)
+			return errors.New(msg)
+		}
+		var startedTurn struct {
+			Turn struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
+		if json.Unmarshal(turnResp.Result, &startedTurn) == nil && strings.TrimSpace(startedTurn.Turn.ID) != "" {
+			turnID = strings.TrimSpace(startedTurn.Turn.ID)
+		}
+		if !turnCompleted {
+			turnActive = true
+		}
+		if !turnStartedEmitted {
+			turnStartedEmitted = true
+			if err := emitEvent(struct {
+				Type string `json:"type"`
+			}{Type: "turn.started"}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := startTurn(string(briefBytes)); err != nil {
+		return err
 	}
 
-	// 5. Stream turn notifications until turn/completed.
+	drainUntilTurnCompleted := func(timeout time.Duration) error {
+		if turnCompleted || timeout <= 0 {
+			return nil
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		for !turnCompleted {
+			select {
+			case <-ctx.Done():
+				sendInterruptOnCancel()
+				return ctx.Err()
+			case <-timer.C:
+				return nil
+			case item, ok := <-readCh:
+				if !ok {
+					return fmt.Errorf("%w while awaiting turn/completed", errCodexChildEnded)
+				}
+				if item.err != nil {
+					return item.err
+				}
+				if err := processFrame(item.line); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	handleLiveMessage := func(del DriveMessageDelivery) error {
+		if isSettled() {
+			maybeTriggerEarlySettle()
+			del.Respond(DriveMessageAck{OK: false, Code: "ended", Error: "worker already settled"})
+			return nil
+		}
+		if del.Message.Interrupt {
+			if !turnCompleted && turnID != "" {
+				interruptingForMessage = true
+				intID, err := sendRequest("turn/interrupt", struct {
+					ThreadID string `json:"threadId"`
+					TurnID   string `json:"turnId"`
+				}{ThreadID: threadID, TurnID: turnID})
+				if err != nil {
+					interruptingForMessage = false
+					del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(err, ctx), Error: err.Error()})
+					return err
+				}
+				drainErr := drainUntilTurnCompleted(codexMessageInterruptTimeout)
+				delete(pendingResponses, intID)
+				interruptingForMessage = false
+				if drainErr != nil {
+					code := codexLiveMessageErrCode(drainErr, ctx)
+					if !turnCompleted {
+						code = "ended"
+					}
+					del.Respond(DriveMessageAck{OK: false, Code: code, Error: drainErr.Error()})
+					return drainErr
+				}
+				if !turnCompleted {
+					del.Respond(DriveMessageAck{OK: false, Code: "timeout", Error: "timed out awaiting turn/completed after turn/interrupt"})
+					return nil
+				}
+			}
+			if isSettled() {
+				maybeTriggerEarlySettle()
+				del.Respond(DriveMessageAck{OK: false, Code: "ended", Error: "worker already settled"})
+				return nil
+			}
+			if turnCompletedErr != nil {
+				del.Respond(DriveMessageAck{OK: false, Code: "ended", Error: turnCompletedErr.Error()})
+				return nil
+			}
+			if err := startTurn(del.Message.Text); err != nil {
+				del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(err, ctx), Error: err.Error()})
+				return err
+			}
+			del.Respond(DriveMessageAck{OK: true, Delivery: "interrupted_and_sent"})
+			return nil
+		}
+
+		// Gentle message: steer active turn, or fall back to turn/start if the
+		// active turn just completed in a race.
+		if turnActive && !turnCompleted && turnID != "" {
+			steerResp, steerErr := callRPC("turn/steer", struct {
+				ThreadID       string          `json:"threadId"`
+				ExpectedTurnID string          `json:"expectedTurnId"`
+				Input          []turnUserInput `json:"input"`
+			}{
+				ThreadID:       threadID,
+				ExpectedTurnID: turnID,
+				Input:          []turnUserInput{{Type: "text", Text: del.Message.Text}},
+			}, time.Now().Add(codexRPCThreadTimeout), true)
+			if steerErr != nil {
+				del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(steerErr, ctx), Error: steerErr.Error()})
+				return steerErr
+			}
+			if steerResp.Error == nil {
+				var steered struct {
+					TurnID string `json:"turnId"`
+				}
+				if json.Unmarshal(steerResp.Result, &steered) == nil && strings.TrimSpace(steered.TurnID) != "" {
+					turnID = strings.TrimSpace(steered.TurnID)
+				}
+				del.Respond(DriveMessageAck{OK: true, Delivery: "steered"})
+				return nil
+			}
+			logf("codex app-server turn/steer returned (%d: %s); draining for turn/completed and falling back to turn/start\n",
+				steerResp.Error.Code, steerResp.Error.Message)
+		}
+		if err := drainUntilTurnCompleted(codexSteerDrainTimeout); err != nil {
+			code := codexLiveMessageErrCode(err, ctx)
+			if !turnCompleted {
+				code = "ended"
+			}
+			del.Respond(DriveMessageAck{OK: false, Code: code, Error: err.Error()})
+			return err
+		}
+		if isSettled() {
+			maybeTriggerEarlySettle()
+			del.Respond(DriveMessageAck{OK: false, Code: "ended", Error: "worker already settled"})
+			return nil
+		}
+		if turnCompletedErr != nil {
+			del.Respond(DriveMessageAck{OK: false, Code: "ended", Error: turnCompletedErr.Error()})
+			return nil
+		}
+		if err := startTurn(del.Message.Text); err != nil {
+			del.Respond(DriveMessageAck{OK: false, Code: codexLiveMessageErrCode(err, ctx), Error: err.Error()})
+			return err
+		}
+		del.Respond(DriveMessageAck{OK: true, Delivery: "started_turn"})
+		return nil
+	}
+
+	// 5. Stream turn notifications until final turn/completed.
+	msgCh := dio.Messages
 	if cfg.EarlySettle && dio.SettledPath != "" {
 		settleTicker = time.NewTicker(codexEarlySettlePoll)
 		settleTickCh = settleTicker.C
@@ -1635,22 +1829,18 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			settleDeadlineCh = nil
 			logf("codex app-server early settle interrupt timed out after %s; closing cleanly\n", codexEarlySettleTimeout)
 			turnCompleted = true
-			if !terminalEmitted {
-				terminalEmitted = true
-				if err := emitCleanTurnCompleted(); err != nil {
-					return err
-				}
+		case del, ok := <-msgCh:
+			if !ok {
+				msgCh = nil
+				continue
+			}
+			if err := handleLiveMessage(del); err != nil {
+				return err
 			}
 		case item, ok := <-readCh:
 			if !ok {
 				if intentionalSettle {
 					turnCompleted = true
-					if !terminalEmitted {
-						terminalEmitted = true
-						if err := emitCleanTurnCompleted(); err != nil {
-							return err
-						}
-					}
 					break
 				}
 				if !terminalEmitted {
@@ -1667,6 +1857,24 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			if err := processFrame(item.line); err != nil {
 				return err
 			}
+			if turnCompleted && turnCompletedErr == nil && msgCh != nil {
+				select {
+				case del, ok := <-msgCh:
+					if !ok {
+						msgCh = nil
+					} else if err := handleLiveMessage(del); err != nil {
+						return err
+					}
+				default:
+				}
+			}
+		}
+	}
+
+	if turnCompletedErr == nil && !terminalEmitted {
+		terminalEmitted = true
+		if err := emitCleanTurnCompleted(); err != nil {
+			return err
 		}
 	}
 

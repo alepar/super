@@ -48,7 +48,7 @@ func (c *cycle) recoveryInstruction(in *instance) (Instruction, bool) {
 	case in.Unit != nil && in.Unit.Recovery != nil && in.Unit.State.claimed() && !in.Settled:
 		o := in.Unit.Recovery
 		v = RecoveryView{Unit: o.Unit, Cause: o.Cause, Transcript: o.Transcript, LastTool: o.LastTool, LastMessage: o.LastMessage,
-			Headless: o.Headless, Stream: o.Stream, Ended: o.Ended, EndDetail: o.EndDetail, LimitResets: o.LimitResets,
+			Headless: o.Headless, Interrupted: o.Interrupted, Stream: o.Stream, Ended: o.Ended, EndDetail: o.EndDetail, LimitResets: o.LimitResets,
 			ExitCode: o.ExitCode, ErrLog: o.ErrLog, StreamTail: o.StreamTail,
 			Result: o.Result, Resume: o.Resume, ResumeSession: o.ResumeSession, Commands: map[string]string{
 				RecoveryRestart: l("recover", o.Unit, RecoveryRestart),
@@ -181,13 +181,17 @@ func headlessEndText(v RecoveryView) string {
 // ended without done or failed (F1), with the engine's reading of where it
 // stopped.
 func (c *cycle) offerEnded(in *instance, cause string) error {
+	return c.offerEndedWith(in, cause, false)
+}
+
+func (c *cycle) offerEndedWith(in *instance, cause string, interrupted bool) error {
 	u := in.Unit
 	a := harness.For(u.Claim.Harness)
 	var tool, msg string
 	if tr := a.Transcripts(); tr != nil && tr.Telemetry() != nil {
 		tool, msg = tr.Telemetry().Tail(u.Claim.Transcript)
 	}
-	d := RecoveryOfferedData{Unit: u.Name, Cause: cause, Transcript: u.Claim.Transcript, LastTool: tool, LastMessage: msg}
+	d := RecoveryOfferedData{Unit: u.Name, Cause: cause, Interrupted: interrupted, Transcript: u.Claim.Transcript, LastTool: tool, LastMessage: msg}
 	if hs := headlessOf(u); hs != nil {
 		roots := c.trustedRoots()
 		d.Headless = hs.Harness
@@ -588,7 +592,11 @@ func (c *cycle) applyRecoveryAnswers() error {
 		}
 		switch choice {
 		case RecoveryRestart:
-			if err := c.loseUnit(in, LostCauseDied, true); err != nil {
+			lostCause := LostCauseDied
+			if u.RecoveryInterrupted {
+				lostCause = LostCauseInterrupted
+			}
+			if err := c.loseUnit(in, lostCause, true); err != nil {
 				return err
 			}
 		case RecoveryGiveUp:

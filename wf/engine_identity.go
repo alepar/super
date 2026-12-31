@@ -288,7 +288,7 @@ const endSettle = 15 * time.Second
 // settle deadline, or a blocking wait would wake for it again and again.
 func (c *cycle) endWatched(in *instance) bool {
 	u := in.Unit
-	return c.untilUnitAllows(in) && u != nil && !in.Settled && u.State.claimed() && u.Claim != nil && !u.waveClaim() && u.Claim.Transcript != "" && u.Recovery == nil && u.PendingResume == nil && !c.headlessLive(u)
+	return c.untilUnitAllows(in) && u != nil && !in.Settled && u.State.claimed() && u.Claim != nil && !u.waveClaim() && u.Claim.Transcript != "" && u.Recovery == nil && u.PendingResume == nil && u.InterruptPending == "" && !c.headlessLive(u)
 }
 
 // settledEndWatched reports whether in is an early-settled child whose

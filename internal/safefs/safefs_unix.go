@@ -248,6 +248,41 @@ func (d *Dir) Sync() error {
 	return nil
 }
 
+// ModTime returns the modification time of the open directory descriptor via
+// fstat without performing any path lookup.
+func (d *Dir) ModTime() (time.Time, error) {
+	if err := d.checkOpen(); err != nil {
+		return time.Time{}, err
+	}
+	var st unix.Stat_t
+	err := fstatEINTR(d.fd, &st)
+	runtime.KeepAlive(d)
+	if err != nil {
+		return time.Time{}, &os.PathError{Op: "fstat", Path: d.path, Err: err}
+	}
+	return time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec)), nil
+}
+
+// Readdirnames returns the names of all entries in d by opening "." relative
+// to d.fd so d.fd's directory offset is untouched and no symlinks are followed.
+func (d *Dir) Readdirnames() ([]string, error) {
+	if err := d.checkOpen(); err != nil {
+		return nil, err
+	}
+	dupFD, err := openatEINTR(d.fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	runtime.KeepAlive(d)
+	if err != nil {
+		return nil, &os.PathError{Op: "openat", Path: d.path, Err: err}
+	}
+	f := os.NewFile(uintptr(dupFD), d.path)
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return names, nil
+}
+
 func (d *Dir) checkOpen() error {
 	if d == nil || d.fd < 0 {
 		return fmt.Errorf("safefs: closed Dir: %w", os.ErrClosed)

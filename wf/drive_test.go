@@ -413,7 +413,11 @@ func (p *dwWaveProc) Stop(h wf.HeadlessStartedData) error {
 	return nil
 }
 
-func (p *dwWaveProc) Sandboxed() string { return "" }
+func (p *dwWaveProc) Sandboxed() string                      { return "" }
+func (p *dwWaveProc) CanMessage(wf.HeadlessStartedData) bool { return false }
+func (p *dwWaveProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func dwForkWaveDef(t *testing.T, name, family string, lanes ...string) *wf.Def {
 	t.Helper()

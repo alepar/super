@@ -704,6 +704,7 @@ type claudeHeadlessTailFields struct {
 	} `json:"error"`
 	Subtype        string   `json:"subtype"`
 	IsError        bool     `json:"is_error"`
+	WFSuperseded   bool     `json:"wf_superseded"`
 	TerminalReason string   `json:"terminal_reason"`
 	APIErrorStatus int      `json:"api_error_status"`
 	Result         string   `json:"result"`
@@ -727,9 +728,15 @@ func applyClaudeHeadlessContent(r *HeadlessReading, content []claudeHeadlessCont
 
 func applyClaudeHeadlessTail(r *HeadlessReading, limited *bool, resets *time.Time, e *claudeHeadlessTailFields) {
 	switch e.Type {
-	case "stream_event":
+	case "stream_event", "assistant":
 		r.ResponseStarted = true
+		r.End, r.Detail, r.ResetsAt = HeadlessEndNone, "", time.Time{}
+	case "user":
+		r.End, r.Detail, r.ResetsAt = HeadlessEndNone, "", time.Time{}
 	case "system":
+		if e.Subtype == "task_started" {
+			r.End, r.Detail, r.ResetsAt = HeadlessEndNone, "", time.Time{}
+		}
 		if e.Subtype == "task_progress" && strings.TrimSpace(e.LastToolName) != "" {
 			r.LastTool = oneLineCut(strings.TrimSpace(e.LastToolName + " " + e.Description))
 		}
@@ -746,6 +753,9 @@ func applyClaudeHeadlessTail(r *HeadlessReading, limited *bool, resets *time.Tim
 		}
 	case "result":
 		r.ResponseStarted = true
+		if e.WFSuperseded {
+			return
+		}
 		r.Detail = oneLineCut(strings.TrimSpace(e.Subtype + " " + e.TerminalReason))
 		if r.Detail == "" && len(e.Errors) > 0 {
 			r.Detail = oneLineCut(e.Errors[0])
@@ -782,7 +792,7 @@ func claudeHeadlessReadTail(stdout string) HeadlessReading {
 			return
 		}
 		if e.Type == "assistant" {
-			r.ResponseStarted = true
+			applyClaudeHeadlessTail(&r, &limited, &resets, &e.claudeHeadlessTailFields)
 			var msg struct {
 				Content []claudeHeadlessContent `json:"content"`
 			}
@@ -863,7 +873,7 @@ func claudeHeadlessReadWith(stdout string, forkParentCtx int64) HeadlessReading 
 		}
 		switch e.Type {
 		case "assistant":
-			r.ResponseStarted = true
+			applyClaudeHeadlessTail(&r, &limited, &resets, &e.claudeHeadlessTailFields)
 			var msg struct {
 				ID       string                  `json:"id"`
 				RawModel json.RawMessage         `json:"model"`

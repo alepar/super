@@ -3,6 +3,7 @@ package wf_test
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	hn "github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
 )
 
@@ -114,8 +116,8 @@ func fakeHeadlessMain() int {
 		}
 		fmt.Println(name + " 9.9.9 (fake)")
 		return 0
-	case "debug models":
-		// This fixture exercises launch behavior with offline tier defaults.
+	case "debug models", "--help", "app-server --help", "acp --help":
+		// This fixture exercises launch behavior with offline tier defaults and direct pipe/exec transports.
 		return 2
 	case "exec fork --help":
 		if name != "codex" || os.Getenv("WF_TEST_FAKE_NO_FORK") == "1" {
@@ -1241,7 +1243,11 @@ func (p *fakeProc) Stop(wf.HeadlessStartedData) error {
 	p.kills++
 	return nil
 }
-func (p *fakeProc) Sandboxed() string { return p.sandbox }
+func (p *fakeProc) Sandboxed() string                      { return p.sandbox }
+func (p *fakeProc) CanMessage(wf.HeadlessStartedData) bool { return false }
+func (p *fakeProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 // A spawn that finds itself inside Codex's sandbox: when the segment's
 // preflight found a rule for the printed command, the refusal says the

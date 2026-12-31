@@ -195,7 +195,11 @@ func (p *gwMockProc) Stop(h HeadlessStartedData) error {
 	return nil
 }
 
-func (p *gwMockProc) Sandboxed() string { return "" }
+func (p *gwMockProc) Sandboxed() string                   { return "" }
+func (p *gwMockProc) CanMessage(HeadlessStartedData) bool { return false }
+func (p *gwMockProc) SendMessage(context.Context, HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func (p *gwMockProc) setState(pid int, st HeadlessState) {
 	p.mu.Lock()

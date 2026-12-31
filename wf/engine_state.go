@@ -1372,6 +1372,7 @@ func (st *runState) apply(r JournalRecord) error {
 			return corrupt(r, "recovery_offered for %q, which is not the instance's claimed unit", d.Unit)
 		}
 		in.Unit.Recovery = d
+		in.Unit.InterruptPending = ""
 	case *RecoveryAnsweredData:
 		if in.Phase == phaseHalted && in.Recovery {
 			// An exhaustion offer's answer: applied by the next drive
@@ -1389,6 +1390,7 @@ func (st *runState) apply(r JournalRecord) error {
 		offer := in.Unit.Recovery
 		in.Unit.RecoveryCause = offer.Cause
 		in.Unit.RecoveryEnded = offer.Ended
+		in.Unit.RecoveryInterrupted = offer.Interrupted
 		in.Unit.RecoveryClass = d.Class
 		in.Unit.Recovery, in.Unit.RecoveryAnswer = nil, d.Choice
 		if d.Choice == RecoveryRestart {

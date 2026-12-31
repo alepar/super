@@ -1656,6 +1656,22 @@ func (c *cycle) unitsThatFit(order []*instance, others []Instruction, co Coordin
 		bytes += len(note) + 1
 		lines++
 	}
+	if !relist && len(order) > 0 {
+		var headlessTargets []string
+		for _, cand := range order {
+			if d := c.callerDispatch(cand); d.Family != "" {
+				headlessTargets = append(headlessTargets, string(d.Family))
+			}
+		}
+		switch c.headlessOfferHintForTargets(headlessTargets, co.Session, c.lastSeq) {
+		case headlessHintLive:
+			bytes += 3*(len(c.workspace())+128) + 260
+			lines += 7
+		case headlessHintBasic:
+			bytes += 2*(len(c.workspace())+128) + 180
+			lines += 5
+		}
+	}
 	over := func(bytes, lines int) bool {
 		return co.OutBytes > 0 && bytes > co.OutBytes || co.OutLines > 0 && lines > co.OutLines
 	}
@@ -1702,6 +1718,42 @@ func (c *cycle) unitsThatFit(order []*instance, others []Instruction, co Coordin
 		}
 	}
 	return len(order)
+}
+
+func (c *cycle) hasPriorHeadlessOfferInSegment(session string, maxSeq int64) bool {
+	var segStart int64
+	if cur := c.st.segment(); cur != nil {
+		segStart = cur.Start
+	}
+	for _, r := range c.queryEventsByKinds(JournalHandedOut) {
+		if r.Seq < segStart || r.Seq > maxSeq {
+			continue
+		}
+		d, err := decodeData(r)
+		if err != nil {
+			continue
+		}
+		if ho, ok := d.(*HandedOutData); ok && ho.childHarness() != "" && ho.Session == session {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *cycle) headlessOfferHintForTargets(targets []string, session string, preSeq int64) headlessHintKind {
+	if len(targets) == 0 || c.hasPriorHeadlessOfferInSegment(session, preSeq) {
+		return headlessHintNone
+	}
+	for _, raw := range targets {
+		target := normalizeHarness(raw)
+		if target == "" || c.headless().customCmd(target) != nil {
+			continue
+		}
+		if hl := harness.HeadlessFor(target); hl != nil && hl.Spec().Capabilities.LiveMessage.Supported() {
+			return headlessHintLive
+		}
+	}
+	return headlessHintBasic
 }
 
 // passedOver reports whether in's unit is offered again as never started.

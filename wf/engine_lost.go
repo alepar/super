@@ -36,7 +36,7 @@ func isGatewayLoss(cause string) bool {
 }
 
 func isLostCapExempt(cause string) bool {
-	return cause == LostCauseOrphan || cause == LostCauseGatewayLost
+	return cause == LostCauseOrphan || cause == LostCauseGatewayLost || cause == LostCauseInterrupted
 }
 
 // loseUnit is lose; noted is true when the caller journaled the degraded

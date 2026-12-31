@@ -1,6 +1,7 @@
 package wftest_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,6 +21,10 @@ func (p liveProc) Start(_, _ []string, _, _, _, _, _ string) (int, uint64, error
 func (liveProc) State(wf.HeadlessStartedData) wf.HeadlessState { return wf.HeadlessRunning }
 func (liveProc) Stop(wf.HeadlessStartedData) error             { return nil }
 func (liveProc) Sandboxed() string                             { return "" }
+func (liveProc) CanMessage(wf.HeadlessStartedData) bool        { return false }
+func (liveProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 // crHeadlessDef is crSimpleDef's agent on the claude harness, for a codex
 // coordinator.
@@ -140,6 +145,10 @@ func (p seedProc) Start(_, _ []string, _, _, stdout, _, _ string) (int, uint64, 
 func (seedProc) State(wf.HeadlessStartedData) wf.HeadlessState { return wf.HeadlessExited }
 func (seedProc) Stop(wf.HeadlessStartedData) error             { return nil }
 func (seedProc) Sandboxed() string                             { return "" }
+func (seedProc) CanMessage(wf.HeadlessStartedData) bool        { return false }
+func (seedProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 // seedRun is headlessRun for a cross-model ForkFrom step that seeds a bridge session.
 func seedRun(t *testing.T, crash bool) *drv {

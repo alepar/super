@@ -15,6 +15,10 @@ func (d *Dir) Close() error { return nil }
 
 func (d *Dir) Sync() error { return ErrUnsupported }
 
+func (d *Dir) ModTime() (time.Time, error) { return time.Time{}, ErrUnsupported }
+
+func (d *Dir) Readdirnames() ([]string, error) { return nil, ErrUnsupported }
+
 func (d *Dir) WriteFileAtomic(name string, data []byte, perm os.FileMode, syncFile bool) error {
 	return ErrUnsupported
 }

@@ -202,10 +202,11 @@ type EngineOptions struct {
 	EffectRunner   EffectRunner  // nil: .Detached() commands run inline
 	// Progress receives a detached command's progress lines while it runs
 	// inline because the host's detach mode is none; nil writes none.
-	Progress      io.Writer
-	ProgressEvery time.Duration          // default 30s: how often an inline detached command reports it is still running
-	RunDir        func(run RunID) string // the run's directory for detached result files; nil or "" disables detaching
-	StallDefault  time.Duration          // default 20m: the stall threshold of a class with no history
+	Progress       io.Writer
+	ProgressEvery  time.Duration          // default 30s: how often an inline detached command reports it is still running
+	RunDir         func(run RunID) string // the run's directory for detached result files; nil or "" disables detaching
+	StallDefault   time.Duration          // default 20m: the stall threshold of a class with no history
+	ToolQuietAfter time.Duration          // default 20m: how long an active tool call suppresses quiet checks without stream/transcript writes
 	// TranscriptMtime reports when the transcript at path was last written;
 	// default os.Stat's ModTime. fs.ErrNotExist means no write yet; any other
 	// error means the path cannot be statted, and the unit is never stalled by
@@ -359,6 +360,9 @@ func NewEngine(j Journal, reg *Adapters, opts EngineOptions) Executor {
 	}
 	if opts.StallDefault == 0 {
 		opts.StallDefault = 20 * time.Minute
+	}
+	if opts.ToolQuietAfter == 0 {
+		opts.ToolQuietAfter = DefaultToolQuietAfter
 	}
 	customMtime := opts.TranscriptMtime != nil
 	if opts.TranscriptMtime == nil {

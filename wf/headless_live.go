@@ -114,7 +114,11 @@ func (c *cycle) headlessLive(u *unit) bool {
 	if hs == nil {
 		return false
 	}
-	switch c.headlessProc().State(*hs) {
+	hsCheck := *hs
+	if u.InterruptPending != "" {
+		hsCheck.SingleShot = true
+	}
+	switch c.headlessProc().State(hsCheck) {
 	case HeadlessExited:
 		return false
 	case HeadlessUnknown, HeadlessPending:
@@ -327,7 +331,11 @@ func (c *cycle) loseGoneHeadless() error {
 			continue
 		}
 		p := c.headlessProc()
-		state := pollRetiredHeadlessState(p, *hs)
+		hsCheck := *hs
+		if u.InterruptPending != "" {
+			hsCheck.SingleShot = true
+		}
+		state := pollRetiredHeadlessState(p, hsCheck)
 		if state != HeadlessExited {
 			continue // running, draining, or unknown: the lease decides, not a guess
 		}
@@ -340,6 +348,12 @@ func (c *cycle) loseGoneHeadless() error {
 		}
 		if in.Settled {
 			if err := c.withdrawSettledUnit(in, cause); err != nil {
+				return err
+			}
+			continue
+		}
+		if u.InterruptPending != "" {
+			if err := c.offerEndedWith(in, u.InterruptPending, true); err != nil {
 				return err
 			}
 			continue

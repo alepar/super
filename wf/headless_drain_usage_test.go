@@ -1,6 +1,7 @@
 package wf
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"math"
@@ -12,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/alepar/super/harness"
 )
 
 type hdMockLaunch struct {
@@ -81,7 +84,11 @@ func (p *hdMockProc) Stop(h HeadlessStartedData) error {
 	return nil
 }
 
-func (p *hdMockProc) Sandboxed() string { return "" }
+func (p *hdMockProc) Sandboxed() string                   { return "" }
+func (p *hdMockProc) CanMessage(HeadlessStartedData) bool { return false }
+func (p *hdMockProc) SendMessage(context.Context, HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func (p *hdMockProc) setState(pid int, st HeadlessState, onStop func() HeadlessState) {
 	p.mu.Lock()
@@ -346,6 +353,7 @@ func TestSingleShotDrainingRetiredHeadlessStopsSupervisorAndHarvestsUsage(t *tes
 		goFile := filepath.Join(t.TempDir(), "cli-go")
 		fakeClaude := filepath.Join(binDir, "claude")
 		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"--help\" ]; then exit 1; fi\n" +
 			"sleep 60 </dev/null >/dev/null 2>&1 &\n" +
 			"touch " + readyFile + "\n" +
 			"while [ ! -f " + goFile + " ]; do sleep 0.02; done\n" +

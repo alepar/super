@@ -35,6 +35,7 @@ var engineOnlyOptions = map[string]string{
 	"EffectPoll":            "tuning default (2s)",
 	"ProgressEvery":         "tuning default (30s)",
 	"StallDefault":          "tuning default (20m)",
+	"ToolQuietAfter":        "tuning default (20m)",
 	"TranscriptMtime":       "test seam: default os.Stat's ModTime",
 	"HeadlessProcess":       "test seam: default the host's processes (setsid start, /proc liveness)",
 	"ModelClass":            "test seam: pins wf.ModelClass() in wftest simulations",
@@ -465,6 +466,12 @@ var wiProbes = map[string]wiProbe{
 	"recover --class":                       {"recovery", "recover w1 {name} give-up --class unavailable", "recover w1 {name} give-up"},
 	"recover --note":                        {"recovery", "recover w1 {name} restart --note amend", "recover w1 {name} restart"},
 	"recover --resume-text":                 {"recovery", "recover w1 {name} resume --resume-text extra", "recover w1 {name} resume"},
+	"interrupt --reason":                    {"spawned-claimed", "interrupt w1 {name} --reason stuck", "interrupt w1 {name}"},
+	"interrupt --resume-text":               {"spawned-claimed", "interrupt w1 {name} --resume-text steer", "interrupt w1 {name}"},
+	"message --text":                        {"spawned-live", "message w1 {name} --text steer", "message w1 {name}"},
+	"message --stdin":                       {"spawned-live", "message w1 {name} --stdin --text steer", "message w1 {name} --text steer"},
+	"message --interrupt":                   {"spawned-live", "message w1 {name} --text steer --interrupt", "message w1 {name} --text steer"},
+	"message --json":                        {"spawned-live", "message w1 {name} --text steer --json", "message w1 {name} --text steer"},
 	"tail --json":                           {"spawned", "tail w1 {name} --json", "tail w1 {name}"},
 	"next --timeout":                        {"claimed", "next w1 1 --timeout 100ms", "next w1 1 --timeout 300ms"},
 	"next --json":                           {"agent", "next w1 1 --json", "next w1 1"},
@@ -803,6 +810,7 @@ func TestStatusSchemaRoundTrips(t *testing.T) {
 		"RecoveryView.Transcript":          "needs a child transcript that ended without done (F1); TestEndedChildIsOfferedForRecovery covers it",
 		"RecoveryView.LastTool":            "needs a child transcript that ended without done (F1); TestEndedChildIsOfferedForRecovery covers it",
 		"RecoveryView.Headless":            "needs a headless child that ended without done; TestDriveRestartsOnlyOnAParsedNormalEnd acts on it",
+		"RecoveryView.Interrupted":         "needs an interrupted headless child; TestInterrupt* covers it",
 		"RecoveryView.Stream":              "needs a headless child that ended without done; TestHeadlessRecoveryOfferCarriesTheChildsReportedEnd covers it",
 		"RecoveryView.Ended":               "needs a headless child that ended without done; TestHeadlessRecoveryOfferCarriesTheChildsReportedEnd covers it",
 		"RecoveryView.EndDetail":           "needs a headless child that ended without done; TestHeadlessRecoveryOfferCarriesTheChildsReportedEnd covers it",
@@ -842,7 +850,8 @@ func TestStatusSchemaRoundTrips(t *testing.T) {
 		"UnitStatus.Pid":                   "needs a started headless child; TestHeadlessStatusShowsChildHarness covers it",
 		"UnitStatus.StartErr":              "needs a headless child that exited before fetching; TestHeadlessStatusShowsChildHarness covers it",
 		"UnitStatus.Stream":                "needs a started headless child; TestDriveRestartsAnEndedChildThenLeavesItToAPerson reads it through tail",
-		"UnitStatus.Handle":                "needs a started headless child of a run with a child-handle variable; TestHeadlessChildCarriesAMintedHandle reads it",
+		"UnitStatus.Handle":                "needs a started headless child; TestHeadlessChildCarriesAMintedHandle reads it",
+		"UnitStatus.LiveMessage":           "needs a live protocol-driven headless child; TestMessage* covers it",
 		"RunStatus.Children":               "needs a family hint and a bound segment; TestHeadlessStatusShowsChildHarness covers it",
 		"HarnessCheckedData.Harness":       "needs a family hint and a bound segment; TestHeadlessStatusShowsChildHarness covers it",
 		"HarnessCheckedData.Coordinator":   "as Harness",
@@ -1353,6 +1362,54 @@ func init() {
 	wiScenarios["spawned"] = func(w *wiEnv) {
 		spawnable(w)
 		w.must("spawn", "w1", "--claim", w.vars["{claim}"])
+	}
+	wiScenarios["spawned-claimed"] = func(w *wiEnv) {
+		w.must("run", "family-codex", "--workspace", w.ws, "--run-id", "w1", `--headless-cmd=codex=["sleep","30"]`)
+		wiChildrenExit(w)
+		in := w.instructions("next", "w1", "1", "--json")[0]
+		w.vars["{claim}"], w.vars["{name}"] = in.Claim, in.Name
+		w.must("spawn", "w1", "--claim", w.vars["{claim}"], "--single-shot")
+	}
+	wiScenarios["spawned-live"] = func(w *wiEnv) {
+		hn.ResetCodexAppServerProbeCache()
+		hn.ResetCodexMCPListCache()
+		w.undo = append(w.undo, func() {
+			hn.ResetCodexAppServerProbeCache()
+			hn.ResetCodexMCPListCache()
+		})
+		bin, err := os.Executable()
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		fakes := w.t.TempDir()
+		codexFake := filepath.Join(fakes, "codex")
+		script := fmt.Sprintf(`#!/bin/sh
+case "$1" in
+  --version) echo "codex 0.179.0"; exit 0 ;;
+  login) echo "Logged in using ChatGPT"; exit 0 ;;
+  app-server)
+    for a in "$@"; do
+      if [ "$a" = "--help" ]; then
+        echo "Usage: codex app-server --stdio"
+        exit 0
+      fi
+    done
+    exec %q --wf-test-fake-app-server --mode live-mailbox
+    ;;
+  *) echo "[]"; exit 0 ;;
+esac
+`, bin)
+		if err := os.WriteFile(codexFake, []byte(script), 0o755); err != nil {
+			w.t.Fatal(err)
+		}
+		w.t.Setenv("PATH", fakes+string(os.PathListSeparator)+os.Getenv("PATH"))
+		w.t.Setenv("CODEX_HOME", w.t.TempDir())
+		w.must("run", "family-codex", "--workspace", w.ws, "--run-id", "w1")
+		w.undo = append(w.undo, func() { _, _, _ = w.verb("stop", "w1", "--reason", "cleanup") })
+		wiChildrenExit(w)
+		in := w.instructions("next", "w1", "1", "--json")[0]
+		w.vars["{claim}"], w.vars["{name}"] = in.Claim, in.Name
+		w.must("spawn", "w1", "--claim", w.vars["{claim}"], "--single-shot")
 	}
 }
 

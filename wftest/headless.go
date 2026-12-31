@@ -1,10 +1,12 @@
 package wftest
 
 import (
+	"context"
 	"os"
 	"slices"
 	"sync"
 
+	"github.com/alepar/super/harness"
 	"github.com/alepar/super/wf"
 )
 
@@ -126,6 +128,14 @@ func (f *FakeHeadless) Stop(h wf.HeadlessStartedData) error {
 
 // Sandboxed implements wf.HeadlessProcess.
 func (*FakeHeadless) Sandboxed() string { return "" }
+
+// CanMessage implements wf.HeadlessProcess.
+func (*FakeHeadless) CanMessage(wf.HeadlessStartedData) bool { return false }
+
+// SendMessage implements wf.HeadlessProcess.
+func (*FakeHeadless) SendMessage(context.Context, wf.HeadlessStartedData, harness.DriveMessage) (harness.DriveMessageAck, error) {
+	return harness.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 // WithHeadless configures a Sim with Cap(n) to play a coordinator on
 // coordinatorHarness that launches cross-harness units via single-shot

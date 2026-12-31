@@ -1069,6 +1069,81 @@ var Subcommands = []Subcommand{
 		},
 	},
 	{
+		Name:    "interrupt",
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--reason text", "--resume-text text"},
+		Summary: "stop one live headless child cleanly and open its recovery offer (with --resume-text, queue an in-place resume in one step) without touching sibling units",
+		handle:  (*cli).drive,
+		subject: "run id",
+		Args:    []string{"name"},
+		define: func(fs *flag.FlagSet, f *flags) {
+			fs.StringVar(&f.reason, "reason", "", "why the headless child is being interrupted; journaled on its recovery offer")
+			fs.StringVar(&f.resumeText, "resume-text", "", "atomically answer the recovery offer with resume and pass this guidance to the resumed headless child")
+		},
+		act: func(c *cli, row Subcommand, stateDir string, run RunID, f *flags) int {
+			co := envCoordinator(c.env)
+			return c.withEngine(row, stateDir, func(x Executor) int {
+				e := x.(*Engine)
+				e.opts.operatorChild = c.operatorChild
+				res, err := e.InterruptWith(run, f.args[0], InterruptOptions{
+					Reason:     f.reason,
+					ResumeText: f.resumeText,
+				}, co)
+				if err != nil {
+					return c.fromError(row.Name, err)
+				}
+				fmt.Fprintln(c.stdout, res.Summary)
+				return exitOK
+			})
+		},
+	},
+	{
+		Name:    "message",
+		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--text msg", "--stdin", "--interrupt", "--json"},
+		Summary: "deliver a live message over stdio to a running protocol-driven headless child (--interrupt: cancel its in-flight turn/tool in-process and start the next turn immediately)",
+		handle:  (*cli).drive,
+		subject: "run id",
+		Args:    []string{"name"},
+		define: func(fs *flag.FlagSet, f *flags) {
+			fs.StringVar(&f.text, "text", "", "message text to deliver to the live headless child")
+			fs.BoolVar(&f.stdin, "stdin", false, "read message text from stdin")
+			fs.BoolVar(&f.interrupt, "interrupt", false, "cancel the child's current turn/tool in-process and start a new turn with the message")
+			fs.BoolVar(&f.json, "json", false, "print the MessageResult as JSON")
+		},
+		act: func(c *cli, row Subcommand, stateDir string, run RunID, f *flags) int {
+			if f.stdin && f.text != "" {
+				return c.failf(exitUsage, "%s: --text and --stdin cannot be combined", row.Name)
+			}
+			msgText := f.text
+			if f.stdin {
+				raw, err := io.ReadAll(os.Stdin)
+				if err != nil {
+					return c.failf(exitUsage, "%s: reading stdin: %v", row.Name, err)
+				}
+				msgText = string(raw)
+			}
+			if strings.TrimSpace(msgText) == "" {
+				return c.failf(exitUsage, "%s: pass non-empty message text via --text <msg> or --stdin", row.Name)
+			}
+			co := envCoordinator(c.env)
+			return c.withEngine(row, stateDir, func(x Executor) int {
+				e := x.(*Engine)
+				e.opts.operatorChild = c.operatorChild
+				res, err := e.MessageWith(run, f.args[0], MessageOptions{
+					Text:      msgText,
+					Interrupt: f.interrupt,
+				}, co)
+				if err != nil {
+					return c.fromError(row.Name, err)
+				}
+				if f.json {
+					return c.printJSON(res)
+				}
+				fmt.Fprintln(c.stdout, res.Summary)
+				return exitOK
+			})
+		},
+	},
+	{
 		Name:    "spawn",
 		Flags:   []string{"--state-dir dir", "--assets dir", "--workspace dir", "--claim token", "--single-shot", "--mcp-gateway-control file"},
 		Summary: "start the headless child of a unit of another harness than the coordinator's, handed out with --claim (the command next prints for it); returns at once",
@@ -1617,35 +1692,36 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 // flags is what one run-driving subcommand accepts.
 type flags struct {
-	pagedPrompts                                                      bool
-	escalateRetries, forkRetries                                      bool
-	singleShot                                                        bool // spawn --single-shot
-	pagedPromptsSet                                                   bool // --paged-prompts was given, true or false
-	haltBefore                                                        []string
-	haltBeforeSet                                                     bool
-	haltBeforeLaunch                                                  bool
-	page                                                              int
-	number                                                            *int
-	fanoutStates, coordinatorCmd, untilUnit                           string
-	parallel                                                          int
-	dryRun                                                            bool
-	snapshots                                                         bool
-	forkOut                                                           string
-	changed                                                           string
-	restoreSeq                                                        int64
-	approvalHold                                                      int64
-	expectedAdmission, receipt                                        int64
-	turnAttach                                                        turnAttachOptions
-	assets                                                            string
-	args                                                              []string // the row's positional arguments, in Subcommand.Args order
-	stateDir, child, token, output, usage, reason, gate, value, class string
-	harness, session, agent, transcript, claim, note, resumeText      string
-	context                                                           ContextMode
-	workspace, options, budget                                        string
-	profile, profileFile                                              string
-	noProfile                                                         bool
-	set                                                               map[string]bool
-	modelMap                                                          multiFlag
+	pagedPrompts                                                       bool
+	escalateRetries, forkRetries                                       bool
+	singleShot                                                         bool // spawn --single-shot
+	pagedPromptsSet                                                    bool // --paged-prompts was given, true or false
+	haltBefore                                                         []string
+	haltBeforeSet                                                      bool
+	haltBeforeLaunch                                                   bool
+	page                                                               int
+	number                                                             *int
+	fanoutStates, coordinatorCmd, untilUnit                            string
+	parallel                                                           int
+	dryRun                                                             bool
+	snapshots                                                          bool
+	forkOut                                                            string
+	changed                                                            string
+	restoreSeq                                                         int64
+	approvalHold                                                       int64
+	expectedAdmission, receipt                                         int64
+	turnAttach                                                         turnAttachOptions
+	assets                                                             string
+	args                                                               []string // the row's positional arguments, in Subcommand.Args order
+	stateDir, child, token, output, usage, reason, gate, value, class  string
+	harness, session, agent, transcript, claim, note, resumeText, text string
+	interrupt                                                          bool
+	context                                                            ContextMode
+	workspace, options, budget                                         string
+	profile, profileFile                                               string
+	noProfile                                                          bool
+	set                                                                map[string]bool
+	modelMap                                                           multiFlag
 	// runID (--run-id) and cont (--continue) are run ids, parsed when the
 	// flag is read (ParseRunID).
 	runID, cont                                        RunID

@@ -1,6 +1,7 @@
 package wf_test
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -82,7 +83,11 @@ func (p *earlySettledHeadlessProc) Stop(h wf.HeadlessStartedData) error {
 	return nil
 }
 
-func (p *earlySettledHeadlessProc) Sandboxed() string { return "" }
+func (p *earlySettledHeadlessProc) Sandboxed() string                      { return "" }
+func (p *earlySettledHeadlessProc) CanMessage(wf.HeadlessStartedData) bool { return false }
+func (p *earlySettledHeadlessProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
 
 func (p *earlySettledHeadlessProc) out(pid int) string {
 	p.mu.Lock()

@@ -22,6 +22,7 @@ const (
 	deadlineEffectMax                            // a running detached effect's maximum duration
 	deadlineEndSettle                            // a claimed unit's end settle: its transcript read EndIfSettled and loseEndedChildren looks again then
 	deadlineStallRecheck                         // a stalled unit's next stall question: its report plus a whole number of lease lengths
+	deadlineToolQuiet                            // a claimed unit's active tool execution going quiet past ToolQuietAfter
 )
 
 var deadlineKindNames = [...]string{
@@ -37,6 +38,7 @@ var deadlineKindNames = [...]string{
 	deadlineEffectMax:    "effect max",
 	deadlineEndSettle:    "end settle",
 	deadlineStallRecheck: "stall recheck",
+	deadlineToolQuiet:    "tool quiet",
 }
 
 // String returns the lower-case kind name.
@@ -167,15 +169,22 @@ func (c *cycle) instanceDeadlines(in *instance, now time.Time) []deadline {
 			// A stalled or quiet unit has no lease deadline: its lease expiry
 			// already raised the coordinator check question (leaseExpired), and
 			// listing it again would be due on every drive. A unit demonstrably
-			// executing a tool call (suppressesStall) has neither a lease nor a
-			// stall deadline while the tool runs.
+			// executing a tool call (suppressesStall) suppresses short lease and
+			// model-turn stall deadlines up to ToolQuietAfter, when deadlineToolQuiet
+			// raises a quiet check-in without killing the child.
 			lv := c.livenessOf(in)
-			if u.State.claimed() && !u.State.needsCheck() && !lv.suppressesStall() {
-				switch {
-				case !u.LeaseExpires.IsZero():
-					unitDue(deadlineLease, u.LeaseExpires)
-				case c.implicitLease(in):
-					unitDue(deadlineLease, u.liveAt().Add(c.leaseLength(in)))
+			if u.State.claimed() && !u.State.needsCheck() {
+				if lv.suppressesStall() {
+					if !u.FetchedAt.IsZero() && !u.waveClaim() {
+						unitDue(deadlineToolQuiet, u.liveAt().Add(c.toolQuietThreshold()))
+					}
+				} else {
+					switch {
+					case !u.LeaseExpires.IsZero():
+						unitDue(deadlineLease, u.LeaseExpires)
+					case c.implicitLease(in):
+						unitDue(deadlineLease, u.liveAt().Add(c.leaseLength(in)))
+					}
 				}
 			}
 			if u.State == UnitRunning && !u.FetchedAt.IsZero() && c.watched(in) {

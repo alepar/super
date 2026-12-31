@@ -664,6 +664,7 @@ func TestRealSupervisorStopTerminatesHeadlessProcessGroupsAndHarvestsTrapFlush(t
 	// traps TERM to flush one more assistant usage message and exit 0, and waits.
 	clScript := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"--version\" ]; then echo 'claude 9.9.9'; exit 0; fi\n" +
+		"if [ \"$1\" = \"--help\" ]; then exit 1; fi\n" +
 		"sleep 60 </dev/null >/dev/null 2>&1 &\n" +
 		`printf '%s\n' '{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":600,"output_tokens":100}}}'` + "\n" +
 		`trap 'printf "%s\n" "{\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":400,\"output_tokens\":80}}}"; exit 0' TERM` + "\n" +
@@ -676,6 +677,7 @@ func TestRealSupervisorStopTerminatesHeadlessProcessGroupsAndHarvestsTrapFlush(t
 	// Fake codex: spawns a lingering background sleep 60 in its process group and hangs without claiming prompt (UnitHanded).
 	cxScript := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"--version\" ]; then echo 'codex 9.9.9'; exit 0; fi\n" +
+		"if [ \"$1\" = \"app-server\" ]; then exit 1; fi\n" +
 		"sleep 60 </dev/null >/dev/null 2>&1 &\n" +
 		"touch " + cxReady + "\n" +
 		"while :; do sleep 0.05; done\n"
