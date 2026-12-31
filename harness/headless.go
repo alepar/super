@@ -149,6 +149,7 @@ type HeadlessSpec struct {
 	PromptDelivery      PromptDeliverySpec
 	ValidateModelEffort func(model, effort string) error
 	EffectiveEffort     func(model, effort string) string
+	ReadActivityDetail  func(stdout string) ActivityDetail
 }
 
 // LaunchMode selects the session lifecycle mode of one headless child launch.
@@ -1160,7 +1161,8 @@ func (claudeHeadless) Spec() HeadlessSpec {
 			CacheBlockTokens:   1024,
 			MinCacheableTokens: 1024,
 		},
-		PromptDelivery: PromptDeliverySpec{NoReadOnlyHeredoc: true},
+		PromptDelivery:     PromptDeliverySpec{NoReadOnlyHeredoc: true},
+		ReadActivityDetail: claudeHeadlessReadActivityDetail,
 	}
 }
 

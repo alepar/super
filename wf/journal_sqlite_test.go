@@ -122,7 +122,7 @@ func TestSQLiteStoreCreatesRunDBAndCachesState(t *testing.T) {
 	if err := db.QueryRow(`SELECT MAX(seq) FROM events`).Scan(&maxSeq); err != nil {
 		t.Fatalf("events MAX(seq): %v", err)
 	}
-	if fmtVer != 1 || cacheVer != 19 || cachedSeq != maxSeq {
+	if fmtVer != 1 || cacheVer != 20 || cachedSeq != maxSeq {
 		t.Fatalf("store_meta = (fmt=%d, cache=%d, cachedSeq=%d), events maxSeq=%d", fmtVer, cacheVer, cachedSeq, maxSeq)
 	}
 }
@@ -189,8 +189,8 @@ func TestSQLiteStoreCacheSchemaVersionRebuilds(t *testing.T) {
 	if err := db.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&cacheVer); err != nil {
 		t.Fatal(err)
 	}
-	if cacheVer != 19 {
-		t.Fatalf("cache_schema_version after rebuild = %d, want 19", cacheVer)
+	if cacheVer != 20 {
+		t.Fatalf("cache_schema_version after rebuild = %d, want 20", cacheVer)
 	}
 }
 

@@ -231,10 +231,11 @@ func (e *Engine) MessageWith(run RunID, name string, opts MessageOptions, co Coo
 			actor = "operator"
 		}
 		d := HeartbeatData{
-			Name:   u.Name,
-			Status: "active",
-			By:     actor,
-			Note:   formatMessageNote(mode, delivery, opts.Text),
+			Name:             u.Name,
+			Status:           "active",
+			By:               actor,
+			Note:             formatMessageNote(mode, delivery, opts.Text),
+			SubstantiveBytes: c.livenessOf(in).substantiveBytes,
 		}
 		if lease := c.mapLeaseOf(in); lease > 0 {
 			d.Expires = c.now().Add(lease)

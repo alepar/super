@@ -191,6 +191,7 @@ type CoordinatorSpec struct {
 	ShellWorkdirAdvice         func(workspace string) string // nil uses default workdir/cwd line; "" omits it
 	StopHook                   *StopHookSpec
 	SpawnPreflight             func(ctx SpawnPreflightContext) (why, fix string)
+	TurnActivityDetail         func(transcript string) ActivityDetail
 }
 
 // TranscriptReader resolves children and inspects session transcripts.
@@ -535,6 +536,7 @@ func (claude) Coordinator() CoordinatorSpec {
 			ConflictFile: "settings.json",
 			EscapeArg:    escapeClaudeHookArg,
 		},
+		TurnActivityDetail: claudeTranscriptActivityDetail,
 	}
 }
 

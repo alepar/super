@@ -1669,8 +1669,10 @@ Liveness rule: for a headless child, the engine watches its public stdout event
 stream (`hs.Out`, covering fresh launches, persistent and ephemeral forks, and
 resumes); for a native subagent whose harness writes a transcript, it watches
 that driven session's transcript. During every driving call it stats the
-watched file (stream or transcript mtime), and a write since the unit's last
-sign of life counts as an active heartbeat (`by: stream` or `by: transcript`).
+watched file (stream or transcript mtime), and a substantive write since the unit's last
+sign of life counts as an active heartbeat (`by: stream` or `by: transcript`;
+heartbeat-only tool-progress frames that carry no output do not reset the
+tool-quiet timer or clear `quiet`).
 The engine also checks the stream or transcript's turn activity: while a tool
 call, command, MCP call, or background task is executing on a live child,
 short model-turn stall alarms and leases are suppressed up to the tool-quiet

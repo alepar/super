@@ -23,23 +23,30 @@ const (
 )
 
 type unitLiveness struct {
-	source     livenessSource
-	path       string
-	harness    string
-	headless   bool
-	customCmd  bool
-	procState  HeadlessState
-	unstatable bool
-	mtime      time.Time
-	activity   harness.TurnActivity
+	source            livenessSource
+	path              string
+	harness           string
+	headless          bool
+	customCmd         bool
+	procState         HeadlessState
+	unstatable        bool
+	mtime             time.Time
+	progressMtime     time.Time
+	substantiveBytes  int64
+	estimatedProgress bool
+	activity          harness.TurnActivity
 }
 
 type activityEntry struct {
-	mtime    time.Time
-	size     int64
-	source   livenessSource
-	harness  string
-	activity harness.TurnActivity
+	mtime             time.Time
+	logicalMtime      time.Time
+	size              int64
+	source            livenessSource
+	harness           string
+	detail            harness.ActivityDetail
+	substantiveBytes  int64
+	substantiveMtime  time.Time
+	estimatedProgress bool
 }
 
 // suppressesStall reports whether the unit is demonstrably executing a tool
@@ -147,7 +154,7 @@ func (c *cycle) livenessOf(in *instance) unitLiveness {
 			lv.unstatable = true
 		default:
 			lv.mtime = mt
-			lv.activity = c.readUnitActivity(lv)
+			c.readUnitActivity(u, &lv)
 		}
 	}
 	if c.liveness == nil {
@@ -157,11 +164,15 @@ func (c *cycle) livenessOf(in *instance) unitLiveness {
 	return lv
 }
 
-// readUnitActivity classifies lv's stream or transcript into TurnActivity,
-// caching by (path, mtime, size) on Engine so unchanged files are read once.
-func (c *cycle) readUnitActivity(lv unitLiveness) harness.TurnActivity {
+// readUnitActivity classifies lv's stream or transcript into TurnActivity and
+// substantive progress timestamp, caching by (path, mtime, size) on Engine so
+// unchanged files are read once and periodic heartbeat-only frames do not
+// reset substantive quiet bounds.
+func (c *cycle) readUnitActivity(u *unit, lv *unitLiveness) {
 	if lv.path == "" || lv.unstatable || lv.customCmd {
-		return harness.ActivityUnknown
+		lv.activity = harness.ActivityUnknown
+		lv.progressMtime = lv.mtime
+		return
 	}
 	fi, statErr := os.Stat(lv.path)
 	if statErr != nil {
@@ -169,34 +180,99 @@ func (c *cycle) readUnitActivity(lv unitLiveness) harness.TurnActivity {
 		// paths (e.g. "/t/a.jsonl"), treat an existing synthetic mtime with no
 		// backing file on disk as an active model turn.
 		if c.e.customMtime {
-			return harness.ActivityModelTurn
+			lv.activity = harness.ActivityModelTurn
+		} else {
+			lv.activity = harness.ActivityUnknown
 		}
-		return harness.ActivityUnknown
+		lv.progressMtime = lv.mtime
+		return
 	}
 	size := fi.Size()
 	cacheMtime := fi.ModTime()
 
 	c.e.mu.Lock()
-	if ent, ok := c.e.activityCache[lv.path]; ok &&
-		ent.source == lv.source &&
-		ent.harness == lv.harness &&
-		ent.mtime.Equal(cacheMtime) &&
-		ent.size == size {
+	prev, ok := c.e.activityCache[lv.path]
+	hadPrev := ok && prev.source == lv.source && prev.harness == lv.harness
+	diskSame := hadPrev && prev.mtime.Equal(cacheMtime) && prev.size == size
+	if diskSame && prev.logicalMtime.Equal(lv.mtime) {
 		c.e.mu.Unlock()
-		return ent.activity
+		lv.activity = prev.detail.Activity
+		lv.progressMtime = prev.substantiveMtime
+		lv.substantiveBytes = prev.substantiveBytes
+		lv.estimatedProgress = prev.estimatedProgress
+		return
 	}
+	cachedDetail := prev.detail
 	c.e.mu.Unlock()
 
-	var act harness.TurnActivity
-	switch lv.source {
-	case livenessHeadlessStream:
-		if hl := harness.HeadlessFor(lv.harness); hl != nil {
-			act = hl.ReadActivity(lv.path)
+	var detail harness.ActivityDetail
+	if diskSame {
+		detail = cachedDetail
+	} else {
+		switch lv.source {
+		case livenessHeadlessStream:
+			detail = harness.ReadHeadlessActivityDetail(lv.harness, lv.path)
+		case livenessTranscript:
+			detail = harness.ReadTranscriptActivityDetail(lv.harness, lv.path)
 		}
-	case livenessTranscript:
-		if tr := harness.For(lv.harness).Transcripts(); tr != nil {
-			act = tr.TurnActivity(lv.path)
+	}
+
+	var (
+		substantiveBytes  = detail.SubstantiveBytes
+		substantiveMtime  time.Time
+		estimatedProgress bool
+		journaledBytes    int64
+		floor             time.Time
+	)
+	if u != nil {
+		journaledBytes = u.SubstantiveBytes
+		floor = u.liveAt()
+		if u.State.needsCheck() && u.StalledAt.After(floor) {
+			floor = u.StalledAt
 		}
+	}
+	// A warm cache entry predating floor (for example when another process wrote
+	// an explicit heartbeat active or prompt fetch since this Engine last sampled
+	// the file) cannot prove that byte growth relative to prev occurred after floor.
+	warmAfterFloor := hadPrev && (floor.IsZero() || !prev.logicalMtime.Before(floor))
+	switch {
+	case !detail.TrailingHeartbeat:
+		substantiveMtime = lv.mtime
+	case journaledBytes > 0 && detail.SubstantiveBytes <= journaledBytes:
+		// No substantive growth beyond the boundary already persisted at floor.
+		if warmAfterFloor && detail.SubstantiveBytes == prev.substantiveBytes {
+			substantiveMtime = prev.substantiveMtime
+			estimatedProgress = prev.estimatedProgress
+		}
+	case hadPrev && detail.SubstantiveBytes == prev.substantiveBytes:
+		substantiveBytes = prev.substantiveBytes
+		substantiveMtime = prev.substantiveMtime
+		estimatedProgress = prev.estimatedProgress
+	case journaledBytes > 0 && detail.SubstantiveBytes > journaledBytes:
+		if detail.TrailingIdle > 0 {
+			if est := lv.mtime.Add(-detail.TrailingIdle); est.After(floor) {
+				substantiveMtime = est
+			} else {
+				substantiveMtime = lv.mtime
+			}
+		} else {
+			substantiveMtime = lv.mtime
+		}
+	case warmAfterFloor && detail.SubstantiveBytes > prev.substantiveBytes:
+		if detail.TrailingIdle > 0 {
+			if est := lv.mtime.Add(-detail.TrailingIdle); est.After(prev.logicalMtime) && est.After(floor) {
+				substantiveMtime = est
+			} else {
+				substantiveMtime = lv.mtime
+			}
+		} else {
+			substantiveMtime = lv.mtime
+		}
+	case detail.TrailingIdle > 0:
+		substantiveMtime = lv.mtime.Add(-detail.TrailingIdle)
+		estimatedProgress = true
+	default:
+		estimatedProgress = true
 	}
 
 	c.e.mu.Lock()
@@ -204,14 +280,22 @@ func (c *cycle) readUnitActivity(lv unitLiveness) harness.TurnActivity {
 		c.e.activityCache = map[string]activityEntry{}
 	}
 	c.e.activityCache[lv.path] = activityEntry{
-		mtime:    cacheMtime,
-		size:     size,
-		source:   lv.source,
-		harness:  lv.harness,
-		activity: act,
+		mtime:             cacheMtime,
+		logicalMtime:      lv.mtime,
+		size:              size,
+		source:            lv.source,
+		harness:           lv.harness,
+		detail:            detail,
+		substantiveBytes:  substantiveBytes,
+		substantiveMtime:  substantiveMtime,
+		estimatedProgress: estimatedProgress,
 	}
 	c.e.mu.Unlock()
-	return act
+
+	lv.activity = detail.Activity
+	lv.progressMtime = substantiveMtime
+	lv.substantiveBytes = substantiveBytes
+	lv.estimatedProgress = estimatedProgress
 }
 
 // sampleTranscripts stats the public stdout stream (for headless children) or
@@ -245,22 +329,30 @@ func (c *cycle) sampleTranscripts() error {
 			continue
 		}
 		lv := c.livenessOf(in)
-		if lv.source == livenessNone || lv.unstatable || lv.mtime.IsZero() {
+		if lv.source == livenessNone || lv.unstatable || lv.progressMtime.IsZero() {
+			continue
+		}
+		if lv.estimatedProgress && u.State.needsCheck() && !lv.progressMtime.After(u.StalledAt) {
 			continue
 		}
 		window := c.stallThreshold(in)
 		if lease := c.mapLeaseOf(in); lease > 0 && lease < window {
 			window = lease
 		}
+		if lv.suppressesStall() {
+			if tq := c.toolQuietThreshold(); tq > 0 && tq < window {
+				window = tq
+			}
+		}
 		margin := window / 4
 		if due[u.Name] || u.State.needsCheck() {
 			margin = 0
 		}
 		last := u.liveAt()
-		if !lv.mtime.After(last) || lv.mtime.Sub(last) < margin {
+		if !lv.progressMtime.After(last) || lv.progressMtime.Sub(last) < margin {
 			continue
 		}
-		seen := lv.mtime
+		seen := lv.progressMtime
 		if seen.After(now) {
 			seen = now
 		}
@@ -268,7 +360,13 @@ func (c *cycle) sampleTranscripts() error {
 		if lv.source == livenessHeadlessStream {
 			by = "stream"
 		}
-		d := HeartbeatData{Name: u.Name, Status: "active", By: by, Written: seen}
+		d := HeartbeatData{
+			Name:             u.Name,
+			Status:           "active",
+			By:               by,
+			Written:          seen,
+			SubstantiveBytes: lv.substantiveBytes,
+		}
 		if lease := c.mapLeaseOf(in); lease > 0 {
 			d.Expires = seen.Add(lease)
 		}
@@ -460,6 +558,9 @@ func (c *cycle) toolPollInterval() time.Duration {
 		if lease := c.mapLeaseOf(in); lease > 0 && lease < window {
 			window = lease
 		}
+		if tq := c.toolQuietThreshold(); tq > 0 && tq < window {
+			window = tq
+		}
 		step := min(30*time.Second, max(50*time.Millisecond, window/4))
 		if best == 0 || step < best {
 			best = step
@@ -503,7 +604,12 @@ func (e *Engine) renewByCall(run RunID, name string) error {
 		if err != nil || !c.renewDue(in) {
 			return nil
 		}
-		d := HeartbeatData{Name: name, Status: "active", By: "child"}
+		d := HeartbeatData{
+			Name:             name,
+			Status:           "active",
+			By:               "child",
+			SubstantiveBytes: c.livenessOf(in).substantiveBytes,
+		}
 		if lease := c.mapLeaseOf(in); lease > 0 {
 			d.Expires = c.now().Add(lease)
 		}
@@ -522,10 +628,16 @@ func (c *cycle) stall(in *instance, d deadline) error {
 	if in.Unit == nil || in.Unit.Name != d.Unit || (in.Unit.State != UnitRunning && in.Unit.State != UnitStarted) {
 		return nil
 	}
-	if !c.livenessOf(in).observableModelTurn() {
+	lv := c.livenessOf(in)
+	if !lv.observableModelTurn() {
 		return nil
 	}
-	return c.emit(in, JournalHeartbeat, 0, HeartbeatData{Name: d.Unit, Status: "stalled", By: "engine"})
+	return c.emit(in, JournalHeartbeat, 0, HeartbeatData{
+		Name:             d.Unit,
+		Status:           "stalled",
+		By:               "engine",
+		SubstantiveBytes: lv.substantiveBytes,
+	})
 }
 
 // markQuiet journals that an unobservable unit passed its lease without a sign
@@ -534,7 +646,13 @@ func (c *cycle) markQuiet(in *instance, d deadline) error {
 	if in.Unit == nil || in.Unit.Name != d.Unit || (in.Unit.State != UnitRunning && in.Unit.State != UnitStarted) {
 		return nil
 	}
-	return c.emit(in, JournalHeartbeat, 0, HeartbeatData{Name: d.Unit, Status: "quiet", By: "engine"})
+	lv := c.livenessOf(in)
+	return c.emit(in, JournalHeartbeat, 0, HeartbeatData{
+		Name:             d.Unit,
+		Status:           "quiet",
+		By:               "engine",
+		SubstantiveBytes: lv.substantiveBytes,
+	})
 }
 
 // Heartbeat implements Executor.
@@ -578,7 +696,13 @@ func (e *Engine) HeartbeatAs(run RunID, t HeartbeatTarget, alive bool, co Coordi
 			return err
 		}
 		if alive {
-			d := HeartbeatData{Name: t.Name, Status: "active", By: "coordinator", Note: t.Note}
+			d := HeartbeatData{
+				Name:             t.Name,
+				Status:           "active",
+				By:               "coordinator",
+				Note:             t.Note,
+				SubstantiveBytes: c.livenessOf(in).substantiveBytes,
+			}
 			switch u := in.Unit; {
 			case t.Note != "":
 				// Observed work is evidence: the count starts over.

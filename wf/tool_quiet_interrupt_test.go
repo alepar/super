@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1082,4 +1083,750 @@ func testLinuxProcLive(pid int) bool {
 	}
 	f := strings.Fields(s[i+1:])
 	return len(f) == 0 || f[0] != "Z"
+}
+
+func appendAt(t *testing.T, path string, at time.Time, lines ...string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Join(lines, "\n") + "\n"
+	_, werr := f.WriteString(body)
+	cerr := f.Close()
+	if werr != nil {
+		t.Fatal(werr)
+	}
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func claudeHeartbeatLine(toolUseID string, seq int, elapsedSec int, writtenAt time.Time) string {
+	return fmt.Sprintf(
+		`{"type":"tool_progress","tool_use_id":"%s-heartbeat-%d","tool_name":"Bash","parent_tool_use_id":%q,"elapsed_time_seconds":%d,"heartbeat":true,"description":"Sleep 121 seconds","session_id":"sess-1","uuid":"u-hb-%d","written_at":%q}`,
+		toolUseID, seq, toolUseID, elapsedSec, seq, writtenAt.UTC().Format("2006-01-02T15:04:05.000Z"),
+	)
+}
+
+func TestClaudeToolHeartbeatQuiet(t *testing.T) {
+	t.Run("45s bound survives 30s heartbeats across next and drive and post-quiet and rearm", func(t *testing.T) {
+		d := hrSingleAgentDef("tqi-claude-hb", "claude", false)
+		t0 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+		now := t0
+		proc := newHRProc()
+		state, ws, bin := t.TempDir(), t.TempDir(), makeHRStubBins(t, true)
+		var childOut string
+		proc.onStart = func(_ int, pid int, _ []string, _ []string, _, stdout, _, _ string) error {
+			proc.setRunning(pid, true)
+			childOut = stdout
+			writeAt(t, stdout, t0.Add(time.Second),
+				`{"type":"system","subtype":"init","session_id":"sess-1"}`,
+				`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep 121"}}]}}`,
+				`{"type":"system","subtype":"task_started","task_type":"local_bash","tool_use_id":"toolu_1"}`,
+			)
+			return nil
+		}
+		newEng := func() *wf.Engine {
+			return wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+				Defs:            []*wf.Def{d},
+				RunID:           "r-cl-hb",
+				StateRoot:       state,
+				Workspace:       ws,
+				Harness:         "codex",
+				ToolQuietAfter:  45 * time.Second,
+				Headless:        &wf.HeadlessConfig{All: "claude"},
+				HeadlessProcess: proc,
+				Clock:           func() time.Time { return now },
+				RunDir:          func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+			}).(*wf.Engine)
+		}
+
+		e := newEng()
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "codex", Session: "coord-cl-hb"}
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: co,
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+		}
+		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+			t.Fatalf("Step 1 = %v, %v", st, err)
+		}
+		if childOut == "" {
+			t.Fatal("expected child stdout path")
+		}
+
+		// At t0+31s (30s after the t0+1s tool start): Claude emits heartbeat-only tool_progress.
+		// Step with a fresh Engine per poll (mirroring cli.driveRun).
+		now = t0.Add(31 * time.Second)
+		appendAt(t, childOut, now, claudeHeartbeatLine("toolu_1", 0, 30, now))
+		if st, err := drv.Step(newEng()); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 31s Step = %v, %v, want DriveGoing", st, err)
+		}
+
+		// At t0+45s: initial spawn+45s check flushes the t0+1s substantive tool start; still 1s before t0+46s bound.
+		now = t0.Add(45 * time.Second)
+		if st, err := drv.Step(newEng()); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 45s Step = %v, %v, want DriveGoing (tool started at t0+1s)", st, err)
+		}
+
+		// At t0+46s (45s after t0+1s tool start): must enter UnitQuiet and pause RunDriver without killing or burning retries.
+		now = t0.Add(46 * time.Second)
+		if st, err := drv.Step(newEng()); err != nil || st != wf.DrivePaused {
+			t.Fatalf("at 46s Step = %v, %v, want DrivePaused on tool-quiet despite 30s heartbeat", st, err)
+		}
+		if len(drv.Paused) != 1 || drv.Paused[0].Kind != "quiet" || drv.Paused[0].Unit != "hrWork#1" {
+			t.Fatalf("at 46s Paused = %+v, want quiet on hrWork#1", drv.Paused)
+		}
+		if proc.stops[9001] != 0 {
+			t.Fatalf("tool-quiet must never auto-kill child; stops=%d", proc.stops[9001])
+		}
+		if rs, _ := e.Status(run); rs.Units[0].State != "quiet" || rs.Units[0].Attempt != 1 {
+			t.Fatalf("at 46s Status = %+v, want state=quiet attempt=1", rs.Units[0])
+		}
+
+		// Continued heartbeats at t0+61s and t0+91s AFTER entering quiet must NOT clear UnitQuiet or reset Since.
+		now = t0.Add(61 * time.Second)
+		appendAt(t, childOut, now, claudeHeartbeatLine("toolu_1", 1, 60, now))
+		if st, err := drv.Step(e); err != nil || st != wf.DrivePaused {
+			t.Fatalf("at 61s post-quiet heartbeat Step = %v, %v, want DrivePaused", st, err)
+		}
+		if rs, _ := e.Status(run); rs.Units[0].State != "quiet" || rs.Units[0].Quiet < 45*time.Second {
+			t.Fatalf("at 61s Status = %+v, want quiet with Quiet >= 45s", rs.Units[0])
+		}
+
+		// At t0+91s (recheck due: 46s + 45s = 91s) another 90s heartbeat arrives:
+		// NextWait surfaces NextStatusQuiet with ToolQuiet=true, Since=t0+1s, Asks=2, and RunDriver still pauses.
+		now = t0.Add(91 * time.Second)
+		appendAt(t, childOut, now, claudeHeartbeatLine("toolu_1", 2, 90, now))
+		nr, err := e.NextWait(run, 0, co, time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nr.Status() != wf.NextStatusQuiet || len(nr.Quiet) != 1 || !nr.Quiet[0].ToolQuiet || !nr.Quiet[0].Since.Equal(t0.Add(time.Second)) || nr.Quiet[0].Asks != 2 {
+			t.Fatalf("at 91s NextWait = %+v, want ToolQuiet Since=%v Asks=2", nr, t0.Add(time.Second))
+		}
+		if !strings.Contains(nr.Quiet[0].LastTool, "Bash") {
+			t.Fatalf("LastTool = %q, want Bash", nr.Quiet[0].LastTool)
+		}
+		if st, err := drv.Step(e); err != nil || st != wf.DrivePaused {
+			t.Fatalf("at 91s post-quiet heartbeat Step = %v, %v, want DrivePaused", st, err)
+		}
+
+		// Explicit `heartbeat active` at t0+95s rearms a full 45s window (due at t0+140s), surviving a heartbeat at t0+120s.
+		now = t0.Add(95 * time.Second)
+		if err := e.HeartbeatAs(run, wf.HeartbeatTarget{Name: "hrWork#1", Note: "still running suite"}, true, co); err != nil {
+			t.Fatal(err)
+		}
+		now = t0.Add(121 * time.Second)
+		appendAt(t, childOut, now, claudeHeartbeatLine("toolu_1", 3, 120, now))
+		now = t0.Add(139 * time.Second)
+		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 139s (44s after explicit heartbeat active) Step = %v, %v, want DriveGoing", st, err)
+		}
+		now = t0.Add(140 * time.Second)
+		if st, err := drv.Step(e); err != nil || st != wf.DrivePaused {
+			t.Fatalf("at 140s (45s after explicit heartbeat active) Step = %v, %v, want DrivePaused", st, err)
+		}
+
+		// Real tool completion (task_notification + tool_result) clears UnitQuiet on the next driving call.
+		now = t0.Add(145 * time.Second)
+		appendAt(t, childOut, now,
+			`{"type":"system","subtype":"task_notification","task_type":"local_bash","tool_use_id":"toolu_1"}`,
+			`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"done"}]}}`,
+		)
+		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+			t.Fatalf("after real tool_result Step = %v, %v, want DriveGoing", st, err)
+		}
+		if rs, err := e.Status(run); err != nil || rs.Units[0].State != "running" {
+			t.Fatalf("after real tool_result Status = %+v, %v, want running", rs.Units, err)
+		}
+	})
+
+	t.Run("boundary sampling right on the deadline and cold-start engine reattach preserve tool-quiet", func(t *testing.T) {
+		d := hrSingleAgentDef("tqi-claude-boundary", "claude", false)
+		t0 := time.Date(2026, 12, 31, 11, 0, 0, 0, time.UTC)
+		now := t0
+		proc := newHRProc()
+		state, ws, bin := t.TempDir(), t.TempDir(), makeHRStubBins(t, true)
+		var childOut string
+		proc.onStart = func(_ int, pid int, _ []string, _ []string, _, stdout, _, _ string) error {
+			proc.setRunning(pid, true)
+			childOut = stdout
+			writeAt(t, stdout, t0,
+				`{"type":"system","subtype":"init","session_id":"sess-b"}`,
+				`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_b1","name":"Bash","input":{"command":"sleep 300"}}]}}`,
+				`{"type":"system","subtype":"task_started","task_type":"local_bash","tool_use_id":"toolu_b1"}`,
+			)
+			return nil
+		}
+		openEngine := func() *wf.Engine {
+			return wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+				Defs:            []*wf.Def{d},
+				RunID:           "r-cl-bound",
+				StateRoot:       state,
+				Workspace:       ws,
+				Harness:         "codex",
+				ToolQuietAfter:  60 * time.Second,
+				Headless:        &wf.HeadlessConfig{All: "claude"},
+				HeadlessProcess: proc,
+				Clock:           func() time.Time { return now },
+				RunDir:          func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+			}).(*wf.Engine)
+		}
+
+		e1 := openEngine()
+		run, err := e1.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "codex", Session: "coord-cl-b"}
+		ins, err := e1.HandOutAs(run, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("HandOutAs: %+v, %v", ins, err)
+		}
+		if _, err := e1.SpawnWith(run, ins[0].Claim, co, []string{"PATH=" + bin}, wf.SpawnOptions{SingleShot: true}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Heartbeats arrive at 30s and right on the 60s ToolQuietAfter boundary, with NO engine polls in between,
+		// then a fresh Engine instance reattaches cold from the journal right at t0+60s.
+		appendAt(t, childOut, t0.Add(30*time.Second), claudeHeartbeatLine("toolu_b1", 0, 30, t0.Add(30*time.Second)))
+		appendAt(t, childOut, t0.Add(60*time.Second), claudeHeartbeatLine("toolu_b1", 1, 60, t0.Add(60*time.Second)))
+
+		now = t0.Add(60 * time.Second)
+		e2 := openEngine()
+		nr, err := e2.NextWait(run, 0, co, time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nr.Status() != wf.NextStatusQuiet || len(nr.Quiet) != 1 || !nr.Quiet[0].ToolQuiet {
+			t.Fatalf("cold-start boundary NextWait at 60s = %+v, want ToolQuiet", nr)
+		}
+
+		// Another heartbeat arrives at 90.4s (sub-second timer jitter vs integer elapsed_time_seconds: 90),
+		// and a third fresh Engine drives at 95s: must remain UnitQuiet without false active clearing.
+		appendAt(t, childOut, t0.Add(90*time.Second+400*time.Millisecond), claudeHeartbeatLine("toolu_b1", 2, 90, t0.Add(90*time.Second+400*time.Millisecond)))
+		now = t0.Add(95 * time.Second)
+		e3 := openEngine()
+		if _, err := e3.NextWait(run, 0, co, time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		if rs, err := e3.Status(run); err != nil || rs.Units[0].State != "quiet" {
+			t.Fatalf("cold-start post-quiet Status with sub-second heartbeat jitter = %+v, %v, want quiet", rs.Units, err)
+		}
+
+		// Now toolu_b1 finishes at t0+100s, toolu_b2 starts at t0+100s, and toolu_b2 emits a 30s heartbeat at t0+130s
+		// before Engine 4 reattaches and drives at t0+135s: Engine 4 must detect the post-quiet toolu_b2 start,
+		// clear quiet, and expire toolu_b2's 60s quiet bound at t0+160s.
+		appendAt(t, childOut, t0.Add(100*time.Second),
+			`{"type":"system","subtype":"task_notification","task_type":"local_bash","tool_use_id":"toolu_b1"}`,
+			`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_b1","content":"ok"}]}}`,
+			`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_b2","name":"Bash","input":{"command":"sleep 300"}}]}}`,
+			`{"type":"system","subtype":"task_started","task_type":"local_bash","tool_use_id":"toolu_b2"}`,
+		)
+		appendAt(t, childOut, t0.Add(130*time.Second), claudeHeartbeatLine("toolu_b2", 0, 30, t0.Add(130*time.Second)))
+
+		now = t0.Add(135 * time.Second)
+		e4 := openEngine()
+		if nrMid, err := e4.NextWait(run, 0, co, time.Millisecond); err != nil || len(nrMid.Quiet) != 0 {
+			t.Fatalf("cold-start NextWait at 135s after new toolu_b2 = %+v, %v, want no quiet yet", nrMid, err)
+		}
+		if rs, err := e4.Status(run); err != nil || rs.Units[0].State != "running" {
+			t.Fatalf("cold-start after new toolu_b2 + heartbeat Status = %+v, %v, want running", rs.Units, err)
+		}
+		now = t0.Add(160 * time.Second)
+		nr4, err := e4.NextWait(run, 0, co, time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nr4.Status() != wf.NextStatusQuiet || len(nr4.Quiet) != 1 || !nr4.Quiet[0].ToolQuiet {
+			t.Fatalf("at 160s (60s after toolu_b2 start) NextWait = %+v, want ToolQuiet", nr4)
+		}
+	})
+
+	t.Run("substantive tool_progress and output-bearing progress and unknown events reset tool-quiet", func(t *testing.T) {
+		d := hrSingleAgentDef("tqi-claude-subst", "claude", false)
+		t0 := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+		now := t0
+		proc := newHRProc()
+		state, ws, bin := t.TempDir(), t.TempDir(), makeHRStubBins(t, true)
+		var childOut string
+		proc.onStart = func(_ int, pid int, _ []string, _ []string, _, stdout, _, _ string) error {
+			proc.setRunning(pid, true)
+			childOut = stdout
+			writeAt(t, stdout, t0,
+				`{"type":"system","subtype":"init","session_id":"sess-s"}`,
+				`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_s1","name":"Bash","input":{"command":"make test"}}]}}`,
+			)
+			return nil
+		}
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+			Defs:            []*wf.Def{d},
+			RunID:           "r-cl-subst",
+			StateRoot:       state,
+			Workspace:       ws,
+			Harness:         "codex",
+			ToolQuietAfter:  45 * time.Second,
+			Headless:        &wf.HeadlessConfig{All: "claude"},
+			HeadlessProcess: proc,
+			Clock:           func() time.Time { return now },
+			RunDir:          func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "codex", Session: "coord-cl-s"}
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: co,
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+		}
+		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+			t.Fatalf("Step 1 = %v, %v (paused=%+v)", st, err, drv.Paused)
+		}
+		if childOut == "" {
+			t.Fatalf("expected child stdout path (paused=%+v)", drv.Paused)
+		}
+
+		// Non-heartbeat tool_progress (heartbeat:false) at 30s IS substantive -> extends quiet deadline to 75s.
+		now = t0.Add(30 * time.Second)
+		appendAt(t, childOut, now, `{"type":"tool_progress","tool_use_id":"toolu_s1","tool_name":"Bash","elapsed_time_seconds":30,"heartbeat":false}`)
+		now = t0.Add(60 * time.Second)
+		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 60s after non-heartbeat tool_progress Step = %v, %v, want DriveGoing", st, err)
+		}
+
+		// Unknown event type at 65s IS conservatively substantive -> extends quiet deadline to 110s.
+		now = t0.Add(65 * time.Second)
+		appendAt(t, childOut, now, `{"type":"tool_stdout_chunk","tool_use_id":"toolu_s1","chunk":"ok pkg/foo"}`)
+		now = t0.Add(95 * time.Second)
+		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 95s after unknown substantive event Step = %v, %v, want DriveGoing", st, err)
+		}
+
+		// Output-bearing tool_progress even with heartbeat:true at 100s IS substantive -> extends quiet deadline to 145s.
+		now = t0.Add(100 * time.Second)
+		appendAt(t, childOut, now, `{"type":"tool_progress","tool_use_id":"toolu_s1-hb","parent_tool_use_id":"toolu_s1","elapsed_time_seconds":100,"heartbeat":true,"output":"PASS 12/20"}`)
+		now = t0.Add(130 * time.Second)
+		if st, err := drv.Step(e); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 130s after output-bearing tool_progress Step = %v, %v, want DriveGoing", st, err)
+		}
+
+		// With only pure heartbeat:true after 100s (at 130s), quiet triggers at 145s (100s + 45s).
+		appendAt(t, childOut, now, claudeHeartbeatLine("toolu_s1", 4, 130, now))
+		now = t0.Add(145 * time.Second)
+		if st, err := drv.Step(e); err != nil || st != wf.DrivePaused {
+			t.Fatalf("at 145s after pure heartbeat Step = %v, %v, want DrivePaused", st, err)
+		}
+	})
+
+	t.Run("both claude stream-json driver and pipe transports preserve tool-quiet without affecting other harnesses", func(t *testing.T) {
+		cl := harnesspkg.HeadlessFor("claude")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		defer inR.Close()
+		defer outW.Close()
+
+		driverStreamPath := filepath.Join(t.TempDir(), "driver.stdout")
+		driverOutFile, err := os.OpenFile(driverStreamPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer driverOutFile.Close()
+
+		driveDone := make(chan error, 1)
+		go func() {
+			driveDone <- cl.DriveLaunch(ctx, harnesspkg.HeadlessDriveIO{
+				Kind:        "claude-stream-json-v1",
+				Brief:       strings.NewReader("run task"),
+				ChildStdin:  inW,
+				ChildStdout: outR,
+				StreamOut:   driverOutFile,
+				Log:         io.Discard,
+			})
+		}()
+		// Drain ChildStdin frames (initial prompt + any shutdown control_request) continuously.
+		firstFrame := make(chan struct{})
+		go func() {
+			buf := make([]byte, 4096)
+			first := true
+			for {
+				_, rerr := inR.Read(buf)
+				if first {
+					first = false
+					close(firstFrame)
+				}
+				if rerr != nil {
+					return
+				}
+			}
+		}()
+		<-firstFrame
+
+		fixtureLines := []string{
+			`{"type":"system","subtype":"init","session_id":"sess-drv"}`,
+			`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep 121"}}]}}`,
+			`{"type":"system","subtype":"task_started","task_type":"local_bash","tool_use_id":"toolu_1"}`,
+			`{"type":"tool_progress","tool_use_id":"toolu_1-heartbeat-0","tool_name":"Bash","parent_tool_use_id":"toolu_1","elapsed_time_seconds":30,"heartbeat":true,"description":"Sleep 121 seconds","session_id":"sess-drv","uuid":"u-3","written_at":"2026-01-01T00:00:30.000Z"}`,
+			`{"type":"tool_progress","tool_use_id":"toolu_1-heartbeat-1","tool_name":"Bash","parent_tool_use_id":"toolu_1","elapsed_time_seconds":60,"heartbeat":true,"description":"Sleep 121 seconds","session_id":"sess-drv","uuid":"u-4","written_at":"2026-01-01T00:01:00.000Z"}`,
+		}
+		// Flush deterministically by closing ChildStdout + canceling so driveClaudeStreamJSON drains and exits without wall-clock sleeps.
+		for _, l := range fixtureLines {
+			if _, err := outW.Write([]byte(l + "\n")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = outW.Close()
+		<-driveDone
+		cancel()
+
+		pipeStreamPath := filepath.Join(t.TempDir(), "pipe.stdout")
+		writeAt(t, pipeStreamPath, time.Now(), fixtureLines...)
+
+		drvDet := harnesspkg.ReadHeadlessActivityDetail("claude", driverStreamPath)
+		pipeDet := harnesspkg.ReadHeadlessActivityDetail("claude", pipeStreamPath)
+		if drvDet != pipeDet {
+			t.Fatalf("stream-json driver detail %+v != pipe detail %+v", drvDet, pipeDet)
+		}
+		if drvDet.Activity != harnesspkg.ActivityTool || !drvDet.TrailingHeartbeat || drvDet.TrailingIdle != 60*time.Second {
+			t.Fatalf("unexpected Claude ActivityDetail: %+v", drvDet)
+		}
+
+		// Unrelated harness (Codex): item.updated remains substantive (!TrailingHeartbeat).
+		codexPath := filepath.Join(t.TempDir(), "codex.stdout")
+		writeAt(t, codexPath, time.Now(),
+			`{"type":"thread.started","thread_id":"th-cx"}`,
+			`{"type":"turn.started"}`,
+			`{"type":"item.started","item":{"id":"c1","type":"command_execution"}}`,
+			`{"type":"item.updated","item":{"id":"c1","type":"command_execution"}}`,
+		)
+		cxDet := harnesspkg.ReadHeadlessActivityDetail("codex", codexPath)
+		if cxDet.Activity != harnesspkg.ActivityTool || cxDet.TrailingHeartbeat {
+			t.Fatalf("Codex ActivityDetail = %+v, want ActivityTool with TrailingHeartbeat=false", cxDet)
+		}
+	})
+
+	t.Run("post-quiet substantive progress followed by trailing heartbeat clears quiet on warm and cold engines and parallel early tool completion is not premature", func(t *testing.T) {
+		d := hrSingleAgentDef("tqi-claude-p1p2", "claude", false)
+		t0 := time.Date(2026, 12, 31, 13, 0, 0, 0, time.UTC)
+		now := t0
+		proc := newHRProc()
+		state, ws, bin := t.TempDir(), t.TempDir(), makeHRStubBins(t, true)
+		var childOut string
+		proc.onStart = func(_ int, pid int, _ []string, _ []string, _, stdout, _, _ string) error {
+			proc.setRunning(pid, true)
+			childOut = stdout
+			// Parallel tools toolu_1 (long Bash) and toolu_2 (fast Read).
+			writeAt(t, stdout, t0,
+				`{"type":"system","subtype":"init","session_id":"sess-p1"}`,
+				`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep 300"}},{"type":"tool_use","id":"toolu_2","name":"Read","input":{"file_path":"a.go"}}]}}`,
+			)
+			return nil
+		}
+		openEng := func() *wf.Engine {
+			return wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+				Defs:            []*wf.Def{d},
+				RunID:           "r-cl-p1",
+				StateRoot:       state,
+				Workspace:       ws,
+				Harness:         "codex",
+				ToolQuietAfter:  45 * time.Second,
+				Headless:        &wf.HeadlessConfig{All: "claude"},
+				HeadlessProcess: proc,
+				Clock:           func() time.Time { return now },
+				RunDir:          func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+			}).(*wf.Engine)
+		}
+		e0 := openEng()
+		run, err := e0.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "codex", Session: "coord-p1"}
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: co,
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+		}
+		if st, err := drv.Step(e0); err != nil || st != wf.DriveGoing {
+			t.Fatalf("Step 1 = %v, %v", st, err)
+		}
+
+		// P2b: toolu_2 finishes at t0+25s (before toolu_1's first 30s heartbeat). A fresh-Engine drive poll at t0+26s
+		// journals the substantive progress (margin = 45s/4 = 11.25s), so after toolu_1's 30s heartbeat at t0+30s,
+		// the unit is NOT prematurely quiet at t0+45s and enters quiet at t0+70s (25s + 45s).
+		now = t0.Add(25 * time.Second)
+		appendAt(t, childOut, now, `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"package a"}]}}`)
+		now = t0.Add(26 * time.Second)
+		if st, err := drv.Step(openEng()); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 26s Step = %v, %v, want DriveGoing", st, err)
+		}
+		now = t0.Add(30 * time.Second)
+		appendAt(t, childOut, now, claudeHeartbeatLine("toolu_1", 0, 30, now))
+		now = t0.Add(45 * time.Second)
+		if st, err := drv.Step(openEng()); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 45s (only 20s after toolu_2 completion) Step = %v, %v, want DriveGoing", st, err)
+		}
+		now = t0.Add(60 * time.Second)
+		appendAt(t, childOut, now, claudeHeartbeatLine("toolu_1", 1, 60, now))
+		now = t0.Add(70 * time.Second)
+		if st, err := drv.Step(openEng()); err != nil || st != wf.DrivePaused {
+			t.Fatalf("at 70s (45s after toolu_2 completion) Step = %v, %v, want DrivePaused", st, err)
+		}
+
+		// P1 (cold Engine): while in UnitQuiet (StalledAt = 70s), substantive progress arrives at 80s without
+		// advancing toolu_1's baseToolElapsed (60), AND toolu_1 emits a 90s heartbeat before the next poll at 92s!
+		// Even though 90s - (90-60)s = 60s <= StalledAt (70s), proven SubstantiveBytes growth clears UnitQuiet!
+		appendAt(t, childOut, t0.Add(80*time.Second), `{"type":"system","subtype":"task_progress","task_type":"local_bash","tool_use_id":"toolu_1","last_tool_name":"Bash","description":"halfway"}`)
+		appendAt(t, childOut, t0.Add(90*time.Second), claudeHeartbeatLine("toolu_1", 2, 90, t0.Add(90*time.Second)))
+		now = t0.Add(92 * time.Second)
+		if st, err := drv.Step(openEng()); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 92s cold-Engine Step after post-quiet substantive event + heartbeat = %v, %v, want DriveGoing", st, err)
+		}
+		// Subsequent pure heartbeat at 120s must NOT advance the new window, so quiet fires again at 90s + 45s = 135s.
+		appendAt(t, childOut, t0.Add(120*time.Second), claudeHeartbeatLine("toolu_1", 3, 120, t0.Add(120*time.Second)))
+		now = t0.Add(134 * time.Second)
+		if st, err := drv.Step(openEng()); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 134s Step = %v, %v, want DriveGoing", st, err)
+		}
+		now = t0.Add(135 * time.Second)
+		if st, err := drv.Step(openEng()); err != nil || st != wf.DrivePaused {
+			t.Fatalf("at 135s Step = %v, %v, want DrivePaused", st, err)
+		}
+
+		// P1 + P2 (warm Engine + timeless heartbeat omitting elapsed_time_seconds):
+		// substantive event at 140s + timeless heartbeat at 142s clears UnitQuiet on both warm and cold Engines.
+		warmEng := openEng()
+		if st, err := drv.Step(warmEng); err != nil || st != wf.DrivePaused {
+			t.Fatalf("warm baseline Step = %v, %v, want DrivePaused", st, err)
+		}
+		appendAt(t, childOut, t0.Add(140*time.Second), `{"type":"tool_stdout_chunk","tool_use_id":"toolu_1","chunk":"more"}`)
+		appendAt(t, childOut, t0.Add(142*time.Second), `{"type":"tool_progress","tool_use_id":"toolu_1-hb-timeless","tool_name":"Bash","parent_tool_use_id":"toolu_1","heartbeat":true}`)
+		now = t0.Add(143 * time.Second)
+		if st, err := drv.Step(warmEng); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 143s warm-Engine Step after substantive + timeless heartbeat = %v, %v, want DriveGoing", st, err)
+		}
+	})
+
+	t.Run("native claude transcript in short-lease Map defers lease across heartbeats and raises tool-quiet and renews lease on tool_result", func(t *testing.T) {
+		kid := wf.New("kid-cl-map")
+		work := wf.NewAgent[lWork, lOut](kid)
+		kdone := wf.NewTerminal[lKDon](kid, wf.Success)
+		work.Spec(wf.PromptText("Work."), wf.Retry(wf.Const(2), work.To(kdone, "gave up")))
+		next := work.To(kdone, "done")
+		work.Route(func(lOut, wf.Ctx) wf.Edge[lWork] { return next }, next)
+		wf.Yield(kdone, func(wf.Ctx) lRes { return lRes{} })
+		child := wf.Typed[lItem, lRes](kid)
+
+		d := wf.New("map-lease-claude-hb")
+		m := wf.NewMap[lFan, lItem, string, lRes](d, wf.FromValues(lItem{ID: "1"}), func(i lItem) string { return i.ID }, child)
+		m.Lease(20 * time.Second)
+		end := wf.NewTerminal[lEnd](d, wf.Success)
+		m.Join(wf.AllSettled(), m.To(end, "done"), m.To(end, "failed"))
+
+		t0 := time.Date(2026, 12, 31, 14, 0, 0, 0, time.UTC)
+		now := t0
+		trPath := filepath.Join(t.TempDir(), "agent-cl-1.jsonl")
+		writeAt(t, trPath, t0,
+			`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_m1","name":"Bash","input":{"command":"sleep 120"}}]}}`,
+			`{"type":"system","subtype":"task_started","task_type":"local_bash","tool_use_id":"toolu_m1"}`,
+		)
+
+		j := wf.MemJournal()
+		e := wf.NewEngine(j, wf.NewAdapters(), wf.EngineOptions{
+			Defs:           []*wf.Def{d},
+			RunID:          "r-map-cl",
+			ToolQuietAfter: 75 * time.Second,
+			StallDefault:   20 * time.Second,
+			Clock:          func() time.Time { return now },
+		}).(*wf.Engine)
+		id, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "claude", Session: "s-map"}
+		ins, err := e.HandOutAs(id, 1, co)
+		if err != nil || len(ins) != 1 {
+			t.Fatalf("HandOutAs = %+v, %v", ins, err)
+		}
+		if err := e.Started(id, ins[0].Name, wf.Claim{Harness: "claude", Session: "s-map", Agent: "a-map", Transcript: trPath}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Prompt(id, ins[0].Name); err != nil {
+			t.Fatal(err)
+		}
+
+		// Heartbeats at 30s and 60s are past the 20s Map lease, yet lease is deferred while tool runs, and tool-quiet is still < 75s.
+		for i, sec := range []int{30, 60} {
+			now = t0.Add(time.Duration(sec) * time.Second)
+			appendAt(t, trPath, now, claudeHeartbeatLine("toolu_m1", i, sec, now))
+			if nr, err := e.NextWait(id, 0, co, time.Millisecond); err != nil || len(nr.Quiet) != 0 || len(nr.Stalled) != 0 {
+				t.Fatalf("at %ds NextWait = %+v, %v, want running without lease loss or early quiet", sec, nr, err)
+			}
+			if rs, _ := e.Status(id); rs.Units[0].State != "running" || rs.Units[0].Attempt != 1 {
+				t.Fatalf("at %ds Status = %+v, want running attempt 1", sec, rs.Units[0])
+			}
+		}
+
+		// At 75s: reaches ToolQuietAfter despite 30s & 60s heartbeats on native transcript.
+		now = t0.Add(75 * time.Second)
+		nrQ, err := e.NextWait(id, 0, co, time.Millisecond)
+		if err != nil || nrQ.Status() != wf.NextStatusQuiet || len(nrQ.Quiet) != 1 || !nrQ.Quiet[0].ToolQuiet {
+			t.Fatalf("at 75s native transcript NextWait = %+v, %v, want ToolQuiet", nrQ, err)
+		}
+
+		// At 80s: tool completes -> clears UnitQuiet AND renews the 20s Map lease to 100s (not immediately stalling at 80s!).
+		now = t0.Add(80 * time.Second)
+		appendAt(t, trPath, now,
+			`{"type":"system","subtype":"task_notification","task_type":"local_bash","tool_use_id":"toolu_m1"}`,
+			`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_m1","content":"ok"}]}}`,
+		)
+		if nrRun, err := e.NextWait(id, 0, co, time.Millisecond); err != nil || len(nrRun.Quiet) != 0 || len(nrRun.Stalled) != 0 {
+			t.Fatalf("at 80s after tool_result NextWait = %+v, %v, want running with renewed Map lease", nrRun, err)
+		}
+		if rs, _ := e.Status(id); rs.Units[0].State != "running" {
+			t.Fatalf("at 80s Status = %+v, want running", rs.Units[0])
+		}
+	})
+
+	t.Run("pre-rearm substantive event before explicit heartbeat active does not extend rearmed window on warm or cold engines while truly new post-rearm output extends", func(t *testing.T) {
+		d := hrSingleAgentDef("tqi-claude-rearm-floor", "claude", false)
+		t0 := time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC)
+		now := t0
+		proc := newHRProc()
+		state, ws, bin := t.TempDir(), t.TempDir(), makeHRStubBins(t, true)
+		var childOut string
+		proc.onStart = func(_ int, pid int, _ []string, _ []string, _, stdout, _, _ string) error {
+			proc.setRunning(pid, true)
+			childOut = stdout
+			writeAt(t, stdout, t0,
+				`{"type":"system","subtype":"init","session_id":"sess-rf"}`,
+				`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep 600"}}]}}`,
+				`{"type":"system","subtype":"task_started","task_type":"local_bash","tool_use_id":"toolu_1"}`,
+			)
+			return nil
+		}
+		openEng := func() *wf.Engine {
+			return wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), wf.EngineOptions{
+				Defs:            []*wf.Def{d},
+				RunID:           "r-cl-rf",
+				StateRoot:       state,
+				Workspace:       ws,
+				Harness:         "codex",
+				ToolQuietAfter:  45 * time.Second,
+				Headless:        &wf.HeadlessConfig{All: "claude"},
+				HeadlessProcess: proc,
+				Clock:           func() time.Time { return now },
+				RunDir:          func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+				HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+					return wf.HarnessCheckedData{Available: true}
+				},
+			}).(*wf.Engine)
+		}
+
+		// Warm observer Engine that samples at 45s (before 50s substantive output and 60s rearm).
+		warmObserver := openEng()
+		run, err := warmObserver.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "codex", Session: "coord-rf"}
+		drv := &wf.RunDriver{
+			Run:         run,
+			Coordinator: co,
+			Environ:     []string{"PATH=" + bin},
+			SingleShot:  true,
+		}
+		if st, err := drv.Step(warmObserver); err != nil || st != wf.DriveGoing {
+			t.Fatalf("Step 1 = %v, %v", st, err)
+		}
+
+		// 30s heartbeat -> enters UnitQuiet at 45s (persisting initial SubstantiveBytes boundary S0).
+		now = t0.Add(30 * time.Second)
+		appendAt(t, childOut, now, claudeHeartbeatLine("toolu_1", 0, 30, now))
+		now = t0.Add(45 * time.Second)
+		if st, err := drv.Step(warmObserver); err != nil || st != wf.DrivePaused {
+			t.Fatalf("at 45s Step = %v, %v, want DrivePaused", st, err)
+		}
+
+		// At 50s (AFTER persisted S0, BEFORE explicit heartbeat active at 60s), a substantive event writes S1 > S0.
+		appendAt(t, childOut, t0.Add(50*time.Second),
+			`{"type":"system","subtype":"task_progress","task_type":"local_bash","tool_use_id":"toolu_1","last_tool_name":"Bash","description":"pre-rearm progress"}`,
+		)
+
+		// At 60s, another CLI invocation (cold Engine) runs explicit `heartbeat active`, rearming [60s, 105s].
+		now = t0.Add(60 * time.Second)
+		if err := openEng().HeartbeatAs(run, wf.HeartbeatTarget{Name: "hrWork#1", Note: "checked at 60s"}, true, co); err != nil {
+			t.Fatal(err)
+		}
+
+		// At 90s, trailing heartbeat-only event arrives (mtime = 90s, elapsed = 90s -> mtime-TrailingIdle <= 60s floor).
+		appendAt(t, childOut, t0.Add(90*time.Second), claudeHeartbeatLine("toolu_1", 1, 90, t0.Add(90*time.Second)))
+
+		// Neither warmObserver (whose cache is from 45s, S0) nor a cold reattach at 95s/104s/105s may attribute
+		// the 90s heartbeat mtime to the 50s pre-rearm write: the freshly rearmed window MUST expire at 105s (60s+45s), not 135s!
+		now = t0.Add(95 * time.Second)
+		if st, err := drv.Step(warmObserver); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 95s warmObserver Step = %v, %v, want DriveGoing", st, err)
+		}
+		now = t0.Add(104 * time.Second)
+		if st, err := drv.Step(openEng()); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 104s cold Step = %v, %v, want DriveGoing", st, err)
+		}
+		now = t0.Add(105 * time.Second)
+		if st, err := drv.Step(openEng()); err != nil || st != wf.DrivePaused {
+			t.Fatalf("at 105s (60s + 45s rearm deadline) cold Step = %v, %v, want DrivePaused (must not extend to 135s)", st, err)
+		}
+
+		// Rearm again at 110s ([110s, 155s]), then write TRULY NEW post-rearm substantive output at 125s (S2 > S1),
+		// followed by a 140s trailing heartbeat before the next cold reattach at 145s:
+		// truly new output MUST still extend the window past 155s (expiring at 140s + 45s = 185s).
+		now = t0.Add(110 * time.Second)
+		if err := openEng().HeartbeatAs(run, wf.HeartbeatTarget{Name: "hrWork#1", Note: "rearmed at 110s"}, true, co); err != nil {
+			t.Fatal(err)
+		}
+		appendAt(t, childOut, t0.Add(125*time.Second),
+			`{"type":"system","subtype":"task_progress","task_type":"local_bash","tool_use_id":"toolu_1","last_tool_name":"Bash","description":"post-rearm new output"}`,
+		)
+		appendAt(t, childOut, t0.Add(140*time.Second), claudeHeartbeatLine("toolu_1", 2, 140, t0.Add(140*time.Second)))
+
+		now = t0.Add(155 * time.Second)
+		if st, err := drv.Step(openEng()); err != nil || st != wf.DriveGoing {
+			t.Fatalf("at 155s after truly new post-rearm output cold Step = %v, %v, want DriveGoing", st, err)
+		}
+		now = t0.Add(185 * time.Second)
+		if st, err := drv.Step(openEng()); err != nil || st != wf.DrivePaused {
+			t.Fatalf("at 185s (45s after post-rearm sample) cold Step = %v, %v, want DrivePaused", st, err)
+		}
+	})
 }

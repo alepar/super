@@ -6090,7 +6090,7 @@ func TestUsageSQLitePartialAndUnavailableColumnsAndV5SelfHealUpgrade(t *testing.
 	if err := dbCheck.QueryRow(`SELECT cache_schema_version FROM store_meta WHERE id = 1`).Scan(&gotCacheVer); err != nil {
 		t.Fatal(err)
 	}
-	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 19 {
-		t.Fatalf("cache_schema_version = %d, want %d (19)", gotCacheVer, sqliteCacheVersion)
+	if gotCacheVer != sqliteCacheVersion || sqliteCacheVersion != 20 {
+		t.Fatalf("cache_schema_version = %d, want %d (20)", gotCacheVer, sqliteCacheVersion)
 	}
 }

@@ -3,8 +3,10 @@ package harness
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"testing"
+	"time"
 )
 
 func envMap(kv map[string]string) Env { return func(k string) string { return kv[k] } }
@@ -266,3 +268,105 @@ func TestRegisteredHeadlessAdapterValidatesCapabilitiesAndBilling(t *testing.T) 
 		}
 	})
 }
+
+type legacyV052Headless struct{ fakeHeadlessImpl }
+
+func (legacyV052Headless) ReadActivity(stdout string) TurnActivity {
+	if stdout == "" {
+		return ActivityUnknown
+	}
+	return ActivityTool
+}
+
+type legacyV052Transcripts struct{}
+
+func (legacyV052Transcripts) Resolve(string, string, []Want) map[Want]Child { return nil }
+func (legacyV052Transcripts) EndVerdict(string) EndVerdict                  { return EndNo }
+func (legacyV052Transcripts) TurnActivity(transcript string) TurnActivity {
+	if transcript == "" {
+		return ActivityUnknown
+	}
+	return ActivityModelTurn
+}
+func (legacyV052Transcripts) ChildLive(string) (bool, error)        { return false, nil }
+func (legacyV052Transcripts) ReadAny(string, []string) (bool, bool) { return false, false }
+func (legacyV052Transcripts) Telemetry() Telemetry                  { return nil }
+
+type legacyV052Adapter struct{ fakeAdapter }
+
+func (legacyV052Adapter) Headless() Headless            { return legacyV052Headless{} }
+func (legacyV052Adapter) Transcripts() TranscriptReader { return legacyV052Transcripts{} }
+
+type legacyV052Decorator struct{ inner Adapter }
+
+func (d legacyV052Decorator) Name() string                      { return d.inner.Name() }
+func (d legacyV052Decorator) Identity() IdentitySpec            { return d.inner.Identity() }
+func (d legacyV052Decorator) Caller(env Env) Caller             { return d.inner.Caller(env) }
+func (d legacyV052Decorator) Coordinator() CoordinatorSpec      { return CoordinatorSpec{} }
+func (d legacyV052Decorator) Tiers() map[string]Tier            { return nil }
+func (d legacyV052Decorator) AgentType() string                 { return "" }
+func (d legacyV052Decorator) Models() ModelSpec                 { return d.inner.Models() }
+func (d legacyV052Decorator) SpawnLine(s Spawn) string          { return d.inner.SpawnLine(s) }
+func (d legacyV052Decorator) ResumeLine(a, m string) string     { return d.inner.ResumeLine(a, m) }
+func (d legacyV052Decorator) Limits(env Env, dir string) Limits { return d.inner.Limits(env, dir) }
+func (legacyV052Decorator) Transcripts() TranscriptReader       { return nil }
+func (legacyV052Decorator) Headless() Headless                  { return nil }
+func (d legacyV052Decorator) Unwrap() Adapter                   { return d.inner }
+
+func TestLegacyV052AdapterRegistersAndFallsBackActivityDetail(t *testing.T) {
+	withFreshRegistry(t, func() {
+		base := legacyV052Adapter{fakeAdapter{Generic{name: "legacyv052"}, []string{"LEGACY_V052_SESSION"}}}
+		if err := Register(legacyV052Decorator{inner: base}); err != nil {
+			t.Fatalf("Register(legacy v0.52.0 adapter): %v", err)
+		}
+		streamPath := writeTempLines(t, `{"legacy":"stream-event"}`)
+		trPath := writeTempLines(t, `{"legacy":"transcript-event-longer"}`)
+		streamFi, err := os.Stat(streamPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trFi, err := os.Stat(trPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		hlDet := ReadHeadlessActivityDetail("legacyv052", streamPath)
+		if hlDet != (ActivityDetail{Activity: ActivityTool, SubstantiveBytes: streamFi.Size()}) {
+			t.Fatalf("ReadHeadlessActivityDetail(legacyv052) = %+v, want ActivityTool SubstantiveBytes=%d", hlDet, streamFi.Size())
+		}
+		trDet := ReadTranscriptActivityDetail("legacyv052", trPath)
+		if trDet != (ActivityDetail{Activity: ActivityModelTurn, SubstantiveBytes: trFi.Size()}) {
+			t.Fatalf("ReadTranscriptActivityDetail(legacyv052) = %+v, want ActivityModelTurn SubstantiveBytes=%d", trDet, trFi.Size())
+		}
+	})
+
+	// Also verify an embedding Adapter decorator that overrides Coordinator()
+	// without copying TurnActivityDetail preserves inner TurnActivityDetail via Unwrap().
+	withFreshRegistry(t, func() {
+		embClaude := embeddingCoordOverrideDecorator{Adapter: claude{}, name: "wrappedclaude", marker: "WRAPPED_CLAUDE_SESSION"}
+		if err := Register(embClaude); err != nil {
+			t.Fatalf("Register(embeddingCoordOverrideDecorator): %v", err)
+		}
+		clHbPath := writeTempLines(t,
+			`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash"}]}}`,
+			`{"type":"tool_progress","tool_use_id":"toolu_1-heartbeat-0","tool_name":"Bash","parent_tool_use_id":"toolu_1","elapsed_time_seconds":30,"heartbeat":true}`,
+		)
+		embDet := ReadTranscriptActivityDetail("wrappedclaude", clHbPath)
+		if embDet.Activity != ActivityTool || !embDet.TrailingHeartbeat || embDet.TrailingIdle != 30*time.Second {
+			t.Fatalf("ReadTranscriptActivityDetail(wrappedclaude) = %+v, want ActivityTool TrailingHeartbeat=true TrailingIdle=30s", embDet)
+		}
+	})
+}
+
+type embeddingCoordOverrideDecorator struct {
+	Adapter
+	name   string
+	marker string
+}
+
+func (d embeddingCoordOverrideDecorator) Name() string { return d.name }
+func (d embeddingCoordOverrideDecorator) Identity() IdentitySpec {
+	return IdentitySpec{Markers: []string{d.marker}}
+}
+func (embeddingCoordOverrideDecorator) Coordinator() CoordinatorSpec { return CoordinatorSpec{} }
+func (d embeddingCoordOverrideDecorator) Unwrap() Adapter            { return d.Adapter }

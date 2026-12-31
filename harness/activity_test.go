@@ -583,3 +583,99 @@ func TestCodexAppServerDeltaTouchesStreamMtime(t *testing.T) {
 		t.Fatalf("stdout should not contain raw delta notifications: %s", raw)
 	}
 }
+
+func TestClaudeToolProgressHeartbeatActivityDetail(t *testing.T) {
+	prefix := []string{
+		`{"type":"system","subtype":"init","session_id":"sess-1"}`,
+		`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep 121"}}]}}`,
+		`{"type":"system","subtype":"task_started","task_type":"local_bash","tool_use_id":"toolu_1"}`,
+	}
+	p := writeTempLines(t, prefix...)
+	fiPrefix, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPrefixBytes := fiPrefix.Size()
+
+	baseDet := ReadHeadlessActivityDetail("claude", p)
+	if baseDet.Activity != ActivityTool || baseDet.TrailingHeartbeat || baseDet.SubstantiveBytes != wantPrefixBytes || baseDet.TrailingIdle != 0 {
+		t.Fatalf("before heartbeats ReadActivityDetail = %+v, want ActivityTool SubstantiveBytes=%d TrailingHeartbeat=false", baseDet, wantPrefixBytes)
+	}
+
+	// Append 30s, 60s, 90s, 120s heartbeat-only rows from Claude Code 2.1.358 fixture.
+	hbRows := []string{
+		`{"type":"tool_progress","tool_use_id":"toolu_1-heartbeat-0","tool_name":"Bash","parent_tool_use_id":"toolu_1","elapsed_time_seconds":30,"heartbeat":true,"description":"Sleep 121 seconds","session_id":"sess-1","uuid":"u-3","written_at":"2026-01-01T00:00:30.000Z"}`,
+		`{"type":"tool_progress","tool_use_id":"toolu_1-heartbeat-1","tool_name":"Bash","parent_tool_use_id":"toolu_1","elapsed_time_seconds":60,"heartbeat":true,"description":"Sleep 121 seconds","session_id":"sess-1","uuid":"u-4","written_at":"2026-01-01T00:01:00.000Z"}`,
+		`{"type":"tool_progress","tool_use_id":"toolu_1-heartbeat-2","tool_name":"Bash","parent_tool_use_id":"toolu_1","elapsed_time_seconds":90,"heartbeat":true,"description":"Sleep 121 seconds","session_id":"sess-1","uuid":"u-5","written_at":"2026-01-01T00:01:30.000Z"}`,
+		`{"type":"tool_progress","tool_use_id":"toolu_1-heartbeat-3","tool_name":"Bash","parent_tool_use_id":"toolu_1","elapsed_time_seconds":120,"heartbeat":true,"description":"Sleep 121 seconds","session_id":"sess-1","uuid":"u-6","written_at":"2026-01-01T00:02:00.000Z"}`,
+	}
+	for i := range hbRows {
+		lines := append(append([]string(nil), prefix...), hbRows[:i+1]...)
+		hp := writeTempLines(t, lines...)
+		wantIdle := time.Duration((i+1)*30) * time.Second
+		for label, det := range map[string]ActivityDetail{
+			"headless":   ReadHeadlessActivityDetail("claude", hp),
+			"transcript": ReadTranscriptActivityDetail("claude", hp),
+		} {
+			if det.Activity != ActivityTool || !det.TrailingHeartbeat || det.SubstantiveBytes != wantPrefixBytes || det.TrailingIdle != wantIdle {
+				t.Fatalf("%s at %ds: detail = %+v, want ActivityTool SubstantiveBytes=%d TrailingHeartbeat=true TrailingIdle=%v",
+					label, (i+1)*30, det, wantPrefixBytes, wantIdle)
+			}
+		}
+	}
+
+	// Parallel tools: toolu_2 completes after toolu_1's 30s heartbeat; toolu_1's 60s heartbeat reports 30s idle since toolu_2's substantive completion.
+	parLines := []string{
+		`{"type":"system","subtype":"init","session_id":"sess-par"}`,
+		`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash"},{"type":"tool_use","id":"toolu_2","name":"Read"}]}}`,
+		`{"type":"tool_progress","tool_use_id":"toolu_1-heartbeat-0","tool_name":"Bash","parent_tool_use_id":"toolu_1","elapsed_time_seconds":30,"heartbeat":true}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"ok"}]}}`,
+		`{"type":"tool_progress","tool_use_id":"toolu_1-heartbeat-1","tool_name":"Bash","parent_tool_use_id":"toolu_1","elapsed_time_seconds":60,"heartbeat":true}`,
+	}
+	parPath := writeTempLines(t, parLines...)
+	parDet := ReadHeadlessActivityDetail("claude", parPath)
+	if parDet.Activity != ActivityTool || !parDet.TrailingHeartbeat || parDet.TrailingIdle != 30*time.Second {
+		t.Fatalf("parallel tool detail = %+v, want ActivityTool TrailingHeartbeat=true TrailingIdle=30s", parDet)
+	}
+
+	// Sequential inner tools inside an Agent subagent sharing parent_tool_use_id:
+	// finishing inner child_1 after 90s resets parent_tool_use_id's elapsed baseline so child_2's 30s heartbeat reports 30s, not 0s.
+	subLines := []string{
+		`{"type":"system","subtype":"init","session_id":"sess-sub"}`,
+		`{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_agent_1","name":"Agent"}]}}`,
+		`{"type":"assistant","parent_tool_use_id":"toolu_agent_1","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_child_1","name":"Bash"}]}}`,
+		`{"type":"tool_progress","tool_use_id":"toolu_child_1-hb","tool_name":"Bash","parent_tool_use_id":"toolu_agent_1","elapsed_time_seconds":90,"heartbeat":true}`,
+		`{"type":"user","parent_tool_use_id":"toolu_agent_1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_child_1","content":"done"}]}}`,
+		`{"type":"assistant","parent_tool_use_id":"toolu_agent_1","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_child_2","name":"Bash"}]}}`,
+		`{"type":"tool_progress","tool_use_id":"toolu_child_2-hb","tool_name":"Bash","parent_tool_use_id":"toolu_agent_1","elapsed_time_seconds":30,"heartbeat":true}`,
+	}
+	subPath := writeTempLines(t, subLines...)
+	subDet := ReadHeadlessActivityDetail("claude", subPath)
+	if subDet.Activity != ActivityTool || !subDet.TrailingHeartbeat || subDet.TrailingIdle != 30*time.Second {
+		t.Fatalf("subagent sequential inner tool detail = %+v, want ActivityTool TrailingHeartbeat=true TrailingIdle=30s", subDet)
+	}
+
+	// Mid-write partial trailing JSON line (no '\n') after a heartbeat does not falsely become substantive.
+	partialPath := filepath.Join(t.TempDir(), "partial.jsonl")
+	partialBody := strings.Join(append(append([]string(nil), prefix...), hbRows[0]), "\n") + "\n" + `{"type":"tool_progress","heartbeat":tr`
+	if err := os.WriteFile(partialPath, []byte(partialBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	partialDet := ReadHeadlessActivityDetail("claude", partialPath)
+	if partialDet.Activity != ActivityTool || !partialDet.TrailingHeartbeat || partialDet.SubstantiveBytes != wantPrefixBytes {
+		t.Fatalf("partial trailing line detail = %+v, want SubstantiveBytes=%d TrailingHeartbeat=true", partialDet, wantPrefixBytes)
+	}
+
+	// Completion (system/task_notification + user/tool_result) clears TrailingHeartbeat and returns ActivityModelTurn.
+	doneLines := append(append([]string(nil), prefix...), hbRows...)
+	doneLines = append(doneLines,
+		`{"type":"system","subtype":"task_notification","task_type":"local_bash","tool_use_id":"toolu_1"}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"done"}]}}`,
+	)
+	donePath := writeTempLines(t, doneLines...)
+	doneFi, _ := os.Stat(donePath)
+	doneDet := ReadHeadlessActivityDetail("claude", donePath)
+	if doneDet.Activity != ActivityModelTurn || doneDet.TrailingHeartbeat || doneDet.SubstantiveBytes != doneFi.Size() {
+		t.Fatalf("completed tool detail = %+v, want ActivityModelTurn TrailingHeartbeat=false SubstantiveBytes=%d", doneDet, doneFi.Size())
+	}
+}

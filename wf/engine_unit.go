@@ -111,41 +111,42 @@ type unit struct {
 	Packet *PromptPacket `json:",omitempty"`
 	// Served are the pages of the packet's feed the engine has served, and
 	// Cursor the page it served last: the next fetch gets the one after it.
-	Served        map[int]bool  `json:",omitempty"`
-	Cursor        int           `json:",omitempty"`
-	PageFetchedAt time.Time     `json:",omitzero"`
-	Name          string        `json:",omitempty"`
-	State         UnitState     `json:",omitempty"`
-	Attempt       int           `json:",omitempty"` // the instance attempt this unit runs
-	Token         string        `json:",omitempty"`
-	Claim         *unitClaim    `json:",omitempty"`
-	HandedAt      time.Time     `json:",omitzero"` // stamps are the records' At, never a clock
-	HandExpires   time.Time     `json:",omitzero"`
-	StartedAt     time.Time     `json:",omitzero"`
-	FetchedAt     time.Time     `json:",omitzero"`
-	Bodies        []string      `json:",omitempty"` // the instruction bodies its prompt fetches delivered (E1), each a path the child is told to read
-	Whole         bool          `json:",omitempty"` // a fetch handed it the whole prompt (prompt --json)
-	BeatAt        time.Time     `json:",omitzero"`
-	StalledAt     time.Time     `json:",omitzero"` // UnitStalled: when the engine reported it
-	AskedAt       time.Time     `json:",omitzero"` // UnitStalled: when next last asked the stall question (zero: not yet)
-	LeaseExpires  time.Time     `json:",omitzero"`
-	Unprogressed  int           `json:",omitempty"` // the coordinator's active answers, one per stall episode, with no engine event from the child between them (HeartbeatData.Unprogressed)
-	Answered      bool          `json:",omitempty"` // the coordinator answered active since the last stall report: the episode is counted
-	Asks          int           `json:",omitempty"` // UnitStalled: how many times next asked this episode's question
-	Observed      string        `json:",omitempty"` // the coordinator's latest heartbeat active --note on this attempt (HeartbeatData.Note)
-	RestartedAt   time.Time     `json:",omitzero"`  // the latest attempt_started on the already claimed unit
-	Predecessor   string        `json:",omitempty"` // the retired name this attempt replaced
-	BoundCaller   *Claim        `json:",omitempty"`
-	Bound         string        `json:",omitempty"` // the claim token bound by the first tokened prompt fetch
-	Offered       []string      `json:",omitempty"` // the claim tokens this unit's handed_out records minted
-	Output        string        `json:",omitempty"` // the allocated result path its hand-out recorded, relative to out/
-	Held          *UnitHeldData `json:",omitempty"` // UnitHeld: why a blocked failure holds it
-	HandSession   string        `json:",omitempty"` // the coordinator session the latest hand-out went to
-	HandSegment   int64         `json:",omitempty"` // the harness segment (its start seq) the latest hand-out was made in
-	HandCall      int64         `json:",omitempty"` // the next call of the latest hand-out (HandedOutData.Call)
-	Unstarted     string        `json:",omitempty"` // the Cause of the latest never-started note since the latest hand-out: a re-list with the same evidence journals no other
-	Reoffers      int           `json:",omitempty"` // hand-outs again to the same coordinator session while unclaimed; history only, nothing is capped by it
-	SessionSince  time.Time     `json:",omitzero"`  // the first hand-out to the latest coordinator session
+	Served           map[int]bool  `json:",omitempty"`
+	Cursor           int           `json:",omitempty"`
+	PageFetchedAt    time.Time     `json:",omitzero"`
+	Name             string        `json:",omitempty"`
+	State            UnitState     `json:",omitempty"`
+	Attempt          int           `json:",omitempty"` // the instance attempt this unit runs
+	Token            string        `json:",omitempty"`
+	Claim            *unitClaim    `json:",omitempty"`
+	HandedAt         time.Time     `json:",omitzero"` // stamps are the records' At, never a clock
+	HandExpires      time.Time     `json:",omitzero"`
+	StartedAt        time.Time     `json:",omitzero"`
+	FetchedAt        time.Time     `json:",omitzero"`
+	Bodies           []string      `json:",omitempty"` // the instruction bodies its prompt fetches delivered (E1), each a path the child is told to read
+	Whole            bool          `json:",omitempty"` // a fetch handed it the whole prompt (prompt --json)
+	BeatAt           time.Time     `json:",omitzero"`
+	SubstantiveBytes int64         `json:",omitempty"`
+	StalledAt        time.Time     `json:",omitzero"` // UnitStalled: when the engine reported it
+	AskedAt          time.Time     `json:",omitzero"` // UnitStalled: when next last asked the stall question (zero: not yet)
+	LeaseExpires     time.Time     `json:",omitzero"`
+	Unprogressed     int           `json:",omitempty"` // the coordinator's active answers, one per stall episode, with no engine event from the child between them (HeartbeatData.Unprogressed)
+	Answered         bool          `json:",omitempty"` // the coordinator answered active since the last stall report: the episode is counted
+	Asks             int           `json:",omitempty"` // UnitStalled: how many times next asked this episode's question
+	Observed         string        `json:",omitempty"` // the coordinator's latest heartbeat active --note on this attempt (HeartbeatData.Note)
+	RestartedAt      time.Time     `json:",omitzero"`  // the latest attempt_started on the already claimed unit
+	Predecessor      string        `json:",omitempty"` // the retired name this attempt replaced
+	BoundCaller      *Claim        `json:",omitempty"`
+	Bound            string        `json:",omitempty"` // the claim token bound by the first tokened prompt fetch
+	Offered          []string      `json:",omitempty"` // the claim tokens this unit's handed_out records minted
+	Output           string        `json:",omitempty"` // the allocated result path its hand-out recorded, relative to out/
+	Held             *UnitHeldData `json:",omitempty"` // UnitHeld: why a blocked failure holds it
+	HandSession      string        `json:",omitempty"` // the coordinator session the latest hand-out went to
+	HandSegment      int64         `json:",omitempty"` // the harness segment (its start seq) the latest hand-out was made in
+	HandCall         int64         `json:",omitempty"` // the next call of the latest hand-out (HandedOutData.Call)
+	Unstarted        string        `json:",omitempty"` // the Cause of the latest never-started note since the latest hand-out: a re-list with the same evidence journals no other
+	Reoffers         int           `json:",omitempty"` // hand-outs again to the same coordinator session while unclaimed; history only, nothing is capped by it
+	SessionSince     time.Time     `json:",omitzero"`  // the first hand-out to the latest coordinator session
 	// Origins maps each claim token in Offered to the coordinator session and
 	// next call (its recorded Call, 0 before hand-outs had one) of the
 	// hand-out that minted it: a fetch credits the offer whose token it
@@ -634,6 +635,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 				u.ChildHarness = ch
 			}
 			u.Headless = nil
+			u.SubstantiveBytes = 0
 			u.ResumeClaim = d.Claim
 			u.offer(d.Claim, d.Session, d.Call, u.HandSegment, d.Spawn)
 			return true, nil
@@ -664,6 +666,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 		}
 		hs := *d
 		u.Headless, u.HeadlessAt = &hs, r.At
+		u.SubstantiveBytes = 0
 		u.RecoveryInterrupted, u.RecoveryEnded, u.InterruptPending = false, "", ""
 		if d.Pid > 0 && u.firstHeadlessAt.IsZero() {
 			u.firstHeadlessAt = r.At
@@ -706,6 +709,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			}
 			u.Claim = &merged
 			u.RestartedAt = r.At
+			u.SubstantiveBytes = 0
 			u.Unprogressed = 0 // the child's started: an engine event from it
 		default:
 			return true, corrupt(r, "attempt_started: unit %q is %s", d.Name, u.State)
@@ -753,6 +757,7 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			st.noteFetchedCall(o.Session, o.Call)
 		}
 		u.FetchedAt = r.At
+		u.SubstantiveBytes = 0
 		u.Unprogressed = 0 // a fetch is the child's own sign of life
 		u.Whole = u.Whole || d.Whole
 		if d.PromptDir != "" {
@@ -793,11 +798,16 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 				if d.Note != "" {
 					u.Observed = d.Note
 				}
+				u.SubstantiveBytes = d.SubstantiveBytes
 			case "transcript", "stream":
 				// A harness's file moved: liveness, not an engine event from
 				// the child, so the count runs on.
+				if d.SubstantiveBytes > 0 {
+					u.SubstantiveBytes = d.SubstantiveBytes
+				}
 			default:
 				u.Unprogressed = 0 // the child's own verb: progress
+				u.SubstantiveBytes = d.SubstantiveBytes
 			}
 			u.BeatAt = r.At
 			if !d.Written.IsZero() {
@@ -812,12 +822,18 @@ func (st *runState) applyUnit(r JournalRecord, in *instance, data any) (bool, er
 			}
 			u.State, u.StalledAt, u.AskedAt = UnitStalled, r.At, time.Time{}
 			u.Answered, u.Asks = false, 0 // a new stall episode
+			if d.SubstantiveBytes > 0 {
+				u.SubstantiveBytes = d.SubstantiveBytes
+			}
 		case "quiet":
 			if u.State != UnitStarted && u.State != UnitRunning {
 				return true, corrupt(r, "heartbeat: quiet unit %q is %s", d.Name, u.State)
 			}
 			u.State, u.StalledAt, u.AskedAt = UnitQuiet, r.At, time.Time{}
 			u.Answered, u.Asks = false, 0 // a new check-in episode
+			if d.SubstantiveBytes > 0 {
+				u.SubstantiveBytes = d.SubstantiveBytes
+			}
 		case "asked":
 			if !u.State.needsCheck() {
 				return true, corrupt(r, "heartbeat: asked about unit %q, which is %s", d.Name, u.State)

@@ -1,9 +1,15 @@
 package harness
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"maps"
+	"math"
+	"os"
+	"reflect"
 	"strconv"
+	"time"
 )
 
 // TurnActivity classifies what a live child is doing according to its latest
@@ -40,31 +46,215 @@ func (a TurnActivity) String() string {
 	}
 }
 
+// ActivityDetail pairs a stream or transcript's TurnActivity phase with its
+// substantive write boundary so periodic heartbeat-only frames that carry no
+// model or tool output do not masquerade as substantive progress.
+type ActivityDetail struct {
+	Activity          TurnActivity
+	SubstantiveBytes  int64         // byte offset after the last non-heartbeat record
+	TrailingHeartbeat bool          // true when one or more heartbeat-only records trail the last substantive record
+	TrailingIdle      time.Duration // idle span reported by trailing heartbeat records when > 0
+}
+
+func statActivityDetail(path string, act TurnActivity) ActivityDetail {
+	var size int64
+	if path != "" {
+		if fi, err := os.Stat(path); err == nil {
+			size = fi.Size()
+		}
+	}
+	return ActivityDetail{Activity: act, SubstantiveBytes: size}
+}
+
+// ReadHeadlessActivityDetail classifies a headless event stream for the named
+// harness, using HeadlessSpec.ReadActivityDetail when declared (surviving
+// Unwrap() decorators) and falling back to Headless.ReadActivity plus file size
+// for adapters implementing only the v0.52.0 Headless interface.
+func ReadHeadlessActivityDetail(name, stdout string) ActivityDetail {
+	a := For(Canonical(name))
+	var firstHL Headless
+	for range maxUnwrapDepth {
+		if a == nil {
+			break
+		}
+		if hl := a.Headless(); hl != nil {
+			if firstHL == nil {
+				firstHL = hl
+			} else if reflect.TypeOf(hl) != reflect.TypeOf(firstHL) {
+				break
+			}
+			if fn := hl.Spec().ReadActivityDetail; fn != nil {
+				return fn(stdout)
+			}
+		}
+		u, ok := a.(adapterUnwrapper)
+		if !ok {
+			break
+		}
+		a = u.Unwrap()
+	}
+	if firstHL != nil {
+		return statActivityDetail(stdout, firstHL.ReadActivity(stdout))
+	}
+	return statActivityDetail(stdout, ActivityUnknown)
+}
+
+// ReadTranscriptActivityDetail classifies a driven session transcript for the
+// named harness, using CoordinatorSpec.TurnActivityDetail when declared
+// (surviving Unwrap() decorators) and falling back to
+// TranscriptReader.TurnActivity plus file size for adapters implementing only
+// the v0.52.0 TranscriptReader interface.
+func ReadTranscriptActivityDetail(name, transcript string) ActivityDetail {
+	a := For(Canonical(name))
+	var firstTR TranscriptReader
+	for range maxUnwrapDepth {
+		if a == nil {
+			break
+		}
+		tr := a.Transcripts()
+		if tr != nil {
+			if firstTR == nil {
+				firstTR = tr
+			} else if reflect.TypeOf(tr) != reflect.TypeOf(firstTR) {
+				break
+			}
+		}
+		if fn := a.Coordinator().TurnActivityDetail; fn != nil && firstTR != nil {
+			return fn(transcript)
+		}
+		u, ok := a.(adapterUnwrapper)
+		if !ok {
+			break
+		}
+		a = u.Unwrap()
+	}
+	if firstTR != nil {
+		return statActivityDetail(transcript, firstTR.TurnActivity(transcript))
+	}
+	return statActivityDetail(transcript, ActivityUnknown)
+}
+
+func hasSubstantiveJSONPayload(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	switch string(trimmed) {
+	case "null", `""`, "[]", "{}":
+		return false
+	default:
+		return true
+	}
+}
+
 // claudeHeadlessReadActivity classifies a headless `claude -p --output-format
 // stream-json` stdout file as model turn, tool execution, ended, or unknown.
 func claudeHeadlessReadActivity(stdout string) TurnActivity {
-	if stdout == "" {
-		return ActivityUnknown
+	return claudeHeadlessReadActivityDetail(stdout).Activity
+}
+
+func claudeHeadlessReadActivityDetail(stdout string) ActivityDetail {
+	return claudeReadActivityDetail(stdout, false)
+}
+
+func claudeReadActivityDetail(path string, transcript bool) ActivityDetail {
+	if path == "" {
+		return ActivityDetail{}
 	}
-	var inTurn, ended, inTaskProgress bool
+	var (
+		inTurn, ended, inTaskProgress bool
+		seenJSON                      bool
+		offset                        int64
+		substantiveBytes              int64
+		trailingHeartbeat             bool
+		lastHeartbeatKey              string
+		lastHeartbeatElapsed          float64
+		hasLastHeartbeatElapsed       bool
+	)
 	openTools := map[string]bool{}
 	openTasks := map[string]bool{}
+	liveToolElapsed := map[string]float64{}
+	baseToolElapsed := map[string]float64{}
 	unnamedTools := 0
 
-	ok := eachLine(stdout, func(line []byte) {
+	markSubstantive := func(endOffset int64) {
+		substantiveBytes = endOffset
+		trailingHeartbeat = false
+		lastHeartbeatKey = ""
+		lastHeartbeatElapsed = 0
+		hasLastHeartbeatElapsed = false
+		clear(baseToolElapsed)
+		maps.Copy(baseToolElapsed, liveToolElapsed)
+	}
+
+	ok := eachLine(path, func(line []byte) {
+		lineEnd := offset + int64(len(line))
+		offset = lineEnd
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			return
+		}
 		var e struct {
-			Type         string `json:"type"`
-			Subtype      string `json:"subtype"`
-			TaskID       string `json:"task_id"`
-			WFSuperseded bool   `json:"wf_superseded"`
-			Message      struct {
+			Type            string          `json:"type"`
+			Subtype         string          `json:"subtype"`
+			TaskID          string          `json:"task_id"`
+			ToolUseID       string          `json:"tool_use_id"`
+			ParentToolUseID string          `json:"parent_tool_use_id"`
+			ElapsedSeconds  *float64        `json:"elapsed_time_seconds"`
+			Heartbeat       bool            `json:"heartbeat"`
+			WFSuperseded    bool            `json:"wf_superseded"`
+			ToolEndsTurn    bool            `json:"toolEndsTurn"`
+			Output          json.RawMessage `json:"output"`
+			Stdout          json.RawMessage `json:"stdout"`
+			Stderr          json.RawMessage `json:"stderr"`
+			Content         json.RawMessage `json:"content"`
+			Delta           json.RawMessage `json:"delta"`
+			Data            json.RawMessage `json:"data"`
+			Message         struct {
 				StopReason string          `json:"stop_reason"`
 				Content    json.RawMessage `json:"content"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(line, &e) != nil || e.Type == "" {
+		if json.Unmarshal(trimmed, &e) != nil || e.Type == "" {
+			if seenJSON && line[len(line)-1] != '\n' {
+				return
+			}
+			markSubstantive(lineEnd)
 			return
 		}
+		seenJSON = true
+
+		if e.Type == "tool_progress" {
+			toolKey := cmp.Or(e.ParentToolUseID, e.ToolUseID)
+			if e.ToolUseID != "" && openTools[e.ToolUseID] {
+				toolKey = e.ToolUseID
+			}
+			var elapsed float64
+			hasElapsed := false
+			if e.ElapsedSeconds != nil && !math.IsNaN(*e.ElapsedSeconds) && !math.IsInf(*e.ElapsedSeconds, 0) && *e.ElapsedSeconds >= 0 {
+				elapsed = *e.ElapsedSeconds
+				hasElapsed = true
+				if toolKey != "" {
+					liveToolElapsed[toolKey] = elapsed
+				}
+			}
+			hasPayload := hasSubstantiveJSONPayload(e.Output) ||
+				hasSubstantiveJSONPayload(e.Stdout) ||
+				hasSubstantiveJSONPayload(e.Stderr) ||
+				hasSubstantiveJSONPayload(e.Content) ||
+				hasSubstantiveJSONPayload(e.Delta) ||
+				hasSubstantiveJSONPayload(e.Data)
+			if e.Heartbeat && !hasPayload {
+				trailingHeartbeat = true
+				lastHeartbeatKey = toolKey
+				lastHeartbeatElapsed = elapsed
+				hasLastHeartbeatElapsed = hasElapsed
+				return
+			}
+			markSubstantive(lineEnd)
+			return
+		}
+
 		switch e.Type {
 		case "system":
 			switch e.Subtype {
@@ -86,6 +276,12 @@ func claudeHeadlessReadActivity(stdout string) TurnActivity {
 				}
 				inTaskProgress = false
 			}
+		case "api-request":
+			if transcript {
+				inTurn = true
+				ended = false
+				inTaskProgress = false
+			}
 		case "stream_event":
 			inTurn = true
 			ended = false
@@ -105,72 +301,106 @@ func claudeHeadlessReadActivity(stdout string) TurnActivity {
 						addedTool = true
 						if c.ID != "" {
 							openTools[c.ID] = true
+							delete(liveToolElapsed, c.ID)
 						} else {
 							unnamedTools++
 						}
 					}
 				}
 			}
+			if addedTool && e.ParentToolUseID != "" {
+				delete(liveToolElapsed, e.ParentToolUseID)
+			}
 			if !addedTool && len(blocks) == 0 && e.Message.StopReason == "tool_use" {
 				unnamedTools++
 			}
 		case "user":
 			inTurn = true
-			ended = false
+			if transcript {
+				ended = e.ToolEndsTurn
+			} else {
+				ended = false
+			}
 			var blocks []struct {
 				Type      string `json:"type"`
 				ToolUseID string `json:"tool_use_id"`
 			}
 			if json.Unmarshal(e.Message.Content, &blocks) == nil {
+				closedAny := false
 				for _, c := range blocks {
 					if c.Type != "tool_result" {
 						continue
 					}
+					closedAny = true
 					if c.ToolUseID != "" {
 						delete(openTools, c.ToolUseID)
+						delete(liveToolElapsed, c.ToolUseID)
 					} else {
 						clear(openTools)
+						clear(liveToolElapsed)
 						unnamedTools = 0
 					}
 					if unnamedTools > 0 {
 						unnamedTools--
 					}
 				}
+				if closedAny && e.ParentToolUseID != "" {
+					delete(liveToolElapsed, e.ParentToolUseID)
+				}
 			}
 		case "result":
-			clear(openTools)
-			clear(openTasks)
-			unnamedTools = 0
-			inTaskProgress = false
-			if e.WFSuperseded {
-				inTurn = true
-				ended = false
-			} else {
-				ended = true
-				inTurn = false
+			if !transcript {
+				clear(openTools)
+				clear(openTasks)
+				clear(liveToolElapsed)
+				unnamedTools = 0
+				inTaskProgress = false
+				if e.WFSuperseded {
+					inTurn = true
+					ended = false
+				} else {
+					ended = true
+					inTurn = false
+				}
 			}
 		case "error":
-			ended = true
-			inTurn = false
-			clear(openTools)
-			clear(openTasks)
-			unnamedTools = 0
-			inTaskProgress = false
+			if !transcript {
+				ended = true
+				inTurn = false
+				clear(openTools)
+				clear(openTasks)
+				clear(liveToolElapsed)
+				unnamedTools = 0
+				inTaskProgress = false
+			}
 		}
+		markSubstantive(lineEnd)
 	})
 	if !ok {
-		return ActivityUnknown
+		return ActivityDetail{}
 	}
-	if ended {
-		return ActivityEnded
+	act := ActivityUnknown
+	switch {
+	case ended:
+		act = ActivityEnded
+	case len(openTools) > 0 || unnamedTools > 0 || len(openTasks) > 0 || inTaskProgress:
+		act = ActivityTool
+	case inTurn:
+		act = ActivityModelTurn
 	}
-	if len(openTools) > 0 || unnamedTools > 0 || len(openTasks) > 0 || inTaskProgress {
-		return ActivityTool
+	var trailingIdle time.Duration
+	if trailingHeartbeat && hasLastHeartbeatElapsed {
+		idleSec := lastHeartbeatElapsed - baseToolElapsed[lastHeartbeatKey]
+		if idleSec > 0 {
+			trailingIdle = time.Duration(idleSec * float64(time.Second))
+		}
 	}
-	if inTurn {
-		return ActivityModelTurn
+	return ActivityDetail{
+		Activity:          act,
+		SubstantiveBytes:  substantiveBytes,
+		TrailingHeartbeat: trailingHeartbeat,
+		TrailingIdle:      trailingIdle,
 	}
-	return ActivityUnknown
 }
 
 // codexItemIsTool reports whether a Codex ThreadEvent item.type represents a
@@ -322,113 +552,11 @@ func agyHeadlessReadActivity(stdout string) TurnActivity {
 // claudeTranscriptActivity classifies a native Claude Code subagent JSONL
 // transcript (agent-*.jsonl) as model turn, tool execution, ended, or unknown.
 func claudeTranscriptActivity(transcript string) TurnActivity {
-	if transcript == "" {
-		return ActivityUnknown
-	}
-	var inTurn, ended, inTaskProgress bool
-	openTools := map[string]bool{}
-	openTasks := map[string]bool{}
-	unnamedTools := 0
+	return claudeTranscriptActivityDetail(transcript).Activity
+}
 
-	ok := eachLine(transcript, func(line []byte) {
-		var e struct {
-			Type         string `json:"type"`
-			Subtype      string `json:"subtype"`
-			TaskID       string `json:"task_id"`
-			ToolEndsTurn bool   `json:"toolEndsTurn"`
-			Message      struct {
-				StopReason string          `json:"stop_reason"`
-				Content    json.RawMessage `json:"content"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(line, &e) != nil || e.Type == "" {
-			return
-		}
-		switch e.Type {
-		case "system":
-			switch e.Subtype {
-			case "task_started", "task_progress":
-				inTurn = true
-				ended = false
-				if e.TaskID != "" {
-					openTasks[e.TaskID] = true
-				} else {
-					inTaskProgress = true
-				}
-			case "task_notification":
-				inTurn = true
-				ended = false
-				if e.TaskID != "" {
-					delete(openTasks, e.TaskID)
-				}
-				inTaskProgress = false
-			}
-		case "api-request", "stream_event":
-			inTurn = true
-			ended = false
-			inTaskProgress = false
-		case "assistant":
-			inTurn = true
-			ended = false
-			inTaskProgress = false
-			var blocks []struct {
-				Type string `json:"type"`
-				ID   string `json:"id"`
-			}
-			addedTool := false
-			if json.Unmarshal(e.Message.Content, &blocks) == nil {
-				for _, c := range blocks {
-					if c.Type == "tool_use" {
-						addedTool = true
-						if c.ID != "" {
-							openTools[c.ID] = true
-						} else {
-							unnamedTools++
-						}
-					}
-				}
-			}
-			if !addedTool && len(blocks) == 0 && e.Message.StopReason == "tool_use" {
-				unnamedTools++
-			}
-		case "user":
-			inTurn = true
-			ended = e.ToolEndsTurn
-			var blocks []struct {
-				Type      string `json:"type"`
-				ToolUseID string `json:"tool_use_id"`
-			}
-			if json.Unmarshal(e.Message.Content, &blocks) == nil {
-				for _, c := range blocks {
-					if c.Type != "tool_result" {
-						continue
-					}
-					if c.ToolUseID != "" {
-						delete(openTools, c.ToolUseID)
-					} else {
-						clear(openTools)
-						unnamedTools = 0
-					}
-					if unnamedTools > 0 {
-						unnamedTools--
-					}
-				}
-			}
-		}
-	})
-	if !ok {
-		return ActivityUnknown
-	}
-	if ended {
-		return ActivityEnded
-	}
-	if len(openTools) > 0 || unnamedTools > 0 || len(openTasks) > 0 || inTaskProgress {
-		return ActivityTool
-	}
-	if inTurn {
-		return ActivityModelTurn
-	}
-	return ActivityUnknown
+func claudeTranscriptActivityDetail(transcript string) ActivityDetail {
+	return claudeReadActivityDetail(transcript, true)
 }
 
 // codexTranscriptActivity classifies a native Codex rollout JSONL transcript

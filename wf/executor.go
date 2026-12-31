@@ -2069,6 +2069,9 @@ type HeartbeatData struct {
 	// the child since the one before: 1 for the first after any progress.
 	// Zero on every other heartbeat and on older records.
 	Unprogressed int `json:",omitempty"`
+	// SubstantiveBytes is the watched stream or transcript's non-heartbeat byte
+	// boundary observed when this heartbeat was recorded.
+	SubstantiveBytes int64 `json:",omitempty"`
 }
 
 // AttemptLostData is the payload of attempt_lost: the cause (one of the

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- Keep periodic heartbeat-only Claude `tool_progress` events (`heartbeat: true` without tool output) from renewing or clearing the active-tool quiet bound (`ToolQuietAfter`) across both `stream-json` and `pipe` headless transports and cold reattaches, while preserving substantive tool progress, tool completion, and explicit `heartbeat active` rearming. `Headless` and `TranscriptReader` retain their `v0.52.0` method sets; adapters can optionally supply `HeadlessSpec.ReadActivityDetail` and `CoordinatorSpec.TurnActivityDetail`, with automatic `stat`/activity fallback for existing adapters.
+
 ## v0.52.0
 
 The Go module is `github.com/alepar/super` at tag `v0.52.0`. GitHub plugin installs use `plugin-v0.52.0`.

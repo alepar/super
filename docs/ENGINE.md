@@ -1022,7 +1022,8 @@ minted handle into `NAME`); 1-turn `SeedShared` bridge seeds scrub inherited
 valid `SUPER_WF_PARENT` marker without minting a handle, and `fanout` scrubs
 all three from independent fork coordinators. Active tool execution suppresses short stall and lease
 deadlines up to `EngineOptions.ToolQuietAfter` (`wf.DefaultToolQuietAfter`,
-20m), after which `next` and `drive` surface `UnitQuiet` without auto-killing;
+20m; heartbeat-only tool-progress frames such as Claude `tool_progress` with
+`heartbeat: true` and no output do not postpone or clear this bound), after which `next` and `drive` surface `UnitQuiet` without auto-killing;
 `Engine.Interrupt` / `Engine.InterruptWith` (`interrupt <run> <unit> [--reason ...] [--resume-text ...]`
 and operator `dev interrupt`) drains one live headless child's process group via
 its supervisor and opens a coordinator-interrupted recovery offer (`RecoveryView.Interrupted`,
