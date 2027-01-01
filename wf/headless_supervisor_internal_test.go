@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -32,6 +33,18 @@ import (
 // then with WF_TEST_HEADLESS_STOP=1 asks for the stop, as a sandboxed
 // coordinator's verbs do.
 func init() {
+	if os.Getenv("WF_TEST_FAKE_CODEX_STANDIN") == "1" {
+		switch filepath.Base(os.Args[0]) {
+		case "codex-code-mode-host":
+			runFakeCodeModeHost()
+			os.Exit(0)
+		case "codex":
+			if len(os.Args) <= 1 || os.Args[1] != HeadlessSupervisorVerb {
+				runFakeCodexStandinCLI(os.Args[1:])
+				os.Exit(0)
+			}
+		}
+	}
 	if len(os.Args) > 1 && os.Args[1] == "--wf-test-fake-app-server" {
 		runFakeSupervisorAppServer(os.Args[2:])
 		os.Exit(0)
@@ -278,6 +291,63 @@ sleep 60`
 	})
 }
 
+func runFakeCodeModeHost() {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	eofCh := make(chan struct{})
+	go func() {
+		defer close(eofCh)
+		sc := bufio.NewScanner(os.Stdin)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if grandFile, ok := strings.CutPrefix(line, "SPAWN_CMD "); ok && grandFile != "" {
+				c := exec.Command("sh", "-c", `sleep 120 & echo $! > "$1"; wait`, "sh", grandFile)
+				c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+				if c.Start() == nil {
+					go func() { _ = c.Wait() }()
+					_, _ = fmt.Fprintf(os.Stdout, "%d\n", c.Process.Pid)
+				} else {
+					_, _ = fmt.Fprintln(os.Stdout, "0")
+				}
+			}
+		}
+	}()
+	select {
+	case <-eofCh:
+	case <-sigCh:
+	}
+}
+
+func runFakeCodexStandinCLI(args []string) {
+	if len(args) == 0 {
+		os.Exit(0)
+	}
+	switch args[0] {
+	case "--version":
+		fmt.Println("codex 0.180.0")
+	case "login":
+		fmt.Println("Logged in using ChatGPT")
+	case "exec":
+		for _, a := range args[1:] {
+			if a == "--help" {
+				fmt.Println("Usage: codex exec [fork|resume] --ephemeral --json")
+				return
+			}
+		}
+		fmt.Println("[]")
+	case "app-server":
+		for _, a := range args[1:] {
+			if a == "--help" {
+				fmt.Println("Usage: codex app-server --stdio")
+				return
+			}
+		}
+		runFakeSupervisorAppServer([]string{"--mode", "live-mailbox"})
+	default:
+		fmt.Println("[]")
+	}
+}
+
 func runFakeSupervisorAppServer(args []string) {
 	mode := "clean-hang-after-eof"
 	var methodLog, controlDir, drainMode string
@@ -310,15 +380,19 @@ func runFakeSupervisorAppServer(args []string) {
 	}
 
 	type fakeProcState struct {
-		Handle           string   `json:"handle"`
-		ThreadID         string   `json:"threadId"`
-		AppPid           int      `json:"appPid"`
-		MCPPid           int      `json:"mcpPid"`
-		CmdPid           int      `json:"cmdPid"`
-		CmdGrandchildPid int      `json:"cmdGrandchildPid"`
-		TurnStarts       int      `json:"turnStarts"`
-		TurnTexts        []string `json:"turnTexts"`
-		ResumedThreadID  string   `json:"resumedThreadId,omitempty"`
+		Handle             string   `json:"handle"`
+		ThreadID           string   `json:"threadId"`
+		AppPid             int      `json:"appPid"`
+		MCPPid             int      `json:"mcpPid"`
+		CodeModePid        int      `json:"codeModePid,omitempty"`
+		CmdPid             int      `json:"cmdPid"`
+		CmdParentPid       int      `json:"cmdParentPid,omitempty"`
+		CmdGrandchildPid   int      `json:"cmdGrandchildPid"`
+		TurnStarts         int      `json:"turnStarts"`
+		TurnTexts          []string `json:"turnTexts"`
+		ResumedThreadID    string   `json:"resumedThreadId,omitempty"`
+		ForkedFromThreadID string   `json:"forkedFromThreadId,omitempty"`
+		ForkEphemeral      bool     `json:"forkEphemeral,omitempty"`
 	}
 	var stateMu sync.Mutex
 	procState := fakeProcState{
@@ -344,7 +418,15 @@ func runFakeSupervisorAppServer(args []string) {
 	}
 
 	var mcpCmd *exec.Cmd
-	var activeCmd *exec.Cmd
+	var codeModeCmd *exec.Cmd
+	var codeModeIn io.WriteCloser
+	var codeModeOut *bufio.Reader
+	defer func() {
+		if codeModeIn != nil {
+			_ = codeModeIn.Close()
+		}
+	}()
+	hasActiveCmd := false
 	cmdTerminated := false
 
 	sigIntCh := make(chan os.Signal, 1)
@@ -393,6 +475,21 @@ func runFakeSupervisorAppServer(args []string) {
 			writeOut(map[string]any{
 				"id":     req.ID,
 				"result": map[string]any{"model": "gpt-6.3-astra", "thread": map[string]any{"id": threadID}},
+			})
+		case "thread/fork":
+			var fp struct {
+				ThreadID  string `json:"threadId"`
+				Ephemeral bool   `json:"ephemeral"`
+			}
+			_ = json.Unmarshal(req.Params, &fp)
+			stateMu.Lock()
+			procState.ForkedFromThreadID = strings.TrimSpace(fp.ThreadID)
+			procState.ForkEphemeral = fp.Ephemeral
+			stateMu.Unlock()
+			writeProcState()
+			writeOut(map[string]any{
+				"id":     req.ID,
+				"result": map[string]any{"model": "gpt-6.2-sol", "thread": map[string]any{"id": threadID}},
 			})
 		case "thread/resume":
 			var p struct {
@@ -512,14 +609,47 @@ func runFakeSupervisorAppServer(args []string) {
 				os.Exit(130)
 			}
 			if mode == "live-mailbox" {
-				if controlDir != "" && turnSeq == 1 && procState.ResumedThreadID == "" {
+				if os.Getenv("WF_TEST_FAKE_CODEX_SPAWN_CODE_MODE") == "1" && codeModeCmd == nil {
+					if selfExe, eerr := os.Executable(); eerr == nil {
+						hostExe := filepath.Join(filepath.Dir(selfExe), "codex-code-mode-host")
+						hc := exec.Command(hostExe, "--listen", "grpc+stdio://")
+						hc.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+						inPipe, ierr := hc.StdinPipe()
+						outPipe, oerr := hc.StdoutPipe()
+						if ierr == nil && oerr == nil && hc.Start() == nil {
+							codeModeCmd = hc
+							codeModeIn = inPipe
+							codeModeOut = bufio.NewReader(outPipe)
+							go func() { _ = hc.Wait() }()
+							stateMu.Lock()
+							procState.CodeModePid = hc.Process.Pid
+							stateMu.Unlock()
+							writeProcState()
+						}
+					}
+				}
+				if controlDir != "" && turnSeq == 1 && procState.ResumedThreadID == "" && os.Getenv("WF_TEST_FAKE_CODEX_HELPER_ONLY") != "1" {
 					grandFile := filepath.Join(controlDir, pidTag+".grandpid")
 					_ = os.Remove(grandFile)
-					c := exec.Command("sh", "-c", `sleep 120 & echo $! > "$1"; wait`, "sh", grandFile)
-					if c.Start() == nil {
-						activeCmd = c
+					spawnedCmdPid := 0
+					cmdParent := os.Getpid()
+					if os.Getenv("WF_TEST_FAKE_CODEX_CMD_PARENT") == "helper" && codeModeIn != nil && codeModeOut != nil {
+						if _, werr := fmt.Fprintf(codeModeIn, "SPAWN_CMD %s\n", grandFile); werr == nil {
+							if line, rerr := codeModeOut.ReadString('\n'); rerr == nil {
+								spawnedCmdPid, _ = strconv.Atoi(strings.TrimSpace(line))
+								cmdParent = procState.CodeModePid
+							}
+						}
+					} else {
+						c := exec.Command("sh", "-c", `sleep 120 & echo $! > "$1"; wait`, "sh", grandFile)
+						if c.Start() == nil {
+							go func() { _ = c.Wait() }()
+							spawnedCmdPid = c.Process.Pid
+						}
+					}
+					if spawnedCmdPid > 0 {
+						hasActiveCmd = true
 						cmdTerminated = false
-						go func() { _ = c.Wait() }()
 						grandPid := 0
 						for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 							if rawG, rerr := os.ReadFile(grandFile); rerr == nil {
@@ -530,7 +660,8 @@ func runFakeSupervisorAppServer(args []string) {
 							}
 						}
 						stateMu.Lock()
-						procState.CmdPid = c.Process.Pid
+						procState.CmdPid = spawnedCmdPid
+						procState.CmdParentPid = cmdParent
 						procState.CmdGrandchildPid = grandPid
 						stateMu.Unlock()
 						writeProcState()
@@ -620,7 +751,7 @@ func runFakeSupervisorAppServer(args []string) {
 			term := cmdTerminated
 			stateMu.Unlock()
 			var data []any
-			if activeCmd != nil && !term && cPid > 0 {
+			if hasActiveCmd && !term && cPid > 0 {
 				data = []any{
 					map[string]any{
 						"itemId":    "cmd-live-1",
@@ -1233,4 +1364,99 @@ func TestHeadlessSupervisorControlMailboxFIFOExitSweepAndSymlinkGuard(t *testing
 			}
 		}
 	})
+}
+
+func TestProcExeOSGenerationCheckAndLinuxProvenance(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux /proc/<pid>/exe generation-checked provenance test")
+	}
+	selfPid := os.Getpid()
+	selfStart := procStart(selfPid)
+	if selfStart == 0 {
+		t.Fatalf("procStart(%d) = 0, want non-zero Linux start generation", selfPid)
+	}
+	selfExe, ok := procExeOS(selfPid, selfStart)
+	if !ok || !filepath.IsAbs(selfExe) {
+		t.Fatalf("procExeOS(self, %d) = (%q, %v), want absolute path", selfStart, selfExe, ok)
+	}
+	if _, zeroOK := procExeOS(selfPid, 0); zeroOK {
+		t.Fatal("procExeOS must reject zero start generation")
+	}
+	if _, wrongOK := procExeOS(selfPid, selfStart+1); wrongOK {
+		t.Fatal("procExeOS must reject mismatched start generation (PID reuse guard)")
+	}
+	if _, negOK := procExeOS(0, selfStart); negOK {
+		t.Fatal("procExeOS must reject non-positive pid")
+	}
+
+	child := exec.Command("sleep", "30")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	cPid := child.Process.Pid
+	cStart := procStart(cPid)
+	if cStart == 0 {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+		t.Fatalf("procStart(child %d) = 0", cPid)
+	}
+	cExe, cOK := procExeOS(cPid, cStart)
+	if !cOK || !filepath.IsAbs(cExe) {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+		t.Fatalf("procExeOS(child %d, %d) = (%q, %v), want absolute sleep executable", cPid, cStart, cExe, cOK)
+	}
+
+	// Kill without Wait first so child becomes a zombie ('Z'), and verify procExeOS rejects zombies.
+	_ = child.Process.Kill()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		raw, rerr := os.ReadFile("/proc/" + strconv.Itoa(cPid) + "/stat")
+		if rerr != nil {
+			break
+		}
+		if st, perr := form.ParseLinuxProcStat(string(raw)); perr == nil && st.State == 'Z' {
+			break
+		}
+	}
+	if _, zombieOK := procExeOS(cPid, cStart); zombieOK {
+		_ = child.Wait()
+		t.Fatal("procExeOS must reject zombie process")
+	}
+	_ = child.Wait()
+	if _, exitedOK := procExeOS(cPid, cStart); exitedOK {
+		t.Fatal("procExeOS must reject reaped/exited process")
+	}
+
+	// Unlinked running executable (" (deleted)" in /proc/<pid>/exe) must fail closed.
+	sleepSrc, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSleep, err := os.ReadFile(sleepSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpBin := filepath.Join(t.TempDir(), "unlinked-sleep")
+	if err := os.WriteFile(tmpBin, rawSleep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	delChild := exec.Command(tmpBin, "30")
+	if err := delChild.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = delChild.Process.Kill()
+		_ = delChild.Wait()
+	}()
+	delPid := delChild.Process.Pid
+	delStart := procStart(delPid)
+	if _, liveOK := procExeOS(delPid, delStart); !liveOK {
+		t.Fatalf("procExeOS(before unlink) = false, want true")
+	}
+	if err := os.Remove(tmpBin); err != nil {
+		t.Fatal(err)
+	}
+	if _, deletedOK := procExeOS(delPid, delStart); deletedOK {
+		t.Fatal("procExeOS must fail closed when running executable was unlinked on disk")
+	}
 }

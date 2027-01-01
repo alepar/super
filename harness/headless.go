@@ -310,17 +310,18 @@ type SupervisedProc struct {
 // HeadlessDriveIO is the I/O bundle passed by the supervisor to
 // Headless.DriveLaunch when LaunchPlan.Driver is non-nil.
 type HeadlessDriveIO struct {
-	Kind         string
-	Config       json.RawMessage
-	Brief        io.Reader                       // prompt/brief file (.brief)
-	ChildStdin   io.WriteCloser                  // pipe to child's stdin
-	ChildStdout  io.Reader                       // pipe from child's stdout
-	StreamOut    io.Writer                       // normalized JSONL output (.stdout)
-	Log          io.Writer                       // diagnostic log (.stderr)
-	SettledPath  string                          // early-settle marker path (<status>.settled), empty when disabled
-	Messages     <-chan DriveMessageDelivery     // optional live coordinator messages (nil when disabled)
-	ChildPid     int                             // supervised worker OS pid (0 when unsupervised)
-	ObserveProcs func() ([]SupervisedProc, bool) // optional live non-zombie OS process table snapshot
+	Kind           string
+	Config         json.RawMessage
+	Brief          io.Reader                                  // prompt/brief file (.brief)
+	ChildStdin     io.WriteCloser                             // pipe to child's stdin
+	ChildStdout    io.Reader                                  // pipe from child's stdout
+	StreamOut      io.Writer                                  // normalized JSONL output (.stdout)
+	Log            io.Writer                                  // diagnostic log (.stderr)
+	SettledPath    string                                     // early-settle marker path (<status>.settled), empty when disabled
+	Messages       <-chan DriveMessageDelivery                // optional live coordinator messages (nil when disabled)
+	ChildPid       int                                        // supervised worker OS pid (0 when unsupervised)
+	ObserveProcs   func() ([]SupervisedProc, bool)            // optional live non-zombie OS process table snapshot
+	ObserveProcExe func(pid int, start uint64) (string, bool) // optional generation-checked executable path lookup
 	// OnInit, when non-nil, is called synchronously by the driver after
 	// emitting the byte-0 init event to StreamOut and before starting the
 	// model turn, passing the observed HeadlessInit reading directly.

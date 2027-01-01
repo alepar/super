@@ -7,6 +7,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/alepar/super/form"
 	"github.com/alepar/super/harness"
 	"golang.org/x/sys/unix"
 )
@@ -61,6 +62,13 @@ func listGroupOS(pgid int) (members, ok bool) {
 	return false, true
 }
 
+func darwinStartMicros(kp unix.KinfoProc) uint64 {
+	if kp.Proc.P_starttime.Sec < 0 || kp.Proc.P_starttime.Usec < 0 {
+		return 0
+	}
+	return uint64(kp.Proc.P_starttime.Sec)*1_000_000 + uint64(kp.Proc.P_starttime.Usec)
+}
+
 // listLiveProcsOS snapshots every live non-zombie process from sysctl kern.proc.all.
 func listLiveProcsOS() ([]harness.SupervisedProc, bool) {
 	kps, err := unix.SysctlKinfoProcSlice("kern.proc.all")
@@ -76,8 +84,46 @@ func listLiveProcsOS() ([]harness.SupervisedProc, bool) {
 			Pid:   int(kp.Proc.P_pid),
 			Ppid:  int(kp.Eproc.Ppid),
 			Pgrp:  int(kp.Eproc.Pgid),
-			Start: uint64(max(int64(0), int64(kp.Proc.P_starttime.Sec)))*1_000_000 + uint64(max(int64(0), int64(kp.Proc.P_starttime.Usec))),
+			Start: darwinStartMicros(kp),
 		})
 	}
 	return procs, true
+}
+
+// procExeOS resolves the executable path of live non-zombie process (pid, start)
+// via sysctl kern.procargs2, querying only same-UID processes, discarding argv
+// and environment bytes after exec_path, and verifying the process start
+// generation before and after lookup so PID reuse cannot attach another
+// process's executable identity.
+func procExeOS(pid int, start uint64) (string, bool) {
+	if pid <= 0 || start == 0 {
+		return "", false
+	}
+	kpBefore, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || kpBefore == nil || kpBefore.Proc.P_stat == darwinSZOMB || int(kpBefore.Proc.P_pid) != pid {
+		return "", false
+	}
+	if darwinStartMicros(*kpBefore) != start {
+		return "", false
+	}
+	if uid := os.Getuid(); uid >= 0 && int(kpBefore.Eproc.Ucred.Uid) != uid && int(kpBefore.Eproc.Pcred.P_ruid) != uid {
+		return "", false
+	}
+	raw, err := unix.SysctlRaw("kern.procargs2", pid)
+	defer clear(raw)
+	if err != nil || len(raw) == 0 {
+		return "", false
+	}
+	exe, err := form.ParseDarwinProcArgs2ExecPath(raw)
+	if err != nil {
+		return "", false
+	}
+	kpAfter, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || kpAfter == nil || kpAfter.Proc.P_stat == darwinSZOMB || int(kpAfter.Proc.P_pid) != pid {
+		return "", false
+	}
+	if darwinStartMicros(*kpAfter) != start {
+		return "", false
+	}
+	return exe, true
 }

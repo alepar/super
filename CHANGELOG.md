@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- Live Codex `message --interrupt` recognizes Codex's persistent `codex-code-mode-host` companion process (started lazily during Turn 1) by OS parent, process start generation, and executable provenance in the worker's binary directory, draining real interrupted commands (including commands descended from the helper) without falsely blocking follow-up turns, subsequent gentle `message` steers, or ephemeral forked `--single-shot` live sessions.
+- Supervised executable provenance uses `/proc/<pid>/exe` on Linux and `sysctl kern.procargs2` (`exec_path` only, without inspecting or logging `argv` or environment) on macOS, failing closed onto the supervised `interrupt` fallback when OS policy or unsupported platforms cannot establish process identity.
+
+### Upgrading
+
+- Workers launched by v0.53.1 or earlier keep their original supervisor. Relaunch the worker, or stop and resume it through supervised `interrupt`, to pick up persistent code-mode helper provenance observation.
+
 ## v0.53.1
 
 The Go module is `github.com/alepar/super` at tag `v0.53.1`. GitHub plugin installs use `plugin-v0.53.1`.

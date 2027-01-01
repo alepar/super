@@ -131,3 +131,39 @@ func listLiveProcsOS() ([]harness.SupervisedProc, bool) {
 	}
 	return procs, true
 }
+
+// procExeOS reads the filesystem executable path of live non-zombie process
+// (pid, start) from /proc/<pid>/exe, requiring a valid non-zero start
+// generation verified in /proc/<pid>/stat both before and after readlink so a
+// recycled PID cannot attach another process's executable identity.
+func procExeOS(pid int, start uint64) (string, bool) {
+	if pid <= 0 || start == 0 {
+		return "", false
+	}
+	pidStr := strconv.Itoa(pid)
+	rawBefore, err := os.ReadFile("/proc/" + pidStr + "/stat")
+	if err != nil {
+		return "", false
+	}
+	stBefore, err := form.ParseLinuxProcStat(string(rawBefore))
+	if err != nil || stBefore.State == 'Z' || stBefore.Pid != pid || stBefore.StartTime != start {
+		return "", false
+	}
+	link, err := os.Readlink("/proc/" + pidStr + "/exe")
+	if err != nil {
+		return "", false
+	}
+	exe, err := form.ParseLinuxProcExe(link)
+	if err != nil || exe.Deleted {
+		return "", false
+	}
+	rawAfter, err := os.ReadFile("/proc/" + pidStr + "/stat")
+	if err != nil {
+		return "", false
+	}
+	stAfter, err := form.ParseLinuxProcStat(string(rawAfter))
+	if err != nil || stAfter.State == 'Z' || stAfter.Pid != pid || stAfter.StartTime != start {
+		return "", false
+	}
+	return exe.Path, true
+}

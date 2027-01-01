@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1045,15 +1046,19 @@ func TestCustomHeadlessProcessRejectsExplicitDriverTransportsAndFallsBackUnderAu
 }
 
 type fakeSupervisedCodexState struct {
-	Handle           string   `json:"handle"`
-	ThreadID         string   `json:"threadId"`
-	AppPid           int      `json:"appPid"`
-	MCPPid           int      `json:"mcpPid"`
-	CmdPid           int      `json:"cmdPid"`
-	CmdGrandchildPid int      `json:"cmdGrandchildPid"`
-	TurnStarts       int      `json:"turnStarts"`
-	TurnTexts        []string `json:"turnTexts"`
-	ResumedThreadID  string   `json:"resumedThreadId"`
+	Handle             string   `json:"handle"`
+	ThreadID           string   `json:"threadId"`
+	AppPid             int      `json:"appPid"`
+	MCPPid             int      `json:"mcpPid"`
+	CodeModePid        int      `json:"codeModePid"`
+	CmdPid             int      `json:"cmdPid"`
+	CmdParentPid       int      `json:"cmdParentPid"`
+	CmdGrandchildPid   int      `json:"cmdGrandchildPid"`
+	TurnStarts         int      `json:"turnStarts"`
+	TurnTexts          []string `json:"turnTexts"`
+	ResumedThreadID    string   `json:"resumedThreadId"`
+	ForkedFromThreadID string   `json:"forkedFromThreadId"`
+	ForkEphemeral      bool     `json:"forkEphemeral"`
 }
 
 func linuxProcAliveNonZombie(pid int) bool {
@@ -1437,6 +1442,288 @@ esac
 		}
 		if mres2.Delivery != "steered" {
 			t.Fatalf("subsequent MessageResult = %+v, want Delivery=steered", mres2)
+		}
+	})
+
+	t.Run("ephemeral_fork_single_shot_with_late_code_mode_host_and_helper_descendant_command_preserves_live_session_and_sibling", func(t *testing.T) {
+		hn.ResetCodexAppServerProbeCache()
+		hn.ResetCodexMCPListCache()
+		t.Cleanup(func() {
+			hn.ResetCodexAppServerProbeCache()
+			hn.ResetCodexMCPListCache()
+		})
+
+		linkOrCopyExe := func(src, dst string) {
+			if os.Link(src, dst) == nil {
+				return
+			}
+			inF, err := os.Open(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inF.Close()
+			outF, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.Copy(outF, inF); err != nil {
+				_ = outF.Close()
+				t.Fatal(err)
+			}
+			if err := outF.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Place hardlinked real ELF binaries codex and codex-code-mode-host in the same
+		// versioned package bin directory on the test binary's filesystem, and expose
+		// codex on PATH via a symlink (mirroring standalone Codex 0.180.0 layout).
+		standinRoot, err := os.MkdirTemp(filepath.Dir(bin), "wf-codex-standin-")
+		if err != nil {
+			standinRoot = t.TempDir()
+		} else {
+			t.Cleanup(func() { _ = os.RemoveAll(standinRoot) })
+		}
+		pkgBin := filepath.Join(standinRoot, "packages", "standalone", "0.180.0", "bin")
+		localBin := filepath.Join(standinRoot, "local", "bin")
+		for _, d := range []string{pkgBin, localBin} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		linkOrCopyExe(bin, filepath.Join(pkgBin, "codex"))
+		linkOrCopyExe(bin, filepath.Join(pkgBin, "codex-code-mode-host"))
+		if err := os.Symlink(filepath.Join(pkgBin, "codex"), filepath.Join(localBin, "codex")); err != nil {
+			t.Fatal(err)
+		}
+
+		controlDir := filepath.Join(t.TempDir(), "ctl-code-mode")
+		if err := os.MkdirAll(controlDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("PATH", localBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("CODEX_HOME", t.TempDir())
+		t.Setenv("WF_TEST_FAKE_CODEX_STANDIN", "1")
+		t.Setenv("WF_TEST_FAKE_CODEX_CONTROL_DIR", controlDir)
+		t.Setenv("WF_TEST_FAKE_CODEX_DRAIN_MODE", "supported")
+		t.Setenv("WF_TEST_FAKE_CODEX_SPAWN_CODE_MODE", "1")
+		t.Setenv("WF_TEST_FAKE_CODEX_CMD_PARENT", "helper")
+
+		// Build a workflow with a parent Codex scout followed by a 2-sibling SpawnGraph
+		// that forks from the scout (producing ephemeral leaf forks under --single-shot).
+		type (
+			dScout struct{}
+			dFan   struct{}
+			dChild struct{}
+			dEnd   struct{}
+			dStop  struct{}
+			dItem  struct{ ID string }
+			dOut   struct{ OK bool }
+		)
+		ch := wf.New("cm-fork-child")
+		cw := wf.NewAgent[dChild, dOut](ch)
+		cdone := wf.NewTerminal[dEnd](ch, wf.Success)
+		cstop := wf.NewTerminal[dStop](ch, wf.Stopped)
+		ch.OnFailure(wf.Blocked, cstop)
+		ch.OnFailure(wf.Unavailable, cstop)
+		cw.Spec(wf.PromptText("Execute forked single-shot sibling work."), wf.Retry[dChild](wf.Const(1), cw.To(cstop, "x")))
+		cw.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("codex")))
+		cw.Then(cw.To(cdone, "ok"))
+		wf.Yield(cdone, func(c wf.Ctx) dOut { return wf.OutputOf(c, cw) })
+		wf.Yield(cstop, func(wf.Ctx) dOut { return dOut{} })
+
+		d := wf.New("codex-live-code-mode-fork")
+		scout := wf.NewAgent[dScout, dOut](d)
+		end := wf.NewTerminal[dEnd](d, wf.Success)
+		stop := wf.NewTerminal[dStop](d, wf.Stopped)
+		d.OnFailure(wf.Blocked, stop)
+		d.OnFailure(wf.Unavailable, stop)
+		scout.Spec(wf.PromptText("Seed parent session."), wf.Retry[dScout](wf.Const(1), scout.To(stop, "x")))
+		scout.Dispatch(wf.ModelTier(wf.TierLight), wf.OnFamily(wf.FamilyNamed("codex")))
+		g := wf.NewSpawnGraph[dFan](d, func(wf.Ctx) (wf.GraphSpec, error) {
+			return wf.GraphSpec{
+				Nodes: []wf.NodeSpec{
+					{ID: "u1", Template: "task", Input: dItem{ID: "u1"}},
+					{ID: "u2", Template: "task", Input: dItem{ID: "u2"}},
+				},
+			}, nil
+		})
+		g.Template("task", wf.Typed[dItem, dOut](ch).Def())
+		g.Bounds(wf.GraphBounds{MaxNodes: 4, MaxDepth: 2})
+		g.Dispatch(wf.ForkFrom(scout))
+		scout.Then(scout.To(g, "fan"))
+		g.Join(wf.AllSettled(), g.To(end, "ok"), g.To(stop, "partial"))
+
+		rec := newCmdRecorder(t)
+		state := t.TempDir()
+		opts := rec.opts(wf.EngineOptions{
+			Defs:      []*wf.Def{d},
+			RunID:     wf.RunID("r-code-mode-fork"),
+			StateRoot: state,
+			Harness:   "claude",
+			RunDir:    func(r wf.RunID) string { return filepath.Join(state, "runs", string(r)) },
+			HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+				return wf.HarnessCheckedData{Available: true}
+			},
+		})
+		e := wf.NewEngine(wf.FileJournal(state), wf.NewAdapters(), opts).(*wf.Engine)
+		wf.SkipForkSessionVerify(e)
+
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "claude", Session: "coord-code-mode-fork"}
+
+		var trackedPids []int
+		t.Cleanup(func() {
+			_ = e.Stop(run, "test cleanup")
+			logs, _ := filepath.Glob(filepath.Join(state, "child-logs", string(run), "*.status"))
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				quiet := 0
+				for _, f := range logs {
+					var st struct{ Quiet bool }
+					if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &st) == nil && st.Quiet {
+						quiet++
+					}
+				}
+				if quiet == len(logs) {
+					break
+				}
+			}
+			for _, pid := range trackedPids {
+				if pid > 0 {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+			}
+		})
+
+		// 1. Run parent scout (helper-only quick turn) and settle it so leaf forks inherit its session.
+		t.Setenv("WF_TEST_FAKE_CODEX_HELPER_ONLY", "1")
+		nrScout, err := e.NextWait(run, 1, co, time.Second)
+		if err != nil || len(nrScout.Instructions) != 1 {
+			t.Fatalf("NextWait(scout) = %+v, %v", nrScout, err)
+		}
+		srScout, err := e.SpawnWith(run, nrScout.Instructions[0].Claim, co, os.Environ(), wf.SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatalf("SpawnWith(scout): %v", err)
+		}
+		scoutStatePath := filepath.Join(controlDir, strconv.Itoa(srScout.Pid)+".state.json")
+		var scoutSt fakeSupervisedCodexState
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(15 * time.Millisecond) {
+			if st, ok := readFakeSupervisedCodexState(scoutStatePath); ok && st.TurnStarts >= 1 && st.CodeModePid > 0 {
+				scoutSt = st
+				break
+			}
+		}
+		trackedPids = append(trackedPids, scoutSt.AppPid, scoutSt.MCPPid, scoutSt.CodeModePid)
+		if _, err := e.MessageWith(run, srScout.Unit, wf.MessageOptions{Text: "FINISH_TURN"}, co); err != nil {
+			t.Fatalf("finish scout turn: %v", err)
+		}
+		if _, err := e.Done(run, srScout.Unit, wf.Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatalf("Done(scout): %v", err)
+		}
+
+		// 2. Spawn the two forked ephemeral --single-shot sibling units, each starting
+		// codex-code-mode-host during Turn 1 and spawning a real command subtree UNDER codex-code-mode-host.
+		t.Setenv("WF_TEST_FAKE_CODEX_HELPER_ONLY", "0")
+		nrKids, err := e.NextWait(run, 2, co, time.Second)
+		if err != nil || len(nrKids.Instructions) != 2 {
+			t.Fatalf("NextWait(children) = %+v, %v", nrKids, err)
+		}
+		sr1, err := e.SpawnWith(run, nrKids.Instructions[0].Claim, co, os.Environ(), wf.SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatalf("SpawnWith(u1): %v", err)
+		}
+		sr2, err := e.SpawnWith(run, nrKids.Instructions[1].Claim, co, os.Environ(), wf.SpawnOptions{SingleShot: true})
+		if err != nil {
+			t.Fatalf("SpawnWith(u2): %v", err)
+		}
+
+		waitChildReady := func(pid int) fakeSupervisedCodexState {
+			p := filepath.Join(controlDir, strconv.Itoa(pid)+".state.json")
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(15 * time.Millisecond) {
+				st, ok := readFakeSupervisedCodexState(p)
+				if ok && st.TurnStarts >= 1 && st.AppPid > 0 && st.MCPPid > 0 && st.CodeModePid > 0 && st.CmdPid > 0 && st.CmdGrandchildPid > 0 {
+					return st
+				}
+			}
+			t.Fatalf("timed out waiting for forked child pid %d to start helper + helper-descended command", pid)
+			return fakeSupervisedCodexState{}
+		}
+		u1 := waitChildReady(sr1.Pid)
+		u2 := waitChildReady(sr2.Pid)
+		trackedPids = append(trackedPids,
+			u1.AppPid, u1.MCPPid, u1.CodeModePid, u1.CmdPid, u1.CmdGrandchildPid,
+			u2.AppPid, u2.MCPPid, u2.CodeModePid, u2.CmdPid, u2.CmdGrandchildPid,
+		)
+
+		if !u1.ForkEphemeral || u1.ForkedFromThreadID != scoutSt.ThreadID {
+			t.Fatalf("u1 fork state = %+v, want ForkEphemeral=true ForkedFromThreadID=%s", u1, scoutSt.ThreadID)
+		}
+		if u1.CmdParentPid != u1.CodeModePid {
+			t.Fatalf("u1 CmdParentPid = %d, want helper CodeModePid %d", u1.CmdParentPid, u1.CodeModePid)
+		}
+
+		// Interrupt 1 (active command descended from codex-code-mode-host):
+		// must drain CmdPid and CmdGrandchildPid while preserving AppPid, MCPPid, CodeModePid,
+		// live ephemeral forked ThreadID, and all of sibling u2.
+		mres1, err := e.MessageWith(run, sr1.Unit, wf.MessageOptions{
+			Text:      "Turn 2 on preserved forked single-shot thread",
+			Interrupt: true,
+		}, co)
+		if err != nil {
+			t.Fatalf("Turn 1 MessageWith(--interrupt): %v", err)
+		}
+		if mres1.Delivery != "interrupted_and_sent" {
+			t.Fatalf("mres1 = %+v, want Delivery=interrupted_and_sent", mres1)
+		}
+		if linuxProcAliveNonZombie(u1.CmdPid) || linuxProcAliveNonZombie(u1.CmdGrandchildPid) {
+			t.Fatalf("u1 helper-descended command tree survived --interrupt: cmd=%v grand=%v",
+				linuxProcAliveNonZombie(u1.CmdPid), linuxProcAliveNonZombie(u1.CmdGrandchildPid))
+		}
+		for _, pid := range []int{u1.AppPid, u1.MCPPid, u1.CodeModePid} {
+			if !linuxProcAliveNonZombie(pid) {
+				t.Fatalf("u1 live worker/service process %d died during --interrupt", pid)
+			}
+		}
+		for _, pid := range []int{u2.AppPid, u2.MCPPid, u2.CodeModePid, u2.CmdPid, u2.CmdGrandchildPid} {
+			if !linuxProcAliveNonZombie(pid) {
+				t.Fatalf("sibling u2 process %d was disturbed by u1 --interrupt", pid)
+			}
+		}
+
+		// Interrupt 2 (helper-only Turn 2, no active command, codex-code-mode-host still running):
+		mres2, err := e.MessageWith(run, sr1.Unit, wf.MessageOptions{
+			Text:      "Turn 3 after helper-only interrupt",
+			Interrupt: true,
+		}, co)
+		if err != nil {
+			t.Fatalf("Turn 2 helper-only MessageWith(--interrupt): %v", err)
+		}
+		if mres2.Delivery != "interrupted_and_sent" {
+			t.Fatalf("mres2 = %+v, want Delivery=interrupted_and_sent", mres2)
+		}
+		if !linuxProcAliveNonZombie(u1.CodeModePid) {
+			t.Fatalf("u1 codex-code-mode-host (%d) died during helper-only --interrupt", u1.CodeModePid)
+		}
+
+		// Gentle steer on Turn 3 while codex-code-mode-host remains alive:
+		mres3, err := e.MessageWith(run, sr1.Unit, wf.MessageOptions{
+			Text:      "FINISH_TURN",
+			Interrupt: false,
+		}, co)
+		if err != nil {
+			t.Fatalf("Turn 3 gentle MessageWith(steer): %v", err)
+		}
+		if mres3.Delivery != "steered" {
+			t.Fatalf("mres3 = %+v, want Delivery=steered", mres3)
+		}
+
+		u1Final, ok := readFakeSupervisedCodexState(filepath.Join(controlDir, strconv.Itoa(sr1.Pid)+".state.json"))
+		if !ok || u1Final.ThreadID != u1.ThreadID || u1Final.TurnStarts != 3 {
+			t.Fatalf("u1 final state = %+v, want preserved ThreadID=%s and TurnStarts=3", u1Final, u1.ThreadID)
 		}
 	})
 }

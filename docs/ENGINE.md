@@ -490,10 +490,11 @@ or opening a recovery offer:
   acknowledgements, or ambiguous post-dispatch RPC outcomes return
   `wf.ErrMessageOutcomeUnknown` (exit 6) without suggesting `--resume-text`
   replay because the follow-up turn may already be running. A worker launched
-  under `v0.53.0` or earlier keeps running its original `__headless-supervisor`
-  process, so upgrading the coordinator binary alone does not apply the new
-  Codex command-drain guarantee to already-running workers until they are
-  relaunched or stopped and resumed via `interrupt`.
+  under `v0.53.1` or earlier keeps running its original `__headless-supervisor`
+  process, so upgrading the coordinator binary alone does not apply updated
+  Codex supervisor process-tree or companion-helper observation to
+  already-running workers until they are relaunched or stopped and resumed via
+  `interrupt`.
 - **Transport environment selectors across built-in headless harnesses:**
   - **Codex (`SUPER_WF_CODEX_TRANSPORT=auto|app-server|exec`):** Defaults to
     `codex app-server --stdio` when supported and no `--headless-profile` is
@@ -503,10 +504,26 @@ or opening a recovery offer:
     — or `thread/backgroundTerminals/clean` when selective listing is
     unavailable and no earlier background terminals exist — plus supervised OS
     command-process drain verification before `turn/start` for `--interrupt`,
-    preserving long-lived stdio MCP server children, prior background
-    terminals, and sibling workers, and failing closed with `wf.ErrRejected`
-    and an actionable `interrupt` command when in-place command termination
-    cannot be confirmed; emitting `turn.completed` once on final exit).
+    preserving long-lived stdio MCP server children, Codex's persistent
+    `codex-code-mode-host` companion child, prior background terminals,
+    ephemeral forked `--single-shot` live thread context, and sibling workers,
+    and failing closed with `wf.ErrRejected` and an actionable `interrupt`
+    command when in-place command termination cannot be confirmed; emitting
+    `turn.completed` once on final exit). Persistent `codex-code-mode-host`
+    exemption applies to the single direct-child helper node only — verified by
+    OS parent, non-zero process start generation before and after executable
+    lookup, and symlink-resolved executable provenance in the worker's binary
+    directory, never by mutable `comm` alone — while keeping real commands
+    descended from the helper and explicit `backgroundTerminals/list` targets on
+    the drain path without inspecting or logging raw `argv` or environment.
+    Platform coverage and limits: Linux uses `/proc/<pid>/stat` and
+    generation-checked `/proc/<pid>/exe` (subject to `/proc` mount/namespace
+    visibility); macOS uses `sysctl kern.proc.all` and generation-checked
+    same-UID `sysctl kern.procargs2` (`exec_path` header only, resolved against
+    present on-disk symlinks; if Seatbelt, Hardened Runtime, or an unlinked
+    path blocks provenance, the driver fails closed rather than trusting
+    16-byte `p_comm`); other OSes have no supervised process-tree observer and
+    fail closed onto supervised `interrupt`.
   - **Claude (`SUPER_WF_CLAUDE_TRANSPORT=auto|stream-json|pipe`):** Probes
     `claude --help` for `--input-format` and `--replay-user-messages` under
     `auto` (keeping 1-turn `LaunchBridgeSeed` launches on one-shot stdin),

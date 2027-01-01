@@ -1,6 +1,8 @@
 package form
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strconv"
@@ -10,6 +12,16 @@ import (
 // ErrNotLinuxProcStat refuses a string that is not a valid single-line Linux
 // /proc/<pid>/stat record.
 var ErrNotLinuxProcStat = errors.New("want single-line Linux /proc/<pid>/stat record")
+
+// ErrNotLinuxProcExe refuses a string that is not a valid single-line absolute
+// Linux /proc/<pid>/exe symlink target.
+var ErrNotLinuxProcExe = errors.New("want single-line absolute Linux /proc/<pid>/exe target")
+
+// ErrNotDarwinProcArgs2 refuses a byte slice that does not start with a valid
+// Darwin sysctl kern.procargs2 argc header and NUL-terminated absolute exec_path.
+var ErrNotDarwinProcArgs2 = errors.New("want Darwin kern.procargs2 record with absolute exec_path")
+
+const linuxProcExeDeletedSuffix = " (deleted)"
 
 // LinuxProcStat holds the parsed process ancestry and lifecycle fields from one
 // Linux /proc/<pid>/stat record.
@@ -156,6 +168,117 @@ func ParseLinuxProcStat(raw string) (LinuxProcStat, error) {
 	}, nil
 }
 
+// LinuxProcExe holds the parsed filesystem executable path and deletion state
+// from one Linux /proc/<pid>/exe readlink target.
+type LinuxProcExe struct {
+	Path    string
+	Deleted bool
+}
+
+// LinuxProcExeRecord is the registered form grammar for a Linux
+// /proc/<pid>/exe readlink target.
+type LinuxProcExeRecord struct{}
+
+func (LinuxProcExeRecord) Name() string { return "linux-proc-exe" }
+func (LinuxProcExeRecord) Samples() []string {
+	return []string{
+		FormatLinuxProcExe(LinuxProcExe{Path: "/usr/local/bin/codex"}),
+		FormatLinuxProcExe(LinuxProcExe{Path: "/opt/codex/bin/codex-code-mode-host", Deleted: true}),
+	}
+}
+func (LinuxProcExeRecord) Check(s string) error {
+	_, err := ParseLinuxProcExe(s)
+	return err
+}
+
+// FormatLinuxProcExe formats st as a Linux /proc/<pid>/exe readlink target.
+func FormatLinuxProcExe(st LinuxProcExe) string {
+	if st.Deleted {
+		return st.Path + linuxProcExeDeletedSuffix
+	}
+	return st.Path
+}
+
+func validateKernelExecPath(path string) error {
+	if len(path) <= 1 || path[0] != '/' || path[len(path)-1] == '/' {
+		return errors.New("want absolute non-directory path")
+	}
+	if strings.HasPrefix(path, "/memfd:") {
+		return errors.New("anonymous memfd target is not a filesystem executable")
+	}
+	rest := path[1:]
+	for {
+		seg, after, hasSlash := strings.Cut(rest, "/")
+		if seg == "" || seg == "." || seg == ".." {
+			return errors.New("non-canonical empty or dot segment in executable path")
+		}
+		if !hasSlash {
+			break
+		}
+		rest = after
+	}
+	return nil
+}
+
+// ParseLinuxProcExe parses one Linux /proc/<pid>/exe readlink target, stripping
+// the kernel's " (deleted)" suffix when the on-disk inode was unlinked while
+// rejecting non-filesystem targets (such as /memfd:, memfd:, pipe:, or socket:),
+// non-canonical dot/empty segments, root or directory paths, and control/newline/NUL bytes.
+func ParseLinuxProcExe(raw string) (LinuxProcExe, error) {
+	if raw == "" {
+		return LinuxProcExe{}, fmt.Errorf("%w: empty input", ErrNotLinuxProcExe)
+	}
+	if strings.IndexAny(raw, "\r\n\x00") >= 0 {
+		return LinuxProcExe{}, fmt.Errorf("%w: multi-line or NUL byte", ErrNotLinuxProcExe)
+	}
+	path, deleted := strings.CutSuffix(raw, linuxProcExeDeletedSuffix)
+	if err := validateKernelExecPath(path); err != nil {
+		return LinuxProcExe{}, fmt.Errorf("%w: %v", ErrNotLinuxProcExe, err)
+	}
+	return LinuxProcExe{
+		Path:    path,
+		Deleted: deleted,
+	}, nil
+}
+
+// FormatDarwinProcArgs2ExecPath formats a minimal Darwin sysctl kern.procargs2
+// buffer containing a 4-byte little-endian argc header (0) and NUL-terminated
+// execPath.
+func FormatDarwinProcArgs2ExecPath(execPath string) []byte {
+	buf := make([]byte, 4+len(execPath)+1)
+	binary.LittleEndian.PutUint32(buf[:4], 0)
+	copy(buf[4:], execPath)
+	return buf
+}
+
+// ParseDarwinProcArgs2ExecPath extracts only the first NUL-terminated absolute
+// executable path following the 4-byte little-endian argc header of a Darwin
+// sysctl kern.procargs2 buffer, discarding any trailing argv or environment
+// bytes without inspecting or copying them.
+func ParseDarwinProcArgs2ExecPath(raw []byte) (string, error) {
+	if len(raw) < 6 {
+		return "", fmt.Errorf("%w: truncated buffer (%d bytes)", ErrNotDarwinProcArgs2, len(raw))
+	}
+	argc := int32(binary.LittleEndian.Uint32(raw[:4]))
+	if argc < 0 {
+		return "", fmt.Errorf("%w: negative argc %d", ErrNotDarwinProcArgs2, argc)
+	}
+	end := bytes.IndexByte(raw[4:], 0)
+	if end < 0 {
+		return "", fmt.Errorf("%w: missing NUL terminator after exec_path", ErrNotDarwinProcArgs2)
+	}
+	execBytes := raw[4 : 4+end]
+	if bytes.IndexAny(execBytes, "\r\n") >= 0 {
+		return "", fmt.Errorf("%w: newline in exec_path", ErrNotDarwinProcArgs2)
+	}
+	execPath := string(execBytes)
+	if err := validateKernelExecPath(execPath); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrNotDarwinProcArgs2, err)
+	}
+	return execPath, nil
+}
+
 func init() {
 	Register[LinuxProcStatRecord]()
+	Register[LinuxProcExeRecord]()
 }

@@ -1034,8 +1034,15 @@ command termination — refuse with exit 4 without starting the follow-up turn
 and print the runnable `interrupt` / `interrupt --resume-text` fallback
 command, whereas caller timeouts, stale acknowledgements, or ambiguous
 post-dispatch outcomes exit 6 without suggesting `--resume-text` replay so you
-can inspect `tail`/`status` first; note that a worker already spawned under
-`v0.53.0` or earlier keeps running its old supervisor until relaunched or
+can inspect `tail`/`status` first; on Codex `app-server`, supervised command
+draining preserves long-lived stdio MCP children, Codex's persistent
+`codex-code-mode-host` companion child — verified narrowly on Linux via
+`/proc/<pid>/{stat,exe}` and on macOS via `kern.proc.all` + `kern.procargs2`
+`exec_path` provenance without excluding commands descended from the helper,
+failing closed onto exit 4 `interrupt` if OS restrictions or non-Linux/macOS
+platforms prevent provenance/drain verification — and ephemeral forked
+`--single-shot` live context; note that a worker already spawned under
+`v0.53.1` or earlier keeps running its old supervisor until relaunched or
 stopped/resumed via `interrupt`). To stop one live headless child cleanly (for
 example when its tool command is wedged or its harness has no live-message
 driver) without pausing the run or disturbing

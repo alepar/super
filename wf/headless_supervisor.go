@@ -942,18 +942,19 @@ func runHeadlessSupervisor(args []string, stderr io.Writer) int {
 			defer closeChildStdin()
 			defer outR.Close()
 			driverDone <- driverHL.DriveLaunch(driverCtx, harness.HeadlessDriveIO{
-				Kind:         drv.Kind,
-				Config:       drv.Config,
-				Brief:        in,
-				ChildStdin:   inW,
-				ChildStdout:  outR,
-				StreamOut:    out,
-				Log:          errf,
-				SettledPath:  headlessSettledPath(status),
-				Messages:     driverMsgCh,
-				ChildPid:     pid,
-				ObserveProcs: listLiveProcs,
-				OnInit:       syncOnInit,
+				Kind:           drv.Kind,
+				Config:         drv.Config,
+				Brief:          in,
+				ChildStdin:     inW,
+				ChildStdout:    outR,
+				StreamOut:      out,
+				Log:            errf,
+				SettledPath:    headlessSettledPath(status),
+				Messages:       driverMsgCh,
+				ChildPid:       pid,
+				ObserveProcs:   listLiveProcs,
+				ObserveProcExe: procExe,
+				OnInit:         syncOnInit,
 			})
 		}()
 	}

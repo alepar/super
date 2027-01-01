@@ -11,6 +11,10 @@ var listGroup = listGroupOS
 // listLiveProcs snapshots live non-zombie OS processes (listLiveProcsOS; a var: a test seam).
 var listLiveProcs = listLiveProcsOS
 
+// procExe resolves the executable path of live non-zombie process (pid, start)
+// after verifying its process generation before and after lookup (procExeOS; a var: a test seam).
+var procExe = procExeOS
+
 // observeGroup reports whether a process other than its leader belongs to
 // process group pgid, and whether that was observed at all. Absence is
 // sure in two cases only: the kernel says there is no such group (signal 0

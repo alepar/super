@@ -844,6 +844,43 @@ func (s codexProcSet) has(p SupervisedProc) bool {
 	return start == 0 || p.Start == 0 || start == p.Start
 }
 
+type codexExeIdentity struct {
+	canon string
+	ok    bool
+}
+
+type codexProcGen struct {
+	pid   int
+	start uint64
+}
+
+func resolveCodexExeIdentity(raw string) codexExeIdentity {
+	if raw == "" || !filepath.IsAbs(raw) {
+		return codexExeIdentity{}
+	}
+	resolved, err := filepath.EvalSymlinks(raw)
+	if err != nil || !filepath.IsAbs(resolved) {
+		return codexExeIdentity{}
+	}
+	canon := filepath.Clean(resolved)
+	if !filepath.IsAbs(canon) || canon == "/" {
+		return codexExeIdentity{}
+	}
+	return codexExeIdentity{canon: canon, ok: true}
+}
+
+func isCodexCodeModeHostBase(base string) bool {
+	return base == "codex-code-mode-host" || base == "codex-code-mode-host.exe"
+}
+
+func matchesCodexCodeModeHostProvenance(worker, cand codexExeIdentity) bool {
+	if !worker.ok || !cand.ok || cand.canon == worker.canon {
+		return false
+	}
+	return isCodexCodeModeHostBase(filepath.Base(cand.canon)) &&
+		filepath.Dir(cand.canon) == filepath.Dir(worker.canon)
+}
+
 type codexCmdRef struct {
 	ItemID    string
 	ProcessID string
@@ -1045,6 +1082,104 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 	serviceRoots := make(codexProcSet)
 	preTurnProcs := make(codexProcSet)
 	preTurnPgrps := map[int]bool{}
+	var recordedWorkerStart uint64
+	workerGenPoisoned := false
+	var cachedWorkerGen codexProcGen
+	var cachedWorkerExe codexExeIdentity
+	directChildHelperCache := map[codexProcGen]bool{}
+
+	identifyCodeModeHelpers := func(byPid map[int]SupervisedProc, childrenOf map[int][]int, targetOSPids map[int]bool) (helperPids, helperPgrps, preExecPids map[int]bool) {
+		if dio.ChildPid <= 0 || dio.ObserveProcExe == nil || workerGenPoisoned {
+			return nil, nil, nil
+		}
+		worker, ok := byPid[dio.ChildPid]
+		if !ok || worker.Pid != dio.ChildPid || worker.Start == 0 {
+			return nil, nil, nil
+		}
+		if recordedWorkerStart == 0 {
+			recordedWorkerStart = worker.Start
+		} else if worker.Start != recordedWorkerStart {
+			workerGenPoisoned = true
+			return nil, nil, nil
+		}
+
+		for gen := range directChildHelperCache {
+			if cur, alive := byPid[gen.pid]; !alive || cur.Start != gen.start || cur.Ppid != dio.ChildPid {
+				delete(directChildHelperCache, gen)
+			}
+		}
+
+		var candidates []SupervisedProc
+		for _, cpid := range childrenOf[dio.ChildPid] {
+			if cpid <= 0 || cpid == dio.ChildPid || targetOSPids[cpid] {
+				continue
+			}
+			cp, exists := byPid[cpid]
+			if !exists || cp.Ppid != dio.ChildPid || cp.Start == 0 || cp.Start < worker.Start {
+				continue
+			}
+			candidates = append(candidates, cp)
+		}
+		if len(candidates) == 0 {
+			return nil, nil, nil
+		}
+
+		wGen := codexProcGen{pid: worker.Pid, start: worker.Start}
+		if cachedWorkerGen != wGen || !cachedWorkerExe.ok {
+			rawExe, exeOK := dio.ObserveProcExe(worker.Pid, worker.Start)
+			if !exeOK {
+				return nil, nil, nil
+			}
+			id := resolveCodexExeIdentity(rawExe)
+			if !id.ok {
+				return nil, nil, nil
+			}
+			cachedWorkerGen = wGen
+			cachedWorkerExe = id
+		}
+
+		for _, cp := range candidates {
+			cGen := codexProcGen{pid: cp.Pid, start: cp.Start}
+			isHelper, cached := directChildHelperCache[cGen]
+			if !cached {
+				rawExe, exeOK := dio.ObserveProcExe(cp.Pid, cp.Start)
+				if !exeOK {
+					continue
+				}
+				candID := resolveCodexExeIdentity(rawExe)
+				if !candID.ok {
+					continue
+				}
+				// Do not cache a negative verdict or lock the child into pre-turn
+				// subtree exclusion while a freshly forked child still shares the
+				// worker's own executable image before execve completes.
+				if candID.canon == cachedWorkerExe.canon {
+					if preExecPids == nil {
+						preExecPids = make(map[int]bool)
+					}
+					preExecPids[cp.Pid] = true
+					continue
+				}
+				isHelper = matchesCodexCodeModeHostProvenance(cachedWorkerExe, candID)
+				directChildHelperCache[cGen] = isHelper
+			}
+			if !isHelper {
+				continue
+			}
+			if helperPids == nil {
+				helperPids = make(map[int]bool)
+				helperPgrps = make(map[int]bool)
+			}
+			helperPids[cp.Pid] = true
+			delete(serviceRoots, cp.Pid)
+			delete(preTurnProcs, cp.Pid)
+			if cp.Pgrp > 0 && cp.Pgrp != dio.ChildPid {
+				helperPgrps[cp.Pgrp] = true
+				delete(preTurnPgrps, cp.Pgrp)
+			}
+		}
+		return helperPids, helperPgrps, preExecPids
+	}
 	var settleTicker *time.Ticker
 	var settleTickCh <-chan time.Time
 	var settleDeadlineTimer *time.Timer
@@ -1200,13 +1335,14 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			byPid[p.Pid] = p
 			childrenOf[p.Ppid] = append(childrenOf[p.Ppid], p.Pid)
 		}
+		helperPids, helperPgrps, preExecPids := identifyCodeModeHelpers(byPid, childrenOf, nil)
 		inService := make(map[int]bool)
 		markService := func(rootPid int) {
 			q := []int{rootPid}
 			for len(q) > 0 {
 				cur := q[0]
 				q = q[1:]
-				if inService[cur] {
+				if inService[cur] || helperPids[cur] {
 					continue
 				}
 				inService[cur] = true
@@ -1214,19 +1350,19 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			}
 		}
 		for _, p := range procs {
-			if serviceRoots.has(p) {
+			if !helperPids[p.Pid] && serviceRoots.has(p) {
 				markService(p.Pid)
 			}
 		}
 		nextProcs := make(codexProcSet)
 		nextPgrps := make(map[int]bool)
 		for _, p := range procs {
-			if p.Pid <= 0 || p.Pid == dio.ChildPid || inService[p.Pid] {
+			if p.Pid <= 0 || p.Pid == dio.ChildPid || inService[p.Pid] || helperPids[p.Pid] || preExecPids[p.Pid] {
 				continue
 			}
-			if preTurnProcs.has(p) || (p.Pgrp > 0 && preTurnPgrps[p.Pgrp]) {
+			if preTurnProcs.has(p) || (p.Pgrp > 0 && !helperPgrps[p.Pgrp] && preTurnPgrps[p.Pgrp]) {
 				nextProcs.add(p)
-				if p.Pgrp > 0 && p.Pgrp != dio.ChildPid {
+				if p.Pgrp > 0 && p.Pgrp != dio.ChildPid && !helperPgrps[p.Pgrp] {
 					nextPgrps[p.Pgrp] = true
 				}
 			}
@@ -1236,23 +1372,25 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 		for len(q) > 0 {
 			cur := q[0]
 			q = q[1:]
-			if cur == dio.ChildPid || inService[cur] || visited[cur] {
+			if cur == dio.ChildPid || inService[cur] || visited[cur] || preExecPids[cur] {
 				continue
 			}
 			visited[cur] = true
-			if p, exists := byPid[cur]; exists {
-				nextProcs.add(p)
-				if p.Pgrp > 0 && p.Pgrp != dio.ChildPid {
-					nextPgrps[p.Pgrp] = true
+			if !helperPids[cur] {
+				if p, exists := byPid[cur]; exists {
+					nextProcs.add(p)
+					if p.Pgrp > 0 && p.Pgrp != dio.ChildPid && !helperPgrps[p.Pgrp] {
+						nextPgrps[p.Pgrp] = true
+					}
 				}
 			}
 			q = append(q, childrenOf[cur]...)
 		}
 		for _, p := range procs {
-			if p.Pid <= 0 || p.Pid == dio.ChildPid || inService[p.Pid] {
+			if p.Pid <= 0 || p.Pid == dio.ChildPid || inService[p.Pid] || helperPids[p.Pid] || preExecPids[p.Pid] {
 				continue
 			}
-			if p.Pgrp > 0 && nextPgrps[p.Pgrp] {
+			if p.Pgrp > 0 && !helperPgrps[p.Pgrp] && nextPgrps[p.Pgrp] {
 				nextProcs.add(p)
 			}
 		}
@@ -1282,15 +1420,17 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			}
 		}
 
+		helperPids, helperPgrps, _ := identifyCodeModeHelpers(byPid, childrenOf, targetOSPids)
+
 		targetPgrps := make(map[int]bool, len(targetOSPids))
 		for tpid := range targetOSPids {
 			if tpid <= 0 {
 				continue
 			}
-			if tpid != dio.ChildPid {
+			if tpid != dio.ChildPid && !helperPgrps[tpid] {
 				targetPgrps[tpid] = true
 			}
-			if tp, exists := byPid[tpid]; exists && tp.Pgrp > 0 && tp.Pgrp != dio.ChildPid {
+			if tp, exists := byPid[tpid]; exists && tp.Pgrp > 0 && tp.Pgrp != dio.ChildPid && !helperPgrps[tp.Pgrp] {
 				targetPgrps[tp.Pgrp] = true
 			}
 		}
@@ -1300,6 +1440,10 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 
 		excluded := make(map[int]bool, len(procs))
 		excluded[dio.ChildPid] = true
+		for hpid := range helperPids {
+			// Exclude only the persistent helper node itself, never its subtree.
+			excluded[hpid] = true
+		}
 		excludeSubtree := func(rootPid int, honorTargets bool) {
 			q := []int{rootPid}
 			for len(q) > 0 {
@@ -1319,17 +1463,17 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 		}
 
 		for _, p := range procs {
-			if serviceRoots.has(p) {
+			if !helperPids[p.Pid] && serviceRoots.has(p) {
 				excludeSubtree(p.Pid, false)
 			}
 		}
 		for _, p := range procs {
-			if preTurnProcs.has(p) && !isExplicitTarget(p) {
+			if !helperPids[p.Pid] && preTurnProcs.has(p) && !isExplicitTarget(p) {
 				excludeSubtree(p.Pid, true)
 			}
 		}
 		for pgrp := range preTurnPgrps {
-			if pgrp > 0 && pgrp != dio.ChildPid && !targetOSPids[pgrp] && !targetPgrps[pgrp] {
+			if pgrp > 0 && pgrp != dio.ChildPid && !helperPgrps[pgrp] && !targetOSPids[pgrp] && !targetPgrps[pgrp] {
 				for _, m := range byPgrp[pgrp] {
 					if !isExplicitTarget(m) {
 						excludeSubtree(m.Pid, true)
@@ -1341,14 +1485,14 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			if ppid <= 0 || targetOSPids[ppid] {
 				continue
 			}
-			if ppid != dio.ChildPid && !targetPgrps[ppid] {
+			if ppid != dio.ChildPid && !helperPgrps[ppid] && !targetPgrps[ppid] {
 				delete(observedTurnPgrps, ppid)
 			}
 			if p, exists := byPid[ppid]; exists {
 				if !isExplicitTarget(p) {
 					excludeSubtree(p.Pid, true)
 				}
-				if p.Pgrp > 0 && p.Pgrp != dio.ChildPid && !targetOSPids[p.Pgrp] && !targetPgrps[p.Pgrp] {
+				if p.Pgrp > 0 && p.Pgrp != dio.ChildPid && !helperPgrps[p.Pgrp] && !targetOSPids[p.Pgrp] && !targetPgrps[p.Pgrp] {
 					delete(observedTurnPgrps, p.Pgrp)
 					for _, m := range byPgrp[p.Pgrp] {
 						if !isExplicitTarget(m) {
@@ -1356,7 +1500,7 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 						}
 					}
 				}
-			} else if ppid != dio.ChildPid && !targetPgrps[ppid] {
+			} else if ppid != dio.ChildPid && !helperPgrps[ppid] && !targetPgrps[ppid] {
 				for _, m := range byPgrp[ppid] {
 					if !isExplicitTarget(m) {
 						excludeSubtree(m.Pid, true)
@@ -1366,11 +1510,20 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 		}
 
 		descendants := make(map[int]bool)
+		visited := make(map[int]bool)
 		q := slices.Clone(childrenOf[dio.ChildPid])
 		for len(q) > 0 {
 			cur := q[0]
 			q = q[1:]
-			if excluded[cur] || descendants[cur] {
+			if visited[cur] {
+				continue
+			}
+			visited[cur] = true
+			if helperPids[cur] {
+				q = append(q, childrenOf[cur]...)
+				continue
+			}
+			if excluded[cur] {
 				continue
 			}
 			descendants[cur] = true
@@ -2175,7 +2328,9 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 
 	// Snapshot long-lived stdio MCP server trees (including grandchildren or
 	// already-reparented group members) spawned before Turn 1 so command draining
-	// preserves them even if an intermediate launcher wrapper exits.
+	// preserves them even if an intermediate launcher wrapper exits. Any early
+	// persistent code-mode helper is kept on the single-node helper path rather
+	// than serviceRoots so commands descended from it remain observable.
 	if dio.ChildPid > 0 && dio.ObserveProcs != nil {
 		if procs, ok := dio.ObserveProcs(); ok {
 			byPid := make(map[int]SupervisedProc, len(procs))
@@ -2186,7 +2341,10 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 				}
 				byPid[p.Pid] = p
 				childrenOf[p.Ppid] = append(childrenOf[p.Ppid], p.Pid)
-				if p.Pid != dio.ChildPid && p.Pgrp == dio.ChildPid {
+			}
+			helperPids, _, preExecPids := identifyCodeModeHelpers(byPid, childrenOf, nil)
+			for _, p := range procs {
+				if p.Pid > 0 && p.Pid != dio.ChildPid && p.Pgrp == dio.ChildPid && !helperPids[p.Pid] && !preExecPids[p.Pid] {
 					serviceRoots.add(p)
 				}
 			}
@@ -2195,12 +2353,14 @@ func driveCodexAppServer(ctx context.Context, dio HeadlessDriveIO) error {
 			for len(q) > 0 {
 				cur := q[0]
 				q = q[1:]
-				if cur == dio.ChildPid || visited[cur] {
+				if cur == dio.ChildPid || visited[cur] || preExecPids[cur] {
 					continue
 				}
 				visited[cur] = true
-				if p, exists := byPid[cur]; exists {
-					serviceRoots.add(p)
+				if !helperPids[cur] {
+					if p, exists := byPid[cur]; exists {
+						serviceRoots.add(p)
+					}
 				}
 				q = append(q, childrenOf[cur]...)
 			}

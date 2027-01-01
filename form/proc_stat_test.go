@@ -1,6 +1,7 @@
 package form_test
 
 import (
+	"encoding/binary"
 	"errors"
 	"math"
 	"testing"
@@ -143,5 +144,140 @@ func TestLinuxProcStatRoundTripNestedCommZombiesAndRejections(t *testing.T) {
 		} else if !errors.Is(err, form.ErrNotLinuxProcStat) {
 			t.Errorf("ParseLinuxProcStat(%q) err = %v, want ErrNotLinuxProcStat", raw, err)
 		}
+	}
+}
+
+func TestLinuxProcExeRoundTripDeletedAndRejections(t *testing.T) {
+	cases := []struct {
+		name string
+		exe  form.LinuxProcExe
+	}{
+		{
+			name: "regular binary path",
+			exe:  form.LinuxProcExe{Path: "/usr/local/bin/codex"},
+		},
+		{
+			name: "path with spaces",
+			exe:  form.LinuxProcExe{Path: "/opt/OpenAI Codex/bin/codex-code-mode-host"},
+		},
+		{
+			name: "unlinked running binary with deleted suffix",
+			exe:  form.LinuxProcExe{Path: "/opt/codex/packages/standalone/0.180.0/bin/codex-code-mode-host", Deleted: true},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := form.FormatLinuxProcExe(tc.exe)
+			got, err := form.ParseLinuxProcExe(raw)
+			if err != nil {
+				t.Fatalf("ParseLinuxProcExe(%q): %v", raw, err)
+			}
+			if got != tc.exe {
+				t.Fatalf("round-trip mismatch: got %+v, want %+v", got, tc.exe)
+			}
+			rec, err := form.Parse[form.LinuxProcExeRecord](raw)
+			if err != nil || rec.String() != raw {
+				t.Fatalf("form.Parse[LinuxProcExeRecord](%q) = (%q, %v)", raw, rec.String(), err)
+			}
+		})
+	}
+
+	bad := []string{
+		"",
+		"/",
+		" (deleted)",
+		"/ (deleted)",
+		"/opt/codex/bin/",
+		"/opt/codex/bin/ (deleted)",
+		"codex-code-mode-host",
+		"./codex-code-mode-host",
+		"bin/codex-code-mode-host",
+		"memfd:codex-jit (deleted)",
+		"/memfd:codex-jit (deleted)",
+		"/memfd:/../../opt/codex/bin/codex-code-mode-host (deleted)",
+		"/opt/codex//bin/codex-code-mode-host",
+		"/opt/codex/./bin/codex-code-mode-host",
+		"/opt/codex/../bin/codex-code-mode-host",
+		"pipe:[12345]",
+		"socket:[67890]",
+		"/opt/codex/bin/codex\n",
+		"/opt/codex/bin/codex\r",
+		"/opt/codex/bin/codex\x00/bin/sh",
+	}
+	for _, raw := range bad {
+		if got, err := form.ParseLinuxProcExe(raw); err == nil {
+			t.Errorf("ParseLinuxProcExe(%q) unexpectedly succeeded: %+v", raw, got)
+		} else if !errors.Is(err, form.ErrNotLinuxProcExe) {
+			t.Errorf("ParseLinuxProcExe(%q) err = %v, want ErrNotLinuxProcExe", raw, err)
+		}
+	}
+}
+
+func TestDarwinProcArgs2ExecPathExtractsOnlyExecPathAndRejectsMalformed(t *testing.T) {
+	const wantPath = "/Users/alice/.codex/packages/standalone/0.180.0/bin/codex-code-mode-host"
+	minimal := form.FormatDarwinProcArgs2ExecPath(wantPath)
+	gotMin, err := form.ParseDarwinProcArgs2ExecPath(minimal)
+	if err != nil || gotMin != wantPath {
+		t.Fatalf("ParseDarwinProcArgs2ExecPath(Format) = (%q, %v), want %q", gotMin, err, wantPath)
+	}
+
+	// Build a full XNU kern.procargs2 layout: int32 argc + exec_path + NUL padding + argv + envp.
+	const sentinelEnv = "FAKE_ENV_MARKER_DO_NOT_PARSE=synthetic_value"
+	var full []byte
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], 3)
+	full = append(full, hdr[:]...)
+	full = append(full, wantPath...)
+	full = append(full, 0, 0, 0, 0) // NUL terminator + alignment padding
+	full = append(full, "codex-code-mode-host\x00--listen\x00grpc+stdio://\x00"...)
+	full = append(full, sentinelEnv+"\x00HOME=/Users/alice\x00"...)
+
+	gotFull, err := form.ParseDarwinProcArgs2ExecPath(full)
+	if err != nil || gotFull != wantPath {
+		t.Fatalf("ParseDarwinProcArgs2ExecPath(full) = (%q, %v), want %q", gotFull, err, wantPath)
+	}
+
+	negArgc := make([]byte, 4+len(wantPath)+1)
+	negArgc[0], negArgc[1], negArgc[2], negArgc[3] = 0xff, 0xff, 0xff, 0xff
+	copy(negArgc[4:], wantPath)
+
+	noNul := make([]byte, 4+len(wantPath))
+	binary.LittleEndian.PutUint32(noNul[:4], 1)
+	copy(noNul[4:], wantPath)
+
+	withNewlineAndEnv := append(form.FormatDarwinProcArgs2ExecPath("/opt/codex/\n/codex"), sentinelEnv+"\x00"...)
+
+	bad := []struct {
+		name string
+		raw  []byte
+	}{
+		{"empty", nil},
+		{"too_short_5_bytes", []byte{0, 0, 0, 0, '/'}},
+		{"negative_argc", negArgc},
+		{"missing_nul", noNul},
+		{"relative_path", form.FormatDarwinProcArgs2ExecPath("codex-code-mode-host")},
+		{"root_only", form.FormatDarwinProcArgs2ExecPath("/")},
+		{"trailing_slash_dir", form.FormatDarwinProcArgs2ExecPath("/opt/codex/bin/")},
+		{"memfd_prefix", form.FormatDarwinProcArgs2ExecPath("/memfd:jit")},
+		{"double_slash", form.FormatDarwinProcArgs2ExecPath("/opt//codex/bin/codex")},
+		{"dot_segment", form.FormatDarwinProcArgs2ExecPath("/opt/./codex/bin/codex")},
+		{"dotdot_segment", form.FormatDarwinProcArgs2ExecPath("/opt/codex/../bin/codex")},
+		{"newline_in_path", withNewlineAndEnv},
+		{"cr_in_path", form.FormatDarwinProcArgs2ExecPath("/opt/codex/\r/codex")},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := form.ParseDarwinProcArgs2ExecPath(tc.raw)
+			if err == nil {
+				t.Fatalf("ParseDarwinProcArgs2ExecPath(%s) unexpectedly succeeded: %q", tc.name, got)
+			}
+			if !errors.Is(err, form.ErrNotDarwinProcArgs2) {
+				t.Fatalf("ParseDarwinProcArgs2ExecPath(%s) err = %v, want ErrNotDarwinProcArgs2", tc.name, err)
+			}
+			if got != "" {
+				t.Fatalf("expected empty path on error, got %q", got)
+			}
+		})
 	}
 }

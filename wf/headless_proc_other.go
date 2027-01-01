@@ -27,3 +27,6 @@ func listGroupOS(int) (members, ok bool) { return false, false }
 
 // listLiveProcsOS observes nothing on this OS.
 func listLiveProcsOS() ([]harness.SupervisedProc, bool) { return nil, false }
+
+// procExeOS observes nothing on this OS.
+func procExeOS(int, uint64) (string, bool) { return "", false }
