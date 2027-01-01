@@ -354,18 +354,35 @@ func TestIdleHandOutIsOfferedAgain(t *testing.T) {
 // an earlier revision (e2e-flash code run): a unit the coordinator was offered and never
 // started sits handed while later nexts keep returning other offers, so no
 // wait ever ends empty (J4). Once a child of a unit handed to the same
-// session by a later next fetched its prompt, the coordinator has moved past
-// the earlier offer: that unit is offered again with a fresh token and stops
-// counting as one of its children starting. A sibling from the same next
-// fetching is no such evidence (a serial spawner may still be starting it),
-// and no clock is involved.
-//
-// Calls are ordered by the journal, not the clock: the same holds when the
-// engine's clock stands still or runs backward between the calls.
+// session by a later next fetched its prompt and the earlier offer's
+// persisted hand-out window (capped by UnstartedGrace) has closed, that unit
+// is offered again with a fresh token and stops counting as one of its
+// children starting. While the hand-out window is still open, a later call's
+// fetch does not re-offer a still-booting earlier child. A sibling from the
+// same next fetching is no such evidence either.
 func TestUnstartedHandOutComesBackOnceALaterOffersChildFetched(t *testing.T) {
-	for _, step := range []time.Duration{4 * time.Minute, 0, -5 * time.Minute} {
+	for _, step := range []time.Duration{4 * time.Minute, 2 * time.Minute} {
 		t.Run(fmt.Sprint(step), func(t *testing.T) { unstartedComesBack(t, step) })
 	}
+	t.Run("fenced_inside_handout_window", func(t *testing.T) {
+		d := fanDef("proto-unstarted-fenced", chItems(1, 2, 3), 3, wf.AllSettled())
+		h := newHarness(t, d, nil)
+		run := h.run(d, nil)
+		first := handOutAs(t, h, run, 2, "boss")
+		fetchAs(t, h, run, first[0], codexChild("boss", "k1"))
+		h.now = h.now.Add(3 * time.Second)
+		second := handOutAs(t, h, run, 1, "boss")
+		h.now = h.now.Add(87 * time.Second) // T+90s: inside first[1]'s 2m HandExpires
+		fetchAs(t, h, run, second[0], codexChild("boss", "k3"))
+		if early := handOutAs(t, h, run, 1, "boss"); len(early) != 0 {
+			t.Fatalf("later offer's fetch inside HandExpires re-offered %s prematurely: %+v", first[1].Name, early)
+		}
+		h.now = h.now.Add(30 * time.Second) // T+2m: HandExpires reached (still < 5m UnstartedGrace)
+		again := handOutAs(t, h, run, 1, "boss")
+		if len(again) != 1 || again[0].Name != first[1].Name || !again[0].NotStarted || claimToken(t, again[0]) == claimToken(t, first[1]) {
+			t.Fatalf("at HandExpires next = %+v; want %s re-offered under a fresh token", again, first[1].Name)
+		}
+	})
 }
 
 func unstartedComesBack(t *testing.T, step time.Duration) {
@@ -442,6 +459,7 @@ func TestAFetchCreditsTheOfferWhoseTokenItPresented(t *testing.T) {
 	first := handOutAs(t, h, run, 2, "boss")
 	c := handOutAs(t, h, run, 1, "boss")
 	fetchAs(t, h, run, c[0], codexChild("boss", "kc"))
+	h.now = h.now.Add(2 * time.Minute)
 	third := handOutAs(t, h, run, 1, "boss")
 	fourth := handOutAs(t, h, run, 1, "boss")
 	if len(third) != 1 || len(fourth) != 1 || !third[0].NotStarted || !fourth[0].NotStarted || third[0].Name == fourth[0].Name {
@@ -454,6 +472,7 @@ func TestAFetchCreditsTheOfferWhoseTokenItPresented(t *testing.T) {
 		}
 	}
 	fetchAs(t, h, run, late, codexChild("boss", "kb"))
+	h.now = h.now.Add(3 * time.Minute) // past call 3's 2m HandExpires, inside its 5m UnstartedGrace
 	if again := handOutAs(t, h, run, 1, "boss"); len(again) != 0 {
 		t.Fatalf("a call-1 token's fetch re-offered %s, offered again by call 3: %+v", third[0].Name, again)
 	}
@@ -475,6 +494,7 @@ func TestNotStartedOffersFitTheOutputLimit(t *testing.T) {
 		handOutAs(t, h, run, units, "boss")
 		later := handOutAs(t, h, run, 1, "boss")
 		fetchAs(t, h, run, later[0], codexChild("boss", "k"))
+		h.now = h.now.Add(2 * time.Minute)
 		co := limit
 		co.Harness, co.Session = "codex", "boss"
 		res, err := h.e.(*wf.Engine).NextWait(run, units, co, time.Second)
@@ -2935,4 +2955,239 @@ func TestRecoveryGiveUpIsNotAChildFailure(t *testing.T) {
 	if repeated, err := wf.RepeatedFailed(h.e, run, claimToken(t, unit), rd.Reasons[0], "blocked", owner); err != nil || repeated {
 		t.Errorf("the owner's failed after a give-up reads as a repeat: %v %v", repeated, err)
 	}
+}
+
+// One native Claude launch wave split by output size across two next calls
+// (T+0 and T+2.57s) and launched together must not re-offer still-booting
+// first-call children when a second-call child fetches first at T+90.4s while
+// the first call's persisted 2m HandExpires window is still open.
+func TestSplitLaunchWaveProtectsBootingEarlierOffers(t *testing.T) {
+	d := fanDef("proto-split-wave", chItems(1, 2, 3, 4, 5, 6), 6, wf.AllSettled())
+	h := newHarness(t, d, nil)
+	run := h.run(d, nil)
+	e := h.e.(*wf.Engine)
+	t0 := h.now
+	root := t.TempDir()
+	// OutLines caps each next response so one 6-unit launch wave splits across
+	// Call 1 (T+0) and Call 2 (T+2.57s) before all 6 children launch together.
+	co := wf.Coordinator{Harness: "claude", Session: "boss", OutLines: 55}
+
+	// T+0: first page of the wave.
+	call1, err := e.NextWait(run, wf.NextAuto, co, time.Second)
+	first := agentsOf(call1.Instructions)
+	if err != nil || len(first) == 0 || len(first) >= 6 || call1.More != 6-len(first) {
+		t.Fatalf("call 1 = %d offers (More=%d), err=%v; want partial first page with More=%d", len(first), call1.More, err, 6-len(first))
+	}
+
+	// T+2.57s: continuation page of the same wave drains the rest.
+	h.now = t0.Add(2570 * time.Millisecond)
+	call2, err := e.NextWait(run, wf.NextAuto, co, time.Second)
+	second := agentsOf(call2.Instructions)
+	if err != nil || len(second) != 6-len(first) || call2.More != 0 {
+		t.Fatalf("call 2 = %d offers (More=%d), err=%v; want %d continuation offers and More=0", len(second), call2.More, err, 6-len(first))
+	}
+
+	// T+90.4s: a child from Call 2 boots faster and fetches first.
+	h.now = t0.Add(90400 * time.Millisecond)
+	claudeKid := func(agent string) hn.Caller {
+		return hn.Caller{Harness: "claude", Session: "boss", Agent: agent, Root: root, Is: hn.IsChild, FromEnv: true}
+	}
+	fetchAs(t, h, run, second[0], claudeKid("c-later"))
+
+	// T+92.3s: inside Call 1's 2m HandExpires window, next must NOT re-offer
+	// any of the still-booting Call 1 units.
+	h.now = t0.Add(92300 * time.Millisecond)
+	reoffered, err := e.HandOutAs(run, wf.NextAuto, co)
+	if err != nil || len(reoffered) != 0 {
+		t.Fatalf("T+92.3s HandOutAs re-offered booting Call 1 units inside 2m window: %+v, %v", reoffered, err)
+	}
+	if st := h.status(run); st.UnitCounts.Ready != 0 || st.UnitCounts.Handed != 5 || st.UnitCounts.Running != 1 {
+		t.Fatalf("T+92.3s UnitCounts = %+v, want Ready=0 Handed=5 Running=1", st.UnitCounts)
+	}
+
+	// T+92.35s..T+93.4s: all remaining original children fetch with their
+	// original claims and settle attempt 1 cleanly.
+	offsets := []time.Duration{
+		92346 * time.Millisecond,
+		92550 * time.Millisecond,
+		92800 * time.Millisecond,
+		93100 * time.Millisecond,
+		93390 * time.Millisecond,
+	}
+	remaining := append(slices.Clone(first), second[1:]...)
+	for i, in := range remaining {
+		h.now = t0.Add(offsets[i])
+		fetchAs(t, h, run, in, claudeKid(fmt.Sprintf("orig-%d", i)))
+	}
+	for _, in := range append(slices.Clone(first), second...) {
+		if _, err := e.Done(run, in.Name, wf.Submission{Output: json.RawMessage(`{"OK":true}`)}); err != nil {
+			t.Fatalf("done %s: %v", in.Name, err)
+		}
+	}
+	statusOf(t, h.status(run), wf.RunEnded, "chMerged")
+	if n := len(h.kind(run, wf.JournalHandedOut)); n != 6 {
+		t.Fatalf("handed_out records = %d, want 6 (no premature re-offers)", n)
+	}
+	if notes := neverStartedNotes(t, h, run); notes != 0 {
+		t.Fatalf("never-started degraded notes = %d, want 0", notes)
+	}
+}
+
+func TestLaterFetchFenceDeadlinesCapAndLegacyFallback(t *testing.T) {
+	t.Run("blocking_next_wakes_at_handout_window_without_oversleep", func(t *testing.T) {
+		d := fanDef("proto-wake-fence", chItems(1, 2), 2, wf.AllSettled())
+		base := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+		start := time.Now()
+		clock := func() time.Time { return base.Add(time.Since(start)) }
+		j := wf.MemJournal()
+		e := wf.NewEngine(j, wf.NewAdapters(), wf.EngineOptions{
+			Defs:           []*wf.Def{d},
+			Clock:          clock,
+			HandOutWindow:  90 * time.Millisecond,
+			UnstartedGrace: 5 * time.Minute,
+		}).(*wf.Engine)
+		run, err := e.Run(d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co := wf.Coordinator{Harness: "codex", Session: "boss"}
+		first, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(first) != 1 {
+			t.Fatalf("first = %+v, %v", first, err)
+		}
+		second, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(second) != 1 {
+			t.Fatalf("second = %+v, %v", second, err)
+		}
+		type result struct {
+			res wf.NextResult
+			err error
+			at  time.Duration
+		}
+		got := make(chan result, 1)
+		go func() {
+			// Timeout (2s) is well below UnstartedGrace (5m); waking around
+			// 90ms with a fresh offer proves deadlineHandOut aligned to HandExpires.
+			res, err := e.NextWait(run, 1, co, 2*time.Second)
+			got <- result{res, err, time.Since(start)}
+		}()
+		time.Sleep(15 * time.Millisecond)
+		if _, err := e.PromptFetchAs(run, second[0].Name, claimToken(t, second[0]), codexChild("boss", "k2")); err != nil {
+			t.Fatal(err)
+		}
+		var r result
+		select {
+		case r = <-got:
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("blocking NextWait overslept past HandExpires")
+		}
+		again := agentsOf(r.res.Instructions)
+		if r.err != nil || r.res.Relisted || r.res.Timeout || len(again) != 1 || again[0].Name != first[0].Name || !again[0].NotStarted || again[0].SameClaim {
+			t.Fatalf("NextWait = %+v, %v; want fresh NotStarted re-offer of %s", r.res, r.err, first[0].Name)
+		}
+		if r.at < 75*time.Millisecond {
+			t.Fatalf("NextWait returned at %s before 90ms HandOutWindow fence", r.at)
+		}
+		if claimToken(t, again[0]) == claimToken(t, first[0]) {
+			t.Fatalf("fresh re-offer kept original claim %s", claimToken(t, first[0]))
+		}
+		// First-claim-wins still admits the late original child and rejects the second.
+		if _, err := e.PromptFetchAs(run, first[0].Name, claimToken(t, first[0]), codexChild("boss", "k1-orig")); err != nil {
+			t.Fatalf("late original claim rejected: %v", err)
+		}
+		if _, err := e.PromptFetchAs(run, again[0].Name, claimToken(t, again[0]), codexChild("boss", "k1-dup")); err == nil || !strings.Contains(err.Error(), "another child already owns this unit") {
+			t.Fatalf("second child fetch = %v, want rejected", err)
+		}
+	})
+
+	t.Run("no_expiry_only_reoffer_at_2m_and_unstarted_grace_caps_window", func(t *testing.T) {
+		d := fanDef("proto-no-2m-only", chItems(1), 1, wf.AllSettled())
+		h := newHarnessOpts(t, d, nil, wf.EngineOptions{HandOutWindow: 2 * time.Minute, UnstartedGrace: 5 * time.Minute})
+		run := h.run(d, nil)
+		handOutAs(t, h, run, 1, "boss")
+		for _, step := range []time.Duration{2 * time.Minute, 2 * time.Minute} {
+			h.now = h.now.Add(step) // 2m, then 4m: past HandExpires without later-fetch evidence
+			if early := handOutAs(t, h, run, 1, "boss"); len(early) != 0 {
+				t.Fatalf("same-session expiry-only re-offer before UnstartedGrace: %+v", early)
+			}
+		}
+		h.now = h.now.Add(time.Minute) // 5m: UnstartedGrace reached
+		if due := handOutAs(t, h, run, 1, "boss"); len(due) != 1 || !due[0].NotStarted {
+			t.Fatalf("at UnstartedGrace = %+v, want re-offered", due)
+		}
+
+		// When UnstartedGrace < HandOutWindow, later-fetch recovery is capped by UnstartedGrace.
+		dCap := fanDef("proto-grace-cap", chItems(1, 2), 2, wf.AllSettled())
+		hCap := newHarnessOpts(t, dCap, nil, wf.EngineOptions{HandOutWindow: 2 * time.Minute, UnstartedGrace: 30 * time.Second})
+		runCap := hCap.run(dCap, nil)
+		first := handOutAs(t, hCap, runCap, 1, "boss")
+		second := handOutAs(t, hCap, runCap, 1, "boss")
+		fetchAs(t, hCap, runCap, second[0], codexChild("boss", "k2"))
+		hCap.now = hCap.now.Add(20 * time.Second)
+		if early := handOutAs(t, hCap, runCap, 1, "boss"); len(early) != 0 {
+			t.Fatalf("re-offered before 30s UnstartedGrace cap: %+v", early)
+		}
+		hCap.now = hCap.now.Add(10 * time.Second)
+		if due := handOutAs(t, hCap, runCap, 1, "boss"); len(due) != 1 || due[0].Name != first[0].Name || !due[0].NotStarted {
+			t.Fatalf("at 30s UnstartedGrace cap = %+v, want %s re-offered", due, first[0].Name)
+		}
+	})
+
+	t.Run("legacy_record_without_expires_uses_handout_window", func(t *testing.T) {
+		d := fanDef("proto-legacy-expires", chItems(1, 2), 2, wf.AllSettled())
+		h := newHarnessOpts(t, d, nil, wf.EngineOptions{HandOutWindow: 2 * time.Minute, UnstartedGrace: 5 * time.Minute})
+		run := h.run(d, nil)
+		first := handOutAs(t, h, run, 1, "boss")
+
+		// Copy journal into a fresh MemJournal with first[0]'s Expires cleared to zero,
+		// simulating a legacy handed_out record written without Expires.
+		recs := h.records(run)
+		legacyJ := wf.MemJournal()
+		unlock, err := legacyJ.Lock(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, rec := range recs {
+			if rec.Kind == wf.JournalHandedOut {
+				var hd wf.HandedOutData
+				if err := json.Unmarshal(rec.Data, &hd); err != nil {
+					t.Fatal(err)
+				}
+				hd.Expires = time.Time{}
+				raw, err := json.Marshal(hd)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec.Data = raw
+			}
+			if err := legacyJ.Append(rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+		unlock()
+
+		e := wf.NewEngine(legacyJ, h.reg, wf.EngineOptions{
+			Defs:           []*wf.Def{d},
+			Clock:          func() time.Time { return h.now },
+			HandOutWindow:  2 * time.Minute,
+			UnstartedGrace: 5 * time.Minute,
+		}).(*wf.Engine)
+		co := wf.Coordinator{Harness: "codex", Session: "boss"}
+		second, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(second) != 1 {
+			t.Fatalf("second = %+v, %v", second, err)
+		}
+		if _, err := e.PromptFetchAs(run, second[0].Name, claimToken(t, second[0]), codexChild("boss", "k2")); err != nil {
+			t.Fatal(err)
+		}
+		h.now = h.now.Add(90 * time.Second)
+		if early, err := e.HandOutAs(run, 1, co); err != nil || len(early) != 0 {
+			t.Fatalf("legacy record re-offered at 90s (< 2m HandOutWindow): %+v, %v", early, err)
+		}
+		h.now = h.now.Add(30 * time.Second)
+		again, err := e.HandOutAs(run, 1, co)
+		if err != nil || len(again) != 1 || again[0].Name != first[0].Name || !again[0].NotStarted {
+			t.Fatalf("legacy record at 2m HandOutWindow = %+v, %v; want %s re-offered", again, err, first[0].Name)
+		}
+	})
 }

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alepar/super/harness"
 )
 
 type (
@@ -24,7 +26,7 @@ func dlCycle(t *testing.T, recs []JournalRecord, d *Def) *cycle {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &Engine{opts: EngineOptions{SpawnWindow: 3 * time.Minute, EffectPoll: 2 * time.Second, UnstartedGrace: 5 * time.Minute}}
+	e := &Engine{opts: EngineOptions{HandOutWindow: 2 * time.Minute, SpawnWindow: 3 * time.Minute, EffectPoll: 2 * time.Second, UnstartedGrace: 5 * time.Minute}}
 	var firstRec JournalRecord
 	var lastSeq int64
 	if len(recs) > 0 {
@@ -203,5 +205,129 @@ func TestDeadlineKindNames(t *testing.T) {
 			t.Errorf("kinds %d and %d share the name %q", int(prev), int(k), s)
 		}
 		seen[s] = k
+	}
+}
+
+func TestDeadlinesAlignPreRegistrationLaterFetchFence(t *testing.T) {
+	kid := New("dl-kid")
+	child := Typed[jvItem, jvRes](kid)
+	work := NewAgent[jvWork, jvOut](kid)
+	kdone := NewTerminal[jvKDon](kid, Success)
+	work.Spec(PromptText("Work."), Retry(Const(1), work.To(kdone, "gave up")))
+	edge := work.To(kdone, "done")
+	work.Route(func(jvOut, Ctx) Edge[jvWork] { return edge }, edge)
+
+	d := New("dl-later-fetch")
+	m := NewMap[jvFan, jvItem, string, jvRes](d, FromValues(jvItem{ID: "1"}, jvItem{ID: "2"}), func(i jvItem) string { return i.ID }, child)
+	done := NewTerminal[jvEnd](d, Success)
+	m.Parallel(2).Join(AllSettled(), m.To(done, "done"), m.To(done, "partial"))
+
+	j := MemJournal()
+	now := unitT0
+	e := NewEngine(j, nil, EngineOptions{Defs: []*Def{d}, Clock: func() time.Time { return now }}).(*Engine)
+	run, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := Coordinator{Harness: "claude", Session: "s1"}
+	first, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first HandOutAs = %+v, %v", first, err)
+	}
+	now = unitT0.Add(3 * time.Second)
+	second, err := e.HandOutAs(run, 1, co)
+	if err != nil || len(second) != 1 {
+		t.Fatalf("second HandOutAs = %+v, %v", second, err)
+	}
+	records := func() []JournalRecord {
+		t.Helper()
+		unlock, _ := j.Lock(run)
+		defer unlock()
+		recs, err := j.Records(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return recs
+	}
+
+	// Before any later-call fetch, both unclaimed units schedule UnstartedGrace (5m).
+	c := dlCycle(t, records(), d)
+	wantDeadlines(t, c.deadlines(now),
+		deadline{Kind: deadlineHandOut, Unit: first[0].Name, Due: unitT0.Add(5 * time.Minute)},
+		deadline{Kind: deadlineHandOut, Unit: second[0].Name, Due: unitT0.Add(3*time.Second + 5*time.Minute)})
+
+	// Once the second call's child fetches, the first call's pre-registration
+	// offer wakes at its persisted HandExpires (2m), preventing oversleep to 5m.
+	now = unitT0.Add(90 * time.Second)
+	if _, err := e.PromptFetchWhole(run, second[0].Name, second[0].Claim, harness.Caller{Harness: "claude", Session: "s1", Agent: "a2", Is: harness.IsChild, FromEnv: true}); err != nil {
+		t.Fatal(err)
+	}
+	recs := records()
+	c = dlCycle(t, recs, d)
+	if len(c.deadlines(now)) < 1 {
+		t.Fatalf("deadlines = %+v", c.deadlines(now))
+	}
+	if got := c.deadlines(now)[0]; got.Kind != deadlineHandOut || got.Unit != first[0].Name || !got.Due.Equal(unitT0.Add(2*time.Minute)) {
+		t.Fatalf("first unit deadline = %+v, want hand_out due %v", got, unitT0.Add(2*time.Minute))
+	}
+
+	// When UnstartedGrace is shorter than HandOutWindow, UnstartedGrace caps the due time.
+	cShort := dlCycle(t, recs, d)
+	cShort.e.opts.UnstartedGrace = 45 * time.Second
+	if got := cShort.deadlines(now)[0]; !got.Due.Equal(unitT0.Add(45 * time.Second)) {
+		t.Fatalf("short-grace deadline = %+v, want %v", got, unitT0.Add(45*time.Second))
+	}
+
+	// Legacy journal records without Expires fall back to HandedAt + HandOutWindow.
+	legacy := make([]JournalRecord, len(recs))
+	copy(legacy, recs)
+	for i := range legacy {
+		if legacy[i].Kind != JournalHandedOut {
+			continue
+		}
+		var hd HandedOutData
+		if err := json.Unmarshal(legacy[i].Data, &hd); err != nil {
+			t.Fatal(err)
+		}
+		if hd.Name == first[0].Name {
+			hd.Expires = time.Time{}
+			raw, err := json.Marshal(hd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy[i].Data = raw
+		}
+	}
+	cLegacy := dlCycle(t, legacy, d)
+	cLegacy.e.opts.HandOutWindow = 95 * time.Second
+	if got := cLegacy.deadlines(now)[0]; !got.Due.Equal(unitT0.Add(95 * time.Second)) {
+		t.Fatalf("legacy zero-Expires deadline = %+v, want %v", got, unitT0.Add(95*time.Second))
+	}
+
+	// Once a supervisor is registered for the latest offer, the pre-registration
+	// time gate does not apply, so deadlines keep the existing UnstartedGrace due.
+	var firstHandRec JournalRecord
+	for _, rec := range recs {
+		if rec.Kind != JournalHandedOut {
+			continue
+		}
+		var hd HandedOutData
+		if err := json.Unmarshal(rec.Data, &hd); err == nil && hd.Name == first[0].Name {
+			firstHandRec = rec
+			break
+		}
+	}
+	rawHS, err := json.Marshal(HeadlessStartedData{Name: first[0].Name, Claim: first[0].Claim, Harness: "codex", Pid: 99})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withHS := append(append([]JournalRecord(nil), recs...), JournalRecord{
+		Seq: recs[len(recs)-1].Seq + 1, Kind: JournalHeadlessStarted, Run: run,
+		Instance: firstHandRec.Instance, State: firstHandRec.State, DefHash: recs[0].DefHash,
+		At: now, Data: rawHS,
+	})
+	cReg := dlCycle(t, withHS, d)
+	if got := cReg.deadlines(now)[0]; !got.Due.Equal(unitT0.Add(5 * time.Minute)) {
+		t.Fatalf("registered-supervisor deadline = %+v, want UnstartedGrace %v", got, unitT0.Add(5*time.Minute))
 	}
 }

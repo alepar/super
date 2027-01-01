@@ -1223,10 +1223,11 @@ const (
 	// earlier session with no live child, and offered it again.
 	DegradedOrphan DegradedKind = "orphan"
 	// DegradedUnstarted: a unit handed to a coordinator was never fetched
-	// while a child of a unit handed to it by a later next did fetch, and it
-	// was offered to that coordinator again. Also the note of a whole wait
-	// that ended with the unit still unfetched and its offer shown again
-	// under the same claim: one per change of evidence (relist).
+	// before its unstarted grace (or after a later next's child fetched once
+	// its hand-out window closed), and it was offered to that coordinator
+	// again. Also the note of a whole wait that ended with the unit still
+	// unfetched and its offer shown again under the same claim: one per
+	// change of evidence (relist).
 	DegradedUnstarted DegradedKind = "never started"
 	// DegradedChildRefused: a first prompt fetch was refused because its
 	// caller is the coordinator's own session (I2, an earlier revision). One record per

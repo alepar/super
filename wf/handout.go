@@ -1771,11 +1771,27 @@ func (c *cycle) staleHandOutDue(u *unit) (time.Time, bool) {
 	if u.HandSession == "" || session == "" || session == u.HandSession || c.st.lastCoordinator != session {
 		return time.Time{}, false
 	}
-	due := u.HandExpires
-	if due.IsZero() {
-		due = u.HandedAt.Add(c.e.opts.HandOutWindow)
+	return c.handOutExpires(u), true
+}
+
+// handOutExpires is u's journaled hand-out window end, or HandedAt +
+// HandOutWindow on legacy records written without Expires.
+func (c *cycle) handOutExpires(u *unit) time.Time {
+	if !u.HandExpires.IsZero() {
+		return u.HandExpires
 	}
-	return due, true
+	return u.HandedAt.Add(c.e.opts.HandOutWindow)
+}
+
+// laterFetchDue is the earliest time a later offer's fetch may re-offer a
+// pre-registration hand-out u: u's persisted hand-out window, capped by the
+// UnstartedGrace fallback.
+func (c *cycle) laterFetchDue(u *unit) time.Time {
+	due := c.handOutExpires(u)
+	if grace := u.HandedAt.Add(c.e.opts.UnstartedGrace); grace.Before(due) {
+		return grace
+	}
+	return due
 }
 
 func (c *cycle) unclaimedReofferCause(u *unit) string {
@@ -1800,16 +1816,18 @@ func (c *cycle) passNow() time.Time {
 
 // unstartedCause is why u, handed to a coordinator session and never
 // fetched, is offered to that coordinator again, or "" while it is not: a
-// later offer's child fetched (runState.unstarted), or UnstartedGrace passed
-// since its latest hand-out with no fetch. The grace is the fallback for a
-// coordinator whose stale units are all it has left; the evidence is sooner.
-// Nothing caps the offers: a unit nobody fetched is offered again for as
-// long as the run goes on, each time with what its last spawn printed, and
-// no count of them ends the session. Each offer waits for its evidence (a
-// later offer's fetch, the grace, or J4's whole wait), so next never spins.
-// This covers an absent child only: a fetch the engine refused because it
-// could not build the prompt settled the attempt (refuseUnbuilt), so that
-// unit is no longer handed.
+// later offer's child fetched (runState.unstarted) once u's persisted
+// hand-out window closed (or once a registered supervisor exited), or
+// UnstartedGrace passed since its latest hand-out with no fetch. The
+// hand-out window fences still-booting children when one launch wave spans
+// two next calls; the grace is the fallback when stale units are all the
+// coordinator has left. Nothing caps the offers: a unit nobody fetched is
+// offered again for as long as the run goes on, each time with what its
+// last spawn printed, and no count of them ends the session. Each offer
+// waits for its evidence (a later offer's fetch past the fence, the grace,
+// or J4's whole wait), so next never spins. This covers an absent child
+// only: a fetch the engine refused because it could not build the prompt
+// settled the attempt (refuseUnbuilt), so that unit is no longer handed.
 func (c *cycle) unstartedCause(u *unit) string {
 	switch {
 	case !awaitingHandOutSpawn(u) || u.HandSession == "":
@@ -1822,7 +1840,7 @@ func (c *cycle) unstartedCause(u *unit) string {
 	case u.HandSession == c.caller.Session && c.childrenFull(c.caller):
 		// Waiting for a child to finish, not passed over: no strike until one does.
 		return ""
-	case c.st.unstarted(u):
+	case c.st.unstarted(u) && (headlessOf(u) != nil || !c.passNow().Before(c.laterFetchDue(u))):
 		return "never fetched, while a child of a unit handed to the same coordinator by a later next fetched its prompt"
 	case !c.passNow().Before(u.HandedAt.Add(c.e.opts.UnstartedGrace)):
 		return fmt.Sprintf("never fetched in the %s since its hand-out", c.e.opts.UnstartedGrace)

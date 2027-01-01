@@ -1092,14 +1092,11 @@ func (st *runState) noteFetchedCall(session string, call int64) {
 	}
 }
 
-// unstarted reports whether u, handed and unclaimed, was passed over by the
-// coordinator it went to: a child of a unit handed to that session by a
-// later next call fetched its prompt. A coordinator calls next again
-// only after starting what it was offered, so a later offer's child running
-// while this one never fetched means its spawn was refused or forgotten.
-// Siblings of one call are no evidence: a serial spawner may still be
-// starting this one. Calls are ordered by journal Seq; nothing here reads a
-// clock.
+// unstarted reports whether u, handed and unclaimed, saw a child of a unit
+// handed to the same coordinator session by a later next call fetch its
+// prompt. Siblings of one call are no evidence: a serial spawner may still
+// be starting this one. Calls are ordered by journal Seq; nothing here reads
+// a clock (cycle.unstartedCause applies the pre-registration hand-out fence).
 func (st *runState) unstarted(u *unit) bool {
 	return awaitingHandOutSpawn(u) && u.HandSession != "" && st.fetchedCall[u.HandSession] > u.HandCall
 }

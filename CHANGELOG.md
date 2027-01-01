@@ -4,7 +4,8 @@
 
 ### What changed
 
-- Profile TOML files accept nested tables, inline tables, and dotted or quoted keys under `[profiles.<name>.options]` and `[profiles.<name>.workflows.<def>.options]`, preserving typed option decoding, layer overlay precedence, and strict unknown-key rejection outside `options`.
+- Profile TOML accepts nested tables, inline tables, and dotted or quoted keys under profile-wide and workflow-specific `options`. The engine still checks option types, applies the existing layer precedence, and rejects unknown keys elsewhere in the profile.
+- A child from a later `next` call can fetch its prompt while earlier children are still booting. `next` now waits for the earlier handout window to close before using that fetch to re-offer an unclaimed unit as not started. Blocking `next` wakes at that boundary.
 
 ## v0.53.2
 

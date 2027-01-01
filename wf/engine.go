@@ -187,14 +187,16 @@ type EngineOptions struct {
 	GivenParams []string
 	// HandOutWindow (default 2m) is how long a unit handed to a coordinator
 	// whose session the engine cannot read may stay unclaimed while no unit
-	// of the run is claimed; it is then offered again. Nothing is lost
-	// before the claim.
+	// of the run is claimed before it is offered again, and the minimum
+	// pre-registration startup fence (capped by UnstartedGrace) before a
+	// later offer's fetch can re-offer an unclaimed unit to the same session.
+	// Nothing is lost before the claim.
 	HandOutWindow time.Duration
 	SpawnWindow   time.Duration // default 3m: a unit claimed by started and never fetched is lost by then (except wave aliases)
 	// UnstartedGrace (default 5m) is how long a unit handed to a coordinator
 	// session may stay unfetched before that coordinator's next offers it
-	// again as never started, when no later offer's fetch showed it
-	// was passed over sooner.
+	// again as never started, when no later offer's fetch past HandOutWindow
+	// showed it was passed over sooner.
 	UnstartedGrace time.Duration
 	FetchedLease   time.Duration // default 30m: the implicit lease of a fetched unit with no Map lease and no watched transcript, from its last sign of life (claim, fetch, later started, heartbeat, transcript write)
 	LostCap        int           // default 5: the fifth loss in one unit state settles the attempt failed

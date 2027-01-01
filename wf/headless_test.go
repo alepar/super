@@ -1653,3 +1653,169 @@ func TestHeadlessAgyEndToEndAndControls(t *testing.T) {
 		}
 	})
 }
+
+type perPidFakeProc struct {
+	nextPid int
+	live    map[int]bool
+	kills   map[int]int
+}
+
+func (p *perPidFakeProc) Start(_, _ []string, _, _, _, _, _ string) (int, uint64, error) {
+	if p.live == nil {
+		p.live = map[int]bool{}
+		p.kills = map[int]int{}
+	}
+	p.nextPid++
+	pid := 5000 + p.nextPid
+	p.live[pid] = true
+	return pid, 1, nil
+}
+
+func (p *perPidFakeProc) State(h wf.HeadlessStartedData) wf.HeadlessState {
+	if p.live[h.Pid] {
+		return wf.HeadlessRunning
+	}
+	return wf.HeadlessExited
+}
+
+func (p *perPidFakeProc) Stop(h wf.HeadlessStartedData) error {
+	if p.kills == nil {
+		p.kills = map[int]int{}
+	}
+	p.kills[h.Pid]++
+	return nil
+}
+
+func (p *perPidFakeProc) Sandboxed() string                      { return "" }
+func (p *perPidFakeProc) CanMessage(wf.HeadlessStartedData) bool { return false }
+func (p *perPidFakeProc) SendMessage(context.Context, wf.HeadlessStartedData, hn.DriveMessage) (hn.DriveMessageAck, error) {
+	return hn.DriveMessageAck{OK: false, Code: "unsupported"}, nil
+}
+
+// An unregistered supervised offer (before `wf spawn` records
+// JournalHeadlessStarted) is protected by its HandExpires window when a later
+// next's child fetches first, keeping its claim token valid for Spawn; once
+// registered, headlessLive continues to fence a live supervisor past
+// HandExpires and UnstartedGrace while an already-exited registered launch
+// recovers immediately on later-fetch evidence.
+func TestSupervisedStartupFencePreRegistrationAndLiveSupervisor(t *testing.T) {
+	kid := wf.New("sup-fence-kid")
+	child := wf.Typed[chItem, chRes](kid)
+	a := wf.NewAgent[clAsk, clAnswer](kid)
+	kdone := wf.NewTerminal[chRes](kid, wf.Success)
+	a.Spec(wf.PromptText("Say hello."), wf.Retry[clAsk](wf.Const(1), a.To(kdone, "gave up")))
+	edge := a.To(kdone, "ok")
+	a.Route(func(clAnswer, wf.Ctx) wf.Edge[clAsk] { return edge }, edge)
+	a.Dispatch(wf.OnFamily(wf.FamilyNamed("codex")), wf.ModelTier(wf.TierTop))
+
+	d := wf.New("sup-fence")
+	m := wf.NewMap[chFan, chItem, string, chRes](d, chItems(1, 2, 3), func(i chItem) string { return fmt.Sprint(i.N) }, child)
+	merged := wf.NewTerminal[chMerged](d, wf.Success)
+	partial := wf.NewTerminal[chPartial](d, wf.Stopped)
+	m.Parallel(3).Join(wf.AllSettled(), m.To(merged, "met"), m.To(partial, "partial"))
+
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	proc := &perPidFakeProc{}
+	e := wf.NewEngine(wf.MemJournal(), wf.NewAdapters(), wf.EngineOptions{
+		Defs:            []*wf.Def{d},
+		RunID:           "r-sup-fence",
+		Clock:           func() time.Time { return now },
+		StateRoot:       t.TempDir(),
+		HeadlessProcess: proc,
+		Harness:         "claude",
+		HeadlessCheck: func(_, _ string, _ *wf.HeadlessConfig, _ string) wf.HarnessCheckedData {
+			return wf.HarnessCheckedData{Available: true}
+		},
+	}).(*wf.Engine)
+	id, err := e.Run(d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := wf.Coordinator{Harness: "claude", Session: "s1"}
+
+	// Call 1 at T+0 offers u1; Call 2 at T+2s offers u2.
+	ins1, err := e.HandOutAs(id, 1, co)
+	if err != nil || len(ins1) != 1 || ins1[0].Claim == "" {
+		t.Fatalf("call 1: %v %+v", err, ins1)
+	}
+	now = now.Add(2 * time.Second)
+	ins2, err := e.HandOutAs(id, 1, co)
+	if err != nil || len(ins2) != 1 || ins2[0].Claim == "" {
+		t.Fatalf("call 2: %v %+v", err, ins2)
+	}
+
+	// u2 spawns and fetches at T+30s BEFORE u1 has even registered via e.Spawn.
+	now = now.Add(28 * time.Second)
+	if _, err := e.Spawn(id, ins2[0].Claim, co, nil); err != nil {
+		t.Fatalf("spawn u2: %v", err)
+	}
+	if _, err := e.PromptFetchAs(id, ins2[0].Name, ins2[0].Claim, hn.Caller{Harness: "codex", Session: "s1", Agent: "c2", Is: hn.IsChild, FromEnv: true}); err != nil {
+		t.Fatalf("fetch u2: %v", err)
+	}
+
+	// T+45s (< T+2m HandExpires): u1 is unregistered (headlessOf == nil) and
+	// must stay fenced so its original claim token ins1[0].Claim remains valid!
+	// With n=1, HandOutAs offers the still-pending unit 3 (NOT u1).
+	now = now.Add(15 * time.Second)
+	ins3, err := e.HandOutAs(id, 1, co)
+	if err != nil || len(ins3) != 1 || ins3[0].Name == ins1[0].Name || ins3[0].NotStarted {
+		t.Fatalf("unregistered u1 re-offered prematurely at T+45s: %+v, %v", ins3, err)
+	}
+	if empty, err := e.HandOutAs(id, 1, co); err != nil || len(empty) != 0 {
+		t.Fatalf("with all 3 units handed out, u1 re-offered prematurely at T+45s: %+v, %v", empty, err)
+	}
+	// Verify u1's original claim token is still accepted by Spawn at T+50s.
+	now = now.Add(5 * time.Second)
+	res1, err := e.Spawn(id, ins1[0].Claim, co, nil)
+	if err != nil {
+		t.Fatalf("spawn u1 with original claim after later-offer fetch: %v", err)
+	}
+	// Spawn unit 3 as well so only u1's live supervisor is being tested across 6m,
+	// then let unit 3 stay unfetched on its live supervisor too.
+	res3, err := e.Spawn(id, ins3[0].Claim, co, nil)
+	if err != nil {
+		t.Fatalf("spawn u3: %v", err)
+	}
+
+	// At T+2m15s (past u1's T+2m HandExpires, still within T+2m50s
+	// headlessFetchBound), u1's live supervisor is neither stopped nor re-offered.
+	now = now.Add(85 * time.Second)
+	if fenced, err := e.HandOutAs(id, 2, co); err != nil || len(fenced) != 0 || proc.kills[res1.Pid] != 0 {
+		t.Fatalf("healthy live supervisor at T+2m15s: offers=%+v kills=%d err=%v", fenced, proc.kills[res1.Pid], err)
+	}
+
+	// Past headlessFetchBound and UnstartedGrace, u1 is signaled to stop and
+	// still not re-offered while its process group drains.
+	now = now.Add(6 * time.Minute)
+	if fenced, err := e.HandOutAs(id, 2, co); err != nil || len(fenced) != 0 || proc.kills[res1.Pid] == 0 {
+		t.Fatalf("draining supervisor past fetch bound: offers=%+v kills=%d err=%v", fenced, proc.kills[res1.Pid], err)
+	}
+
+	// Once u1's process exits, u1 is re-offered as NotStarted with a fresh claim.
+	proc.live[res1.Pid] = false
+	reoffered, err := e.HandOutAs(id, 1, co)
+	if err != nil || len(reoffered) != 1 || reoffered[0].Name != ins1[0].Name || !reoffered[0].NotStarted || reoffered[0].Claim == ins1[0].Claim {
+		t.Fatalf("after exit HandOutAs = %+v, %v; want %s re-offered with fresh claim", reoffered, err, ins1[0].Name)
+	}
+
+	// Registered supervisor that exits early (inside 2m HandExpires) still
+	// recovers immediately on a later offer's fetch without waiting out HandExpires.
+	resRe, err := e.Spawn(id, reoffered[0].Claim, co, nil)
+	if err != nil {
+		t.Fatalf("respawn u1: %v", err)
+	}
+	proc.live[resRe.Pid] = false // confirmed dead inside the new 2m HandExpires window
+	proc.live[res3.Pid] = false  // let u3 exit so it can be re-offered as a later call
+	now = now.Add(5 * time.Second)
+	ins3Re, err := e.HandOutAs(id, 1, co)
+	if err != nil || len(ins3Re) != 1 || ins3Re[0].Name != ins3[0].Name {
+		t.Fatalf("want unit 3 re-offered, got %+v, %v", ins3Re, err)
+	}
+	if _, err := e.PromptFetchAs(id, ins3Re[0].Name, ins3Re[0].Claim, hn.Caller{Harness: "codex", Session: "s1", Agent: "c3", Is: hn.IsChild, FromEnv: true}); err != nil {
+		t.Fatalf("fetch unit 3: %v", err)
+	}
+	imm, err := e.HandOutAs(id, 1, co)
+	if err != nil || len(imm) != 1 || imm[0].Name != ins1[0].Name || !imm[0].NotStarted {
+		t.Fatalf("exited registered supervisor after later fetch = %+v, %v; want immediate re-offer of %s", imm, err, ins1[0].Name)
+	}
+}

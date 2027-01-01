@@ -15,7 +15,7 @@ const (
 	deadlineWaitPoll                             // a ready wait's next re-observation
 	deadlineBackoff                              // a backoff's due time
 	deadlineLease                                // a claimed attempt's lease (attempt_started, heartbeat, or an old lease_claimed), or a fetched unit's implicit lease
-	deadlineHandOut                              // an unclaimed hand-out's re-offer: idle (no session, no unit claimed) or UnstartedGrace (its session's)
+	deadlineHandOut                              // an unclaimed hand-out's re-offer: idle, stale previous coordinator, pre-registration later-fetch window, or UnstartedGrace
 	deadlineSpawn                                // a claimed, never-fetched unit's spawn window
 	deadlineStall                                // a running unit's last sign of life plus the class threshold
 	deadlineEffectPoll                           // a running detached effect's next result-file poll
@@ -162,7 +162,7 @@ func (c *cycle) instanceDeadlines(in *instance, now time.Time) []deadline {
 				} else if due, ok := c.staleHandOutDue(u); ok {
 					unitDue(deadlineHandOut, due)
 				} else if u.HandSession != "" {
-					unitDue(deadlineHandOut, u.HandedAt.Add(c.e.opts.UnstartedGrace))
+					unitDue(deadlineHandOut, c.sameSessionHandOutDue(u))
 				}
 			}
 		} else {
@@ -210,7 +210,7 @@ func (c *cycle) instanceDeadlines(in *instance, now time.Time) []deadline {
 				} else if u.HandSession != "" {
 					// Its coordinator's next offers it again then (unstartedCause):
 					// a blocking next wakes for it.
-					unitDue(deadlineHandOut, u.HandedAt.Add(c.e.opts.UnstartedGrace))
+					unitDue(deadlineHandOut, c.sameSessionHandOutDue(u))
 				}
 			case UnitStarted, UnitRunning, UnitStalled, UnitQuiet:
 				// A prompt fetch is the spawn signal: a fetched unit lives by its
@@ -235,6 +235,16 @@ func (c *cycle) instanceDeadlines(in *instance, now time.Time) []deadline {
 		}
 	}
 	return out
+}
+
+// sameSessionHandOutDue is when u's own coordinator session can next re-offer
+// u by time (unstartedCause): laterFetchDue once a later offer's fetch is
+// held only by u's open pre-registration hand-out window, else UnstartedGrace.
+func (c *cycle) sameSessionHandOutDue(u *unit) time.Time {
+	if c.st.unstarted(u) && headlessOf(u) == nil {
+		return c.laterFetchDue(u)
+	}
+	return u.HandedAt.Add(c.e.opts.UnstartedGrace)
 }
 
 // implicitLease reports whether in's claimed unit lives by the implicit lease:

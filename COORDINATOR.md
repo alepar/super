@@ -258,11 +258,12 @@ earlier start is no longer running. Each unit's own line says the same; two
 children of one offer would both do the work and neither would be told to stop. However many waits end this way, the run
 records one hand-out and one `never started` note per unit, and another note
 only when what the spawn printed changed. A unit you were offered also comes
-back, marked `not started yet:`, in any `next` once a child of a unit a later
-`next` offered you has fetched its prompt while no child of this one has (you
-moved past it, so its spawn was refused or left out), or once 5 minutes passed
-since the offer with no child of it fetching; these are fresh offers, under
-new claim tokens. It comes back as often as that happens: no count of offers ends your session or takes the unit from you.
+back, marked `not started yet:`, in any `next` once its 2-minute hand-out
+window has closed and a child of a unit a later `next` offered you has fetched
+its prompt while no child of this one has (you moved past it, so its spawn was
+refused or left out; an already-exited `spawn` supervisor needs no window), or
+once 5 minutes passed since the offer with no child of it fetching; these are
+fresh offers, under new claim tokens. It comes back as often as that happens: no count of offers ends your session or takes the unit from you.
 Start its child again each time. Where your harness records what a spawn
 printed, the offer shows the last lines of the earlier one, so you can see why
 the child did not start. If the same child fails to start repeatedly, say what
@@ -272,8 +273,8 @@ reached" means Codex still counts one of your children as running,
 often one ending its Codex turn after its `done` (Codex frees a finished
 child's place by itself): each Codex offer
 says so in one line under its header. Do not end your turn on it: run next
-again, and the unit comes back. Each of these offers waits for its evidence (a later offer's fetch, the 5
-minutes, or a whole wait), so `next` never returns one at once, over and over.
+again, and the unit comes back. Each of these offers waits for its evidence (a later offer's fetch past the
+hand-out window, the 5 minutes, or a whole wait), so `next` never returns one at once, over and over.
 Whichever child of the unit fetches
 first owns it; the other is told another child owns the unit and stops.
 
@@ -440,9 +441,10 @@ these fields.
 - `previousRefusal`: agent only, attempt 2 or later: the reasons the state's last
   refused output was refused; the child's prompt says the same. Informational for you.
 - `notStarted`: agent only, true when you were offered this unit before and no child of
-  it started: children of units a later `next` offered you did, or 5 minutes passed
-  since the offer, or the end of a whole wait passed with it unclaimed. Start it now;
-  the text output heads it with `not started yet:`.
+  it started: this offer's 2-minute hand-out window closed and children of units a later
+  `next` offered you fetched (or its `spawn` supervisor already exited), or 5 minutes
+  passed since the offer, or the end of a whole wait passed with it unclaimed. Start it
+  now; the text output heads it with `not started yet:`.
 - `sameClaim`: agent only, with `notStarted`, true when this is the offer you already
   have, shown again under the same claim token (the end of a whole wait). The engine
   tells two children of a unit apart by their claims, so two children of this offer
