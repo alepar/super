@@ -117,8 +117,10 @@ and workflow knobs declaratively in `profiles.toml` without editing Go source:
   thresholds) through `d.Param(...)` and typed `wf.Options[T]` (`Registration.DefaultOptions`)
   instead of custom config files or environment variables. Engine `profiles.toml` resolution
   automatically feeds `[profiles.<name>.params]`, `[profiles.<name>.options]`, and
-  per-definition `[profiles.<name>.workflows.<def>]` overrides into `d.Param` and
-  `wf.Options[T]` with strict field validation and CLI `--param` / `--options` precedence.
+  per-definition `[profiles.<name>.workflows.<def>]` overrides (including nested TOML
+  subtables such as `[profiles.<name>.workflows.<def>.options.<group>]` for nested option
+  structs or maps) into `d.Param` and `wf.Options[T]` with strict field validation and CLI
+  `--param` / `--options` precedence.
 - **Ship optional workflow presets with `wf.MainConfig.BuiltinProfiles`.**
   Use `wf.ParseProfileFile` or `wf.MustParseProfileFile` with `//go:embed` and
   call `wf.ValidateBuiltinProfiles(cfg)` in downstream tests. Put options and

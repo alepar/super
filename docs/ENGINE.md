@@ -143,8 +143,10 @@ default the same way.
 
 The engine applies `[profiles.<name>.workflows.<def>]` over its enclosing
 profile before applying the next profile in the chain. `model_map`, `params`,
-and headless maps merge by key. Typed `options` overlay in order and reject
-unknown fields. An empty array in typed options is an explicit value. Omitted
+and headless maps merge by key. Typed `options` accept nested TOML tables,
+inline tables, and dotted keys (for example
+`[profiles.<name>.workflows.<def>.options.<group>]`), overlay in order, and
+reject unknown fields. An empty array in typed options is an explicit value. Omitted
 settings inherit, while explicit `false`, `0`, and `"0s"` override inherited
 headless settings. `headless.harness = "none"` restores native subagents.
 `[profiles.<name>.headless.roles.<role>]` configures per-role policy.

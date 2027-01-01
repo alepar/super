@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### What changed
+
+- Profile TOML files accept nested tables, inline tables, and dotted or quoted keys under `[profiles.<name>.options]` and `[profiles.<name>.workflows.<def>.options]`, preserving typed option decoding, layer overlay precedence, and strict unknown-key rejection outside `options`.
+
 ## v0.53.2
 
 The Go module is `github.com/alepar/super` at tag `v0.53.2`. GitHub plugin installs use `plugin-v0.53.2`.

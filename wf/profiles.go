@@ -626,17 +626,44 @@ func mergeModelMapLayers(higherMap map[string]string, higherRules []LabelRule, l
 	return outMap, outRules
 }
 
+func isDecodedProfileOptionKey(pf ProfileFile, k toml.Key) bool {
+	switch {
+	case len(k) >= 5 && k[0] == "profiles" && k[2] == "options":
+		p, ok := pf.Profiles[k[1]]
+		if !ok {
+			return false
+		}
+		_, ok = p.Options[k[3]]
+		return ok
+	case len(k) >= 7 && k[0] == "profiles" && k[2] == "workflows" && k[4] == "options":
+		p, ok := pf.Profiles[k[1]]
+		if !ok {
+			return false
+		}
+		pw, ok := p.Workflows[k[3]]
+		if !ok {
+			return false
+		}
+		_, ok = pw.Options[k[5]]
+		return ok
+	default:
+		return false
+	}
+}
+
 func decodeAndValidateProfileFile(path string, raw []byte) (ProfileFile, error) {
 	var pf ProfileFile
 	md, err := toml.Decode(string(raw), &pf)
 	if err != nil {
 		return ProfileFile{}, fmt.Errorf("profile file %s: %w", path, err)
 	}
-	if undecoded := md.Undecoded(); len(undecoded) > 0 {
-		keys := make([]string, len(undecoded))
-		for i, k := range undecoded {
-			keys[i] = k.String()
+	var keys []string
+	for _, k := range md.Undecoded() {
+		if !isDecodedProfileOptionKey(pf, k) {
+			keys = append(keys, k.String())
 		}
+	}
+	if len(keys) > 0 {
 		sort.Strings(keys)
 		return ProfileFile{}, fmt.Errorf("profile file %s: unrecognized key(s): %s", path, joinComma(keys))
 	}

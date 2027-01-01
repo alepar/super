@@ -1857,3 +1857,457 @@ func TestAppUserProfileCLI(t *testing.T) {
 		}
 	}
 }
+
+type nestedModeLimits struct {
+	MaxRounds  int `json:"max_rounds,omitempty"`
+	MaxQueries int `json:"max_queries,omitempty"`
+	MaxSources int `json:"max_sources,omitempty"`
+}
+
+type nestedModesOptions struct {
+	Quick nestedModeLimits `json:"quick,omitempty"`
+	Deep  nestedModeLimits `json:"deep,omitempty"`
+}
+
+type nestedProfileOptions struct {
+	Modes nestedModesOptions          `json:"modes,omitempty"`
+	Lanes map[string]nestedModeLimits `json:"lanes,omitempty"`
+}
+
+func buildNestedProfileOptionsDef(name string) *wf.Def {
+	d := wf.New(name)
+	optsRef := wf.Options[nestedProfileOptions](d)
+	keyParam := d.Param("key")
+	d.RunKey(keyParam)
+
+	comp := wf.NewCompute[profCompState, nestedProfileOptions](d, func(c wf.Ctx) (nestedProfileOptions, error) {
+		return wf.OptionsOf(c, optsRef), nil
+	})
+	ask := wf.NewAgent[profAskState, profOutput](d)
+	ask.Labels("design")
+	done := wf.NewTerminal[profDoneState](d, wf.Success)
+	stop := wf.NewTerminal[profStopState](d, wf.Stopped)
+	d.OnFailure(wf.Blocked, stop)
+
+	comp.Then(comp.To(ask, "computed"))
+	ask.Spec(
+		wf.PromptText("inspect nested options", wf.As("cfg", wf.Out(comp))),
+		wf.Retry[profAskState](wf.Const(1), ask.To(stop, "stopped")),
+	)
+	ask.Dispatch(wf.ModelTier(wf.TierStrong))
+	next := ask.To(done, "ok")
+	ask.Route(func(profOutput, wf.Ctx) wf.Edge[profAskState] { return next }, next)
+	return d
+}
+
+func readJournalRunOptions(t *testing.T, cfg wf.MainConfig, env map[string]string, state, runID string) nestedProfileOptions {
+	t.Helper()
+	code, jText, errOut := runProfileCLI(cfg, env, "journal", runID, "--state-dir", state)
+	if code != 0 {
+		t.Fatalf("journal %s failed (%d): %s", runID, code, errOut)
+	}
+	var firstRec struct {
+		Data wf.RunStartedData `json:"Data"`
+	}
+	if err := json.NewDecoder(strings.NewReader(jText)).Decode(&firstRec); err != nil {
+		t.Fatalf("decode journal record: %v\n%s", err, jText)
+	}
+	var got nestedProfileOptions
+	if err := json.Unmarshal(firstRec.Data.Options, &got); err != nil {
+		t.Fatalf("decode RunStartedData.Options %s: %v", string(firstRec.Data.Options), err)
+	}
+	return got
+}
+
+func readFirstUnitPrompt(t *testing.T, cfg wf.MainConfig, env map[string]string, state, runID, sessionID string) string {
+	t.Helper()
+	code, nextJSON, nextErr := runProfileCLI(cfg, env, "next", runID, "1", "--state-dir", state, "--json")
+	if code != 0 {
+		t.Fatalf("next %s failed (%d): %s", runID, code, nextErr)
+	}
+	var ins []wf.Instruction
+	if err := json.Unmarshal([]byte(nextJSON), &ins); err != nil || len(ins) != 1 {
+		t.Fatalf("decode next %s: %v\n%s", runID, err, nextJSON)
+	}
+	childEnv := maps.Clone(env)
+	childEnv["CLAUDE_CODE_SESSION_ID"] = sessionID
+	code, promptOut, promptErr := runProfileCLI(cfg, childEnv, "prompt", runID, "--claim", ins[0].Claim, "--state-dir", state, "--json")
+	if code != 0 {
+		t.Fatalf("prompt %s failed (%d): %s", runID, code, promptErr)
+	}
+	return promptOut
+}
+
+func TestProfileNestedOptionsTOMLParsingValidationAndQuotedBoundaries(t *testing.T) {
+	researchDef := buildNestedProfileOptionsDef("super-research")
+	dottedDef := buildNestedProfileOptionsDef("research.v2")
+
+	// Exact super-research nested mode-limit regression plus table, inline,
+	// dotted, and quoted keys across profile-wide and workflow-scoped options.
+	validTOML := `
+default = "default"
+
+[profiles.default.options]
+modes.quick.max_rounds = 1
+
+[profiles.default.options.lanes."deep.v2"]
+max_rounds = 4
+
+[profiles.default.workflows.super-research.options.modes.deep]
+max_rounds = 3
+
+[profiles.default.workflows."research.v2".options]
+modes = { deep = { max_rounds = 5, max_queries = 9 } }
+`
+	parsed, err := wf.ParseProfileFile("builtin-profiles.toml", []byte(validTOML))
+	if err != nil {
+		t.Fatalf("ParseProfileFile rejected valid nested options: %v", err)
+	}
+	validCfg := wf.MainConfig{
+		Defs:                  []wf.Registration{{Def: researchDef}, {Def: dottedDef}},
+		BuiltinProfiles:       parsed,
+		BuiltinProfilesOrigin: "builtin-profiles.toml",
+	}
+	if err := wf.ValidateBuiltinProfiles(validCfg); err != nil {
+		t.Fatalf("ValidateBuiltinProfiles rejected valid nested options: %v", err)
+	}
+
+	ws, state := t.TempDir(), t.TempDir()
+	env := map[string]string{"XDG_CONFIG_HOME": t.TempDir(), "CLAUDECODE": "1"}
+	cliCfg := wf.MainConfig{Defs: []wf.Registration{{Def: researchDef}, {Def: dottedDef}}}
+
+	// Quoted-key boundary rejections and unknown keys outside options maps still fail.
+	unrecognizedCases := []struct {
+		name string
+		toml string
+		want string
+	}{
+		{
+			name: "quoted profile key spoofing options prefix",
+			toml: "default = \"p\"\n[profiles.p.\"options.modes\".deep]\nmax_rounds = 3\n",
+			want: `unrecognized key(s): profiles.p."options.modes".deep`,
+		},
+		{
+			name: "quoted profile key spoofing workflows prefix",
+			toml: "default = \"p\"\n[profiles.p.\"workflows.super-research\".options.modes.deep]\nmax_rounds = 3\n",
+			want: `unrecognized key(s): profiles.p."workflows.super-research".options.modes.deep`,
+		},
+		{
+			name: "quoted workflow name containing .options with non-options child",
+			toml: "default = \"p\"\n[profiles.p.workflows.\"super-research.options\".modes.deep]\nmax_rounds = 3\n",
+			want: `unrecognized key(s): profiles.p.workflows."super-research.options".modes`,
+		},
+		{
+			name: "unknown nested table under headless",
+			toml: "default = \"p\"\n[profiles.p.headless.modes.deep]\nmax_rounds = 3\n",
+			want: `unrecognized key(s): profiles.p.headless.modes`,
+		},
+		{
+			name: "unknown nested table under workflow",
+			toml: "default = \"p\"\n[profiles.p.workflows.super-research.extra.deep]\nmax_rounds = 3\n",
+			want: `unrecognized key(s): profiles.p.workflows.super-research.extra`,
+		},
+	}
+	for i, tc := range unrecognizedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := wf.ParseProfileFile("test.toml", []byte(tc.toml)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ParseProfileFile err = %v, want %q", err, tc.want)
+			}
+			pf := filepath.Join(t.TempDir(), "bad-schema.toml")
+			writeProfileTOML(t, pf, tc.toml)
+			code, _, errOut := runProfileCLI(cliCfg, env,
+				"run", "super-research",
+				"--workspace", ws,
+				"--state-dir", state,
+				"--profile-file", pf,
+				"--profile", "p",
+				"--param", fmt.Sprintf("key=schema-%d", i),
+			)
+			if code != 2 || !strings.Contains(errOut, tc.want) || !strings.Contains(errOut, pf) {
+				t.Fatalf("got exit %d stderr:\n%s\nwant exit 2 naming %q and %q", code, errOut, pf, tc.want)
+			}
+		})
+	}
+
+	// Typed option validation and layer attribution still reject unknown nested fields and wrong types.
+	typedErrorCases := []struct {
+		name string
+		toml string
+		want string
+	}{
+		{
+			name: "unknown nested field in profile-wide options",
+			toml: "default = \"p\"\n[profiles.p.options.modes.deep]\nno_such_limit = 3\n",
+			want: `unknown field "no_such_limit"`,
+		},
+		{
+			name: "unknown nested field in workflow-scoped options",
+			toml: "default = \"p\"\n[profiles.p.workflows.super-research.options.modes.deep]\nno_such_limit = 3\n",
+			want: `unknown field "no_such_limit"`,
+		},
+		{
+			name: "wrong type in nested workflow-scoped option",
+			toml: "default = \"p\"\n[profiles.p.workflows.super-research.options.modes.deep]\nmax_rounds = \"three\"\n",
+			want: "cannot unmarshal string",
+		},
+	}
+	for i, tc := range typedErrorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			builtin, err := wf.ParseProfileFile("builtin.toml", []byte(tc.toml))
+			if err != nil {
+				t.Fatalf("ParseProfileFile failed before typed check: %v", err)
+			}
+			badBuiltinCfg := wf.MainConfig{
+				Defs:                  []wf.Registration{{Def: researchDef}},
+				BuiltinProfiles:       builtin,
+				BuiltinProfilesOrigin: "builtin.toml",
+			}
+			if err := wf.ValidateBuiltinProfiles(badBuiltinCfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ValidateBuiltinProfiles err = %v, want %q", err, tc.want)
+			}
+
+			pf := filepath.Join(t.TempDir(), "bad-typed.toml")
+			writeProfileTOML(t, pf, tc.toml)
+			code, _, errOut := runProfileCLI(cliCfg, env,
+				"run", "super-research",
+				"--workspace", ws,
+				"--state-dir", state,
+				"--profile-file", pf,
+				"--profile", "p",
+				"--param", fmt.Sprintf("key=typed-%d", i),
+			)
+			if code != 2 || !strings.Contains(errOut, tc.want) || !strings.Contains(errOut, pf) {
+				t.Fatalf("got exit %d stderr:\n%s\nwant exit 2 naming %q and %q", code, errOut, pf, tc.want)
+			}
+		})
+	}
+}
+
+func TestProfileNestedOptionsTOMLJSONEquivalenceAndOverlayPrecedence(t *testing.T) {
+	researchDef := buildNestedProfileOptionsDef("super-research")
+	defaults := nestedProfileOptions{
+		Modes: nestedModesOptions{
+			Quick: nestedModeLimits{MaxRounds: 1, MaxQueries: 2, MaxSources: 4},
+			Deep:  nestedModeLimits{MaxRounds: 2, MaxQueries: 6, MaxSources: 12},
+		},
+	}
+	cfg := wf.MainConfig{
+		Defs: []wf.Registration{{
+			Def:            researchDef,
+			DefaultOptions: defaults,
+			Params:         []wf.ParamSpec{{Name: "key", Required: true, Value: "<id>"}},
+		}},
+	}
+
+	// 1. Same nested data via TOML profile vs --options JSON produces identical run state and prompt.
+	t.Run("toml vs json equivalence", func(t *testing.T) {
+		ws, state, xdg := t.TempDir(), t.TempDir(), t.TempDir()
+		env := map[string]string{"XDG_CONFIG_HOME": xdg, "CLAUDECODE": "1"}
+
+		pf := filepath.Join(t.TempDir(), "equiv.toml")
+		writeProfileTOML(t, pf, `
+default = "default"
+
+[profiles.default.options]
+modes.quick.max_queries = 5
+
+[profiles.default.workflows.super-research.options.modes.deep]
+max_rounds = 3
+
+[profiles.default.workflows.super-research.options.lanes."deep.v2"]
+max_rounds = 4
+max_sources = 16
+`)
+		jsonOpts := filepath.Join(t.TempDir(), "equiv.json")
+		if err := os.WriteFile(jsonOpts, []byte(`{
+  "modes": {
+    "quick": {"max_queries": 5},
+    "deep": {"max_rounds": 3}
+  },
+  "lanes": {
+    "deep.v2": {"max_rounds": 4, "max_sources": 16}
+  }
+}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		codeTOML, outTOML, errTOML := runProfileCLI(cfg, env,
+			"run", "super-research",
+			"--workspace", ws,
+			"--state-dir", state,
+			"--profile-file", pf,
+			"--param", "key=from-toml",
+		)
+		if codeTOML != 0 {
+			t.Fatalf("TOML run failed (%d): %s", codeTOML, errTOML)
+		}
+		runTOML := strings.TrimSpace(outTOML)
+
+		codeJSON, outJSON, errJSON := runProfileCLI(cfg, env,
+			"run", "super-research",
+			"--workspace", ws,
+			"--state-dir", state,
+			"--no-profile",
+			"--options", jsonOpts,
+			"--param", "key=from-json",
+		)
+		if codeJSON != 0 {
+			t.Fatalf("JSON run failed (%d): %s", codeJSON, errJSON)
+		}
+		runJSON := strings.TrimSpace(outJSON)
+
+		gotTOML := readJournalRunOptions(t, cfg, env, state, runTOML)
+		gotJSON := readJournalRunOptions(t, cfg, env, state, runJSON)
+		want := nestedProfileOptions{
+			Modes: nestedModesOptions{
+				Quick: nestedModeLimits{MaxRounds: 1, MaxQueries: 5, MaxSources: 4},
+				Deep:  nestedModeLimits{MaxRounds: 3, MaxQueries: 6, MaxSources: 12},
+			},
+			Lanes: map[string]nestedModeLimits{
+				"deep.v2": {MaxRounds: 4, MaxSources: 16},
+			},
+		}
+		if gotTOML.Modes != want.Modes || !maps.Equal(gotTOML.Lanes, want.Lanes) {
+			t.Fatalf("TOML options = %+v, want %+v", gotTOML, want)
+		}
+		if gotJSON.Modes != gotTOML.Modes || !maps.Equal(gotJSON.Lanes, gotTOML.Lanes) {
+			t.Fatalf("JSON options %+v != TOML options %+v", gotJSON, gotTOML)
+		}
+
+		promptTOML := readFirstUnitPrompt(t, cfg, env, state, runTOML, "child-toml")
+		promptJSON := readFirstUnitPrompt(t, cfg, env, state, runJSON, "child-json")
+		wantBytes, err := json.Marshal(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var canonical map[string]any
+		if err := json.Unmarshal(wantBytes, &canonical); err != nil {
+			t.Fatal(err)
+		}
+		canonicalBytes, err := json.Marshal(canonical)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantMarker := string(canonicalBytes)
+		var promptObjTOML, promptObjJSON struct {
+			Prompt string `json:"prompt"`
+		}
+		if err := json.Unmarshal([]byte(promptTOML), &promptObjTOML); err != nil {
+			t.Fatalf("decode TOML prompt JSON: %v", err)
+		}
+		if err := json.Unmarshal([]byte(promptJSON), &promptObjJSON); err != nil {
+			t.Fatalf("decode JSON prompt JSON: %v", err)
+		}
+		if !strings.Contains(promptObjTOML.Prompt, wantMarker) || !strings.Contains(promptObjJSON.Prompt, wantMarker) {
+			t.Fatalf("prompts missing %q:\ntoml=%s\njson=%s", wantMarker, promptObjTOML.Prompt, promptObjJSON.Prompt)
+		}
+	})
+
+	// 2. Nested 4-layer overlay precedence: DefaultOptions < profile-wide < workflow-scoped < CLI --options.
+	t.Run("nested overlay precedence", func(t *testing.T) {
+		ws, state, xdg := t.TempDir(), t.TempDir(), t.TempDir()
+		env := map[string]string{"XDG_CONFIG_HOME": xdg, "CLAUDECODE": "1"}
+
+		userFile := filepath.Join(xdg, "super", "profiles.toml")
+		writeProfileTOML(t, userFile, `
+default = "team"
+
+[profiles.team.options]
+modes.quick.max_rounds = 2
+
+[profiles.team.options.modes.deep]
+max_rounds = 4
+max_queries = 10
+`)
+		repoFile := filepath.Join(ws, wf.DefaultRepoProfilePath)
+		writeProfileTOML(t, repoFile, `
+[profiles.team]
+base = "team"
+
+[profiles.team.workflows.super-research.options.modes.deep]
+max_rounds = 6
+`)
+
+		// Verify `profiles --show` reports merged nested options and leaf provenance.
+		codeShow, showJSON, errShow := runProfileCLI(cfg, env,
+			"profiles", "--show", "team", "--workflow", "super-research", "--workspace", ws, "--json",
+		)
+		if codeShow != 0 {
+			t.Fatalf("profiles --show failed (%d): %s", codeShow, errShow)
+		}
+		var view struct {
+			Options nestedProfileOptions `json:"options"`
+			Fields  []struct {
+				Field  []string `json:"field"`
+				Source struct {
+					Source string `json:"source"`
+				} `json:"source"`
+			} `json:"fields"`
+		}
+		if err := json.Unmarshal([]byte(showJSON), &view); err != nil {
+			t.Fatalf("decode profiles --show: %v\n%s", err, showJSON)
+		}
+		if view.Options.Modes.Deep.MaxRounds != 6 || view.Options.Modes.Deep.MaxQueries != 10 || view.Options.Modes.Quick.MaxRounds != 2 {
+			t.Fatalf("profiles --show merged options = %+v", view.Options)
+		}
+		var sawDeepRounds, sawDeepQueries bool
+		for _, f := range view.Fields {
+			if slices.Equal(f.Field, []string{"options", "modes", "deep", "max_rounds"}) && f.Source.Source == "shared-project" {
+				sawDeepRounds = true
+			}
+			if slices.Equal(f.Field, []string{"options", "modes", "deep", "max_queries"}) && f.Source.Source == "shared-user" {
+				sawDeepQueries = true
+			}
+		}
+		if !sawDeepRounds || !sawDeepQueries {
+			t.Fatalf("profiles --show missing nested field provenance: %+v", view.Fields)
+		}
+
+		// Run without --options: DefaultOptions sibling fields survive partial nested overrides.
+		codeBase, outBase, errBase := runProfileCLI(cfg, env,
+			"run", "super-research",
+			"--workspace", ws,
+			"--state-dir", state,
+			"--param", "key=overlay-base",
+		)
+		if codeBase != 0 {
+			t.Fatalf("run overlay-base failed (%d): %s", codeBase, errBase)
+		}
+		gotBase := readJournalRunOptions(t, cfg, env, state, strings.TrimSpace(outBase))
+		wantBase := nestedProfileOptions{
+			Modes: nestedModesOptions{
+				Quick: nestedModeLimits{MaxRounds: 2, MaxQueries: 2, MaxSources: 4},
+				Deep:  nestedModeLimits{MaxRounds: 6, MaxQueries: 10, MaxSources: 12},
+			},
+		}
+		if gotBase.Modes != wantBase.Modes {
+			t.Fatalf("merged profile options = %+v, want %+v", gotBase.Modes, wantBase.Modes)
+		}
+
+		// Run with CLI --options: partial nested JSON overrides win without clobbering sibling fields.
+		cliOpts := filepath.Join(t.TempDir(), "cli.json")
+		if err := os.WriteFile(cliOpts, []byte(`{"modes":{"quick":{"max_queries":5},"deep":{"max_sources":20}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		codeCLI, outCLI, errCLI := runProfileCLI(cfg, env,
+			"run", "super-research",
+			"--workspace", ws,
+			"--state-dir", state,
+			"--options", cliOpts,
+			"--param", "key=overlay-cli",
+		)
+		if codeCLI != 0 {
+			t.Fatalf("run overlay-cli failed (%d): %s", codeCLI, errCLI)
+		}
+		gotCLI := readJournalRunOptions(t, cfg, env, state, strings.TrimSpace(outCLI))
+		wantCLI := nestedProfileOptions{
+			Modes: nestedModesOptions{
+				Quick: nestedModeLimits{MaxRounds: 2, MaxQueries: 5, MaxSources: 4},
+				Deep:  nestedModeLimits{MaxRounds: 6, MaxQueries: 10, MaxSources: 20},
+			},
+		}
+		if gotCLI.Modes != wantCLI.Modes {
+			t.Fatalf("CLI overlaid options = %+v, want %+v", gotCLI.Modes, wantCLI.Modes)
+		}
+	})
+}
